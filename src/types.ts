@@ -379,15 +379,15 @@ export interface ToastAlert {
   read?: boolean;
   resolvido?: boolean;
   requerValidacao?: boolean;
-  inferenceMatchId?: string;
+  conciliacaoMatchId?: string;
 }
 
 // ----------------------------------------------------
 // Conciliação de Pagamento e Registro de Retenções
 // ----------------------------------------------------
-export interface InferredPaymentMatch {
+export interface ConciliacaoNlPpItem {
   id: string;
-  nlNumero: string; // Nota de Lançamento que sumiu do Obedece / Não Obedece
+  nlNumero: string; // Nota de Lançamento que saiu de Obedece / Não Obedece
   processo?: string;
   credor: string;
   cnpj: string;
@@ -398,7 +398,7 @@ export interface InferredPaymentMatch {
   diferencaImpostos: number;
   percentualRetencao: number;
   statusSituacaoPP: string;
-  dataInferido: string;
+  dataConciliacao: string;
   statusValidacao: 'pendente' | 'confirmado' | 'rejeitado';
   confianca: number; // 0 a 100
   motivo: string;
@@ -408,11 +408,11 @@ export interface InferredPaymentMatch {
   fonteRecurso?: string;
 }
 
-export interface LearnedCreditorPattern {
+export interface RegraRetencaoCredor {
   cnpj: string;
   credor: string;
-  aliquotaImpostoRetidoMedia: number; // e.g. 0.0585 (5.85%)
-  toleranciaPercentual: number; // e.g. 0.02 (2%)
+  aliquotaImpostoRetidoMedia: number; // ex.: 0.0585 (5,85%)
+  toleranciaPercentual: number; // ex.: 0.02 (2%)
   totalConfirmacoes: number;
   ultimaConfirmacao: string;
   sampleNL: string;

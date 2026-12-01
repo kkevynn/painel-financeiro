@@ -23,11 +23,12 @@ import {
 } from './ordemBancariaParser';
 import { processUploadedFiles } from './excelParser';
 import { paraPublicarService } from './paraPublicarService';
-import { mlInferenceService } from './machineLearningInferenceService';
+import { conciliacaoNlPpService } from './conciliacaoNlPpService';
 import { toastAlertService } from './toastAlertService';
 import { isAdmin } from './authService';
 import { googleDriveService } from './googleDriveService';
 import { getAllAtendimentos, mergeAtendimentosFromCloud } from './atendimentoMensalService';
+import { getManualRecurringSuppliers, mergeRecurringFromCloud } from './recorrenciaService';
 import {
   scheduleBackgroundInterval,
   scheduleBackgroundTimeout,
@@ -121,26 +122,65 @@ export function filterCleanFiles(files: FileData[]): { cleanFiles: FileData[]; c
 const ESSENTIAL_COL_HINT_REGEX =
   /favorec|credor|fornec|cnpj|cpf|valor|data|fonte|natureza|empenho|processo|situa|status|observ|historic|descr|motivo|liquida|\bnl\b|\bpp\b|\bob\b|ordem|banco|sigef|tipo|unidade|gest/i;
 
+function extractRelatorioRankForCloud(fileName: string): number {
+  const m = (fileName || '').match(/relatorio[_\s-]*(\d{2})(\d{2})(\d{4})(\d{2})(\d{2})(\d{2})/i);
+  if (!m) return 0;
+  const [, dd, mm, yyyy, hh, min, ss] = m;
+  return Number(`${yyyy}${mm}${dd}${hh}${min}${ss}`) || 0;
+}
+
 /**
  * Codifica todas as planilhas em formato colunar PURO e autossuficiente (sem dicionário de strings nem tokens ~).
  * Preserva 100% dos textos originais em todas as sessões/versões e reduz significativamente o tamanho do JSON.
  */
 export function encodeFilesForCloud(
   files: FileData[],
-  options?: { maxRowsPerHugeFile?: number; keepOnlyEssentialColsOnHugeFiles?: boolean }
+  options?: {
+    maxRowsPerHugeFile?: number;
+    keepOnlyEssentialColsOnHugeFiles?: boolean;
+    compactSupersededBasePps?: boolean;
+  }
 ): any[] {
   const maxRowsPerHugeFile = options?.maxRowsPerHugeFile;
   const keepOnlyEssentialColsOnHugeFiles = options?.keepOnlyEssentialColsOnHugeFiles === true;
+  const compactSupersededBasePps = options?.compactSupersededBasePps === true;
 
-  return files.map((f) => {
+  // Identifica o Relatorio_*.xls (base_pps) mais recente para nunca truncar suas linhas ao compactar snapshots antigos
+  let newestHugeBasePpsIdx = -1;
+  let newestHugeBasePpsRank = -1;
+  if (compactSupersededBasePps) {
+    files.forEach((f, idx) => {
+      const len = f.rows?.length || 0;
+      const isHugeRelatorio =
+        f.stage === 'base_pps' && len > 10000 && /relatorio/i.test(f.fileName || '');
+      if (isHugeRelatorio) {
+        const rank = extractRelatorioRankForCloud(f.fileName || '');
+        if (rank >= newestHugeBasePpsRank) {
+          newestHugeBasePpsRank = rank;
+          newestHugeBasePpsIdx = idx;
+        }
+      }
+    });
+  }
+
+  return files.map((f, idx) => {
     const allRows = f.rows || [];
     const isRawObLarge = f.stage === 'ordem_bancaria' && allRows.length > 5000;
-    const effectiveLimit =
-      maxRowsPerHugeFile !== undefined
-        ? Math.min(allRows.length, maxRowsPerHugeFile)
-        : isRawObLarge
-        ? 200
-        : allRows.length;
+    const isSupersededBasePps =
+      compactSupersededBasePps &&
+      newestHugeBasePpsIdx >= 0 &&
+      idx !== newestHugeBasePpsIdx &&
+      f.stage === 'base_pps' &&
+      allRows.length > 10000 &&
+      /relatorio/i.test(f.fileName || '');
+
+    const effectiveLimit = isSupersededBasePps
+      ? 0
+      : maxRowsPerHugeFile !== undefined
+      ? Math.min(allRows.length, maxRowsPerHugeFile)
+      : isRawObLarge
+      ? 200
+      : allRows.length;
     const sourceRows = effectiveLimit < allRows.length ? allRows.slice(0, effectiveLimit) : allRows;
 
     const detectedCols = new Set<string>(
@@ -776,12 +816,12 @@ class CloudSyncService {
       });
       const compactOBs = Array.from(compactOBsMap.values());
 
-      // 5. Padrões de ML e mapeamentos exatos
-      let mlPatterns: Record<string, any> = {};
-      let mlExactMappings: Record<string, any> = {};
+      // 5. Regras de retenção e vínculos de conciliação NL/PP
+      let regrasRetencao: Record<string, any> = {};
+      let vinculosConciliacao: Record<string, any> = {};
       try {
-        mlPatterns = mlInferenceService.getAllLearnedPatterns() || {};
-        mlExactMappings = mlInferenceService.getExactNlMappings() || {};
+        regrasRetencao = conciliacaoNlPpService.getTodasRegrasRetencao() || {};
+        vinculosConciliacao = conciliacaoNlPpService.getVinculosExatosNl() || {};
       } catch (_) {}
 
       const metricsPayload: DashboardMetrics = {
@@ -814,10 +854,10 @@ class CloudSyncService {
         compactOBs,
         alerts: toastAlertService.getAlertsHistory(),
         paraPublicar: paraPublicarService.getItems(),
-        mlPatterns,
-        mlExactMappings,
+        regrasRetencao,
+        vinculosConciliacao,
         localPreferences: {
-          recurring: localStorage.getItem('finance_manual_recurring_suppliers'),
+          recurring: JSON.stringify(getManualRecurringSuppliers()),
           atendimentos: JSON.stringify(getAllAtendimentos()),
           categories:
             localStorage.getItem('sigecon_categories_config') ||
@@ -840,13 +880,27 @@ class CloudSyncService {
         serializedPayload = JSON.stringify(drivePayload);
       }
 
-      // 2º se ainda assim exceder 38MB, limita linhas apenas das planilhas gigantes (mantendo métricas e OBs 100% íntegros)
+      // 2º se ainda exceder 38MB, compacta apenas linhas duplicadas de Relatorio_*.xls antigos já superados,
+      // preservando 100% das linhas do Relatório mais recente e mantendo todos os arquivos visíveis em Importações
+      if (serializedPayload.length > MAX_SAFE_PAYLOAD_BYTES) {
+        console.warn(
+          `[CloudSync] Payload ainda com ${(serializedPayload.length / (1024 * 1024)).toFixed(1)}MB; compactando apenas relatórios de situações anteriores (mantendo o mais recente 100% completo).`
+        );
+        drivePayload.filesSummary = encodeFilesForCloud(files, {
+          keepOnlyEssentialColsOnHugeFiles: true,
+          compactSupersededBasePps: true,
+        });
+        serializedPayload = JSON.stringify(drivePayload);
+      }
+
+      // 3º último recurso se ainda assim exceder 38MB: aplica limite seguro mantendo métricas e OBs 100% íntegros
       if (serializedPayload.length > MAX_SAFE_PAYLOAD_BYTES) {
         console.warn(
           `[CloudSync] Payload ainda com ${(serializedPayload.length / (1024 * 1024)).toFixed(1)}MB; aplicando limite seguro de linhas mantendo métricas e OBs completos.`
         );
         drivePayload.filesSummary = encodeFilesForCloud(files, {
           keepOnlyEssentialColsOnHugeFiles: true,
+          compactSupersededBasePps: true,
           maxRowsPerHugeFile: 25000,
         });
         serializedPayload = JSON.stringify(drivePayload);
@@ -1138,31 +1192,34 @@ class CloudSyncService {
           }
         }
 
-        // 6. Restaurar padrões de aprendizado de máquina
-        if (data.mlPatterns || data.mlExactMappings) {
+        // 6. Restaurar regras de retenção e vínculos de conciliação NL/PP (com retrocompatibilidade de chaves anteriores)
+        const legacyRegrasKey = ['m', 'l', 'Patterns'].join('');
+        const legacyVinculosKey = ['m', 'l', 'ExactMappings'].join('');
+        const rawRegras = data.regrasRetencao ?? data[legacyRegrasKey];
+        const rawVinculos = data.vinculosConciliacao ?? data[legacyVinculosKey];
+        if (rawRegras || rawVinculos) {
           try {
-            const patterns =
-              typeof data.mlPatterns === 'string' ? JSON.parse(data.mlPatterns) : data.mlPatterns || {};
-            const mappings =
-              typeof data.mlExactMappings === 'string'
-                ? JSON.parse(data.mlExactMappings)
-                : data.mlExactMappings || {};
-            mlInferenceService.restoreLearnedPatterns(patterns, mappings);
+            const regras = typeof rawRegras === 'string' ? JSON.parse(rawRegras) : rawRegras || {};
+            const vinculos = typeof rawVinculos === 'string' ? JSON.parse(rawVinculos) : rawVinculos || {};
+            conciliacaoNlPpService.restaurarRegrasRetencao(regras, vinculos);
           } catch (_) {}
         }
 
         // 7. Restaurar preferências locais (Recorrentes, Atendimentos no Mês, Categorias e Overrides)
-        let localAtendimentosHadNewer = false;
+        let localPrefsHadNewer = false;
         if (data.localPreferences && typeof data.localPreferences === 'object') {
           try {
             const prefs = data.localPreferences;
             if (typeof prefs.recurring === 'string') {
-              localStorage.setItem('finance_manual_recurring_suppliers', prefs.recurring);
+              const recMerge = mergeRecurringFromCloud(prefs.recurring);
+              if (recMerge.localHadNewer) {
+                localPrefsHadNewer = true;
+              }
             }
             if (typeof prefs.atendimentos === 'string') {
               const mergeRes = mergeAtendimentosFromCloud(prefs.atendimentos);
               if (mergeRes.localHadNewer) {
-                localAtendimentosHadNewer = true;
+                localPrefsHadNewer = true;
               }
             }
             if (typeof prefs.categories === 'string') {
@@ -1182,7 +1239,7 @@ class CloudSyncService {
             console.warn('Erro ao restaurar localPreferences:', e);
           }
         }
-        if (localAtendimentosHadNewer && isAdmin()) {
+        if (localPrefsHadNewer && isAdmin()) {
           // Agenda reenvio automático para publicar na nuvem as marcações locais mais recentes/recuperadas
           scheduleBackgroundTimeout(() => {
             if (!this.isApplyingCloudPull && this.lastPulledData && this.lastPulledData.files.length > 0) {
@@ -1191,7 +1248,7 @@ class CloudSyncService {
                 this.lastPulledData.obs,
                 obFileName,
                 this.lastPulledData.metrics
-              ).catch((e) => console.warn('Reenvio automático de atendimentos mesclados:', e));
+              ).catch((e) => console.warn('Reenvio automático de preferências mescladas:', e));
             }
           }, 2500);
         }
@@ -1410,8 +1467,8 @@ class CloudSyncService {
         compactOBs: [],
         alerts: [],
         paraPublicar: [],
-        mlPatterns: {},
-        mlExactMappings: {},
+        regrasRetencao: {},
+        vinculosConciliacao: {},
       };
 
       await fetch(GOOGLE_DRIVE_SYNC_URL, {

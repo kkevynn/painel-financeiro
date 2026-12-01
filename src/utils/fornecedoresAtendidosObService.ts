@@ -6,6 +6,7 @@ import {
   formatBRL,
   parseCurrencyValue,
   parseFavorecidoField,
+  resolveEffectiveFavorecidoCol,
   isSituacaoAO,
   isSituacaoConclusivaPagamento,
   isSituacaoRejeitadaOuCancelada,
@@ -217,14 +218,24 @@ function isHeaderFonteLike(k: string): boolean {
   return lk.includes('fonte') || lk.includes('fr ') || lk === 'fr' || lk.includes('destinacao');
 }
 
+function extractRelatorioTimestampRank(fileName: string): number {
+  const m = (fileName || '').match(/relatorio[_\-\s]*(\d{2})(\d{2})(\d{4})(\d{2})(\d{2})(\d{2})/i);
+  if (!m) return 0;
+  const [, dd, mm, yyyy, hh, min, ss] = m;
+  const ts = Date.UTC(Number(yyyy), Number(mm) - 1, Number(dd), Number(hh), Number(min), Number(ss));
+  return Number.isFinite(ts) ? ts : 0;
+}
+
 function shouldReplaceStatus(
   existing: PanelOBRecord,
   incomingSit: string,
-  incomingIsOfficial: boolean
+  incomingIsOfficial: boolean,
+  incomingFromNewerReport: boolean = false
 ): boolean {
   const existingCls = classifySituacao(existing.situacaoSigla);
   const incomingCls = classifySituacao(incomingSit);
 
+  // Situações terminais (PPCB, CB, C, RJ, PPRJ) jamais podem regredir para AO ou aberto
   if (existingCls.isTerminal) {
     const incomingIsOpen =
       isSituacaoAOOuVazia(incomingSit) || (!incomingCls.isTerminal && isSituacaoNaoPaga(incomingSit));
@@ -242,6 +253,11 @@ function shouldReplaceStatus(
   }
 
   if (incomingCls.isTerminal) return true;
+
+  // Se o relatório oficial é comprovadamente mais recente, a situação não-terminal mais nova prevalece
+  if (incomingFromNewerReport && incomingIsOfficial && incomingSit) {
+    return true;
+  }
 
   if (isSituacaoAOOuVazia(existing.situacaoSigla) && !isSituacaoAOOuVazia(incomingSit)) {
     return true;
@@ -261,10 +277,14 @@ export function buildPanelOBStatusIndex(
   allRecords: PanelOBRecord[];
 } {
   const byObClean = new Map<string, PanelOBRecord>();
+  const byObRank = new Map<string, number>();
   const byObLoose = new Map<string, PanelOBRecord>();
   const byPpClean = new Map<string, PanelOBRecord>();
 
-  const upsert = (candidate: Omit<PanelOBRecord, 'situacaoLabel' | 'statusCategoria'>) => {
+  const upsert = (
+    candidate: Omit<PanelOBRecord, 'situacaoLabel' | 'statusCategoria'>,
+    reportRank: number = 0
+  ) => {
     const obClean = cleanDocKey(candidate.obClean || candidate.ob);
     if (!obClean) return;
 
@@ -280,8 +300,16 @@ export function buildPanelOBStatusIndex(
     const existing = byObClean.get(obClean);
     if (!existing) {
       byObClean.set(obClean, fullCandidate);
+      byObRank.set(obClean, reportRank);
     } else {
-      const useIncomingSit = shouldReplaceStatus(existing, fullCandidate.situacaoSigla, fullCandidate.isOfficialStatus);
+      const existingRank = byObRank.get(obClean) || 0;
+      const incomingIsNewer = reportRank > 0 && reportRank > existingRank;
+      const useIncomingSit = shouldReplaceStatus(
+        existing,
+        fullCandidate.situacaoSigla,
+        fullCandidate.isOfficialStatus,
+        incomingIsNewer
+      );
       const mergedSit = useIncomingSit ? fullCandidate.situacaoSigla : existing.situacaoSigla;
       const mergedCls = classifySituacao(mergedSit);
 
@@ -310,6 +338,9 @@ export function buildPanelOBStatusIndex(
         isOfficialStatus: existing.isOfficialStatus || fullCandidate.isOfficialStatus,
       };
       byObClean.set(obClean, merged);
+      if (useIncomingSit && reportRank > existingRank) {
+        byObRank.set(obClean, reportRank);
+      }
     }
 
     const latest = byObClean.get(obClean)!;
@@ -326,9 +357,18 @@ export function buildPanelOBStatusIndex(
     }
   };
 
-  (files || []).forEach((file) => {
+  // Ordena relatórios cronologicamente (do mais antigo para o mais recente) para garantir precedência exata da última situação
+  const sortedFiles = [...(files || [])].sort((a, b) => {
+    const ra = extractRelatorioTimestampRank(a.fileName);
+    const rb = extractRelatorioTimestampRank(b.fileName);
+    if (ra !== rb) return ra - rb;
+    return 0;
+  });
+
+  sortedFiles.forEach((file) => {
     if (!file.rows || file.rows.length === 0) return;
     const isOfficial = file.stage !== 'ordem_bancaria';
+    const fileReportRank = extractRelatorioTimestampRank(file.fileName);
     const headers =
       file.headers && file.headers.length > 0 ? file.headers : Object.keys(file.rows[0] || {});
 
@@ -336,7 +376,7 @@ export function buildPanelOBStatusIndex(
     const numCol = file.detectedNumeroCol || file.detectedPpCol;
     const sitObCol = file.detectedSituacaoObCol;
     const sitCol = file.detectedSituacaoCol;
-    const favCol = file.detectedFavorecidoCol;
+    const favCol = resolveEffectiveFavorecidoCol(file);
     const cnpjCol = file.detectedCnpjCol;
     const dataCol = file.detectedDataCol;
     const fonteCol = file.detectedFonteCol || headers.find((h) => isHeaderFonteLike(h));
@@ -452,7 +492,7 @@ export function buildPanelOBStatusIndex(
         situacaoSigla: rawSit,
         origem: file.fileName,
         isOfficialStatus: isOfficial,
-      });
+      }, fileReportRank);
     }
   });
 

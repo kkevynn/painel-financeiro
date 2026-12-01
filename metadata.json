@@ -2,5 +2,5 @@
   "name": "Painel Financeiro - FES/SESAP",
   "description": "Painel para controle do FES/SESAP.",
   "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+  "majorCapabilities": []
 }

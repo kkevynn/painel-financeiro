@@ -44,8 +44,8 @@ service cloud.firestore {
         allow read, write, delete: if isValidId(workspaceId);
       }
 
-      // Machine learning patterns (NL -> PP/OB)
-      match /ml_patterns/{patternId} {
+      // Reconciliation links (NL -> PP/OB)
+      match /vinculos_conciliacao/{vinculoId} {
         allow read, write, delete: if isValidId(workspaceId);
       }
     }

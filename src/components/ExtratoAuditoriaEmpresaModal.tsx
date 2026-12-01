@@ -2,34 +2,32 @@ import React, { useState, useMemo, useEffect } from 'react';
 import {
   X,
   Building,
-  FileSpreadsheet,
   Download,
   FileText,
   Printer,
   Search,
-  Filter,
-  ArrowUpDown,
-  CheckCircle2,
-  Clock,
-  AlertCircle,
   Repeat,
   ChevronLeft,
   ChevronRight,
-  ShieldCheck,
-  Check,
+  Calendar,
 } from 'lucide-react';
 import { FileData, QuebraOrdemItem } from '../types';
 import { formatBRL } from '../utils/excelParser';
 import {
   buildCompanyAuditSummary,
+  computeMonthlyPaymentsBreakdown,
   exportCompanyAuditToExcel,
   exportCompanyAuditToPdf,
+  filterAuditSummaryByPeriod,
   formatCleanNL,
+  getAuditRowPeriodInfo,
+  AuditPeriodMode,
+  AuditPeriodSelection,
   BankAuditRecord,
 } from '../utils/auditCompanyService';
 import { OrdemBancariaItem } from '../utils/ordemBancariaParser';
 import { paraPublicarService } from '../utils/paraPublicarService';
-import { resolveCnpj, resolveSupplierName } from '../utils/appKnowledgeDirectory';
+import { resolveCnpj } from '../utils/appKnowledgeDirectory';
 
 interface ExtratoAuditoriaEmpresaModalProps {
   supplier: { name: string; cnpj: string } | null;
@@ -52,8 +50,11 @@ export const ExtratoAuditoriaEmpresaModal: React.FC<ExtratoAuditoriaEmpresaModal
 }) => {
   const [activeFilterStage, setActiveFilterStage] = useState<string>('all');
   const [searchTerm, setSearchTerm] = useState('');
+  const [periodMode, setPeriodMode] = useState<AuditPeriodMode>('completo');
+  const [selectedYear, setSelectedYear] = useState<string>(String(new Date().getFullYear()));
+  const [selectedMonth, setSelectedMonth] = useState<string>('');
   const [currentPage, setCurrentPage] = useState(1);
-  const [pageSize, setPageSize] = useState(50);
+  const [pageSize] = useState(50);
   const [, setPublicarTick] = useState(0);
 
   // Prevent background scrolling when modal is open
@@ -82,13 +83,89 @@ export const ExtratoAuditoriaEmpresaModal: React.FC<ExtratoAuditoriaEmpresaModal
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [onClose]);
 
-  // Compute the audit summary
-  const summary = useMemo(() => {
+  // Compute the full audit summary
+  const baseSummary = useMemo(() => {
     if (!supplier) return null;
     return buildCompanyAuditSummary(supplier, files, quebraOrdemItems, bankRecords, ordensBancariasList);
   }, [supplier, files, quebraOrdemItems, bankRecords, ordensBancariasList]);
 
-  // Filter rows
+  // Discover available years and months from rows
+  const { availableYears, availableMonths } = useMemo(() => {
+    if (!baseSummary) {
+      return { availableYears: [] as string[], availableMonths: [] as Array<{ key: string; label: string }> };
+    }
+    const yearSet = new Set<string>();
+    const monthMap = new Map<string, string>();
+    baseSummary.allRows.forEach((row) => {
+      const info = getAuditRowPeriodInfo(row);
+      if (info.year) yearSet.add(info.year);
+      if (info.mesAnoKey) {
+        monthMap.set(info.mesAnoKey, info.mesAnoLabel || info.mesAnoKey);
+      }
+    });
+    const years = Array.from(yearSet).sort((a, b) => b.localeCompare(a));
+    if (years.length === 0) years.push(String(new Date().getFullYear()));
+    const months = Array.from(monthMap.entries())
+      .map(([key, label]) => ({ key, label }))
+      .sort((a, b) => b.key.localeCompare(a.key));
+    return { availableYears: years, availableMonths: months };
+  }, [baseSummary]);
+
+  // Keep selectedYear and selectedMonth aligned with available options
+  useEffect(() => {
+    if (availableYears.length > 0 && !availableYears.includes(selectedYear)) {
+      setSelectedYear(availableYears[0]);
+    }
+  }, [availableYears, selectedYear]);
+
+  useEffect(() => {
+    if (availableMonths.length > 0 && (!selectedMonth || !availableMonths.some((m) => m.key === selectedMonth))) {
+      setSelectedMonth(availableMonths[0].key);
+    }
+  }, [availableMonths, selectedMonth]);
+
+  // Active period selection object
+  const activePeriodSelection: AuditPeriodSelection = useMemo(() => {
+    if (periodMode === 'anual') {
+      return {
+        mode: 'anual',
+        year: selectedYear,
+        label: `Total Anual (${selectedYear})`,
+      };
+    }
+    if (periodMode === 'mensal') {
+      const mObj = availableMonths.find((m) => m.key === selectedMonth);
+      return {
+        mode: 'mensal',
+        month: selectedMonth,
+        label: mObj ? `Mensal — ${mObj.label}` : 'Mensal',
+      };
+    }
+    return {
+      mode: 'completo',
+      label: 'Completo (Todos os Registros)',
+    };
+  }, [periodMode, selectedYear, selectedMonth, availableMonths]);
+
+  // Recalculated summary for the chosen period
+  const summary = useMemo(() => {
+    if (!baseSummary) return null;
+    return filterAuditSummaryByPeriod(baseSummary, activePeriodSelection);
+  }, [baseSummary, activePeriodSelection]);
+
+  // Deduplicated bank payment totals for the chosen period
+  const paymentsBreakdown = useMemo(() => {
+    if (!summary) return null;
+    return computeMonthlyPaymentsBreakdown(summary);
+  }, [summary]);
+
+  // Active consolidated count (matches Valor Total card)
+  const consolidatedActiveCount = useMemo(() => {
+    if (!summary) return 0;
+    return (summary.ppProntasAOCount || 0) + (summary.liqObedeceCount || 0) + (summary.liqNaoObedeceCount || 0);
+  }, [summary]);
+
+  // Filter rows by stage & search term
   const filteredRows = useMemo(() => {
     if (!summary) return [];
 
@@ -107,20 +184,36 @@ export const ExtratoAuditoriaEmpresaModal: React.FC<ExtratoAuditoriaEmpresaModal
       const q = searchTerm.toLowerCase().trim();
       if (!q) return true;
 
-      const matchesDoc = r.documentNumber.toLowerCase().includes(q);
-      const matchesFile = r.sourceFileName.toLowerCase().includes(q);
+      const matchesDoc = (r.documentNumber || '').toLowerCase().includes(q);
+      const matchesPp = (r.pp || '').toLowerCase().includes(q);
+      const matchesOb = (r.ob || '').toLowerCase().includes(q);
+      const matchesFile = (r.sourceFileName || '').toLowerCase().includes(q);
       const matchesStatus = (r.status || '').toLowerCase().includes(q);
       const matchesFonte = (r.fonteRecurso || '').toLowerCase().includes(q);
+      const matchesDate = (r.date || '').toLowerCase().includes(q);
       const matchesDetails = (r.details || '').toLowerCase().includes(q);
 
-      return matchesDoc || matchesFile || matchesStatus || matchesFonte || matchesDetails;
+      return (
+        matchesDoc ||
+        matchesPp ||
+        matchesOb ||
+        matchesFile ||
+        matchesStatus ||
+        matchesFonte ||
+        matchesDate ||
+        matchesDetails
+      );
     });
   }, [summary, activeFilterStage, searchTerm]);
 
-  // Reset page when filter changes
+  const filteredSubtotal = useMemo(() => {
+    return filteredRows.reduce((acc, r) => acc + (r.value || 0), 0);
+  }, [filteredRows]);
+
+  // Reset page when filter or period changes
   useEffect(() => {
     setCurrentPage(1);
-  }, [activeFilterStage, searchTerm, pageSize]);
+  }, [activeFilterStage, searchTerm, periodMode, selectedYear, selectedMonth, pageSize]);
 
   // Paginated rows
   const totalPages = pageSize === 0 ? 1 : Math.ceil(filteredRows.length / pageSize) || 1;
@@ -130,38 +223,111 @@ export const ExtratoAuditoriaEmpresaModal: React.FC<ExtratoAuditoriaEmpresaModal
     return filteredRows.slice(start, start + pageSize);
   }, [filteredRows, currentPage, pageSize]);
 
-  if (!supplier || !summary) return null;
+  if (!supplier || !summary || !baseSummary || !paymentsBreakdown) return null;
 
-  const handleExport = () => {
+  const handleExportExcel = () => {
     exportCompanyAuditToExcel(summary);
+  };
+
+  const handleExportPdf = () => {
+    exportCompanyAuditToPdf(baseSummary, activePeriodSelection);
   };
 
   const handlePrint = () => {
     window.print();
   };
 
-  const getSourceBadgeStyle = (sourceType: string, status?: string) => {
-    if (status && (status.includes('PPCB') || status.includes('PPNC') || status.includes('Enviada a Banco'))) {
-      return 'bg-blue-100 text-blue-950 border-blue-400 font-extrabold';
-    }
-    if (status && (status.includes('AO') || status.includes('PP Pronta'))) {
-      return 'bg-emerald-100 text-emerald-950 border-emerald-400 font-extrabold';
-    }
+  const getSourceBadgeStyle = (sourceType: string) => {
     switch (sourceType) {
       case 'base_pps':
       case 'pp_prontas':
-        return 'bg-emerald-100 text-emerald-900 border-emerald-300';
+        return 'bg-emerald-50 text-emerald-900 border-emerald-300';
       case 'obedece':
-        return 'bg-blue-100 text-blue-900 border-blue-300';
+        return 'bg-blue-50 text-blue-900 border-blue-300';
       case 'nao_obedece':
-        return 'bg-amber-100 text-amber-900 border-amber-300';
+        return 'bg-amber-50 text-amber-900 border-amber-300';
       case 'pagamentos_emitidos':
-        return 'bg-purple-100 text-purple-900 border-purple-300';
+        return 'bg-purple-50 text-purple-900 border-purple-300';
       case 'status_banco':
-        return 'bg-teal-100 text-teal-900 border-teal-300';
+        return 'bg-teal-50 text-teal-900 border-teal-300';
+      case 'publicacao':
+        return 'bg-indigo-50 text-indigo-900 border-indigo-300';
+      case 'natureza_despesa':
+        return 'bg-violet-50 text-violet-900 border-violet-300';
       default:
         return 'bg-slate-100 text-slate-800 border-slate-200';
     }
+  };
+
+  const getStatusBadgeStyle = (status?: string) => {
+    const up = (status || '').toUpperCase();
+    if (up.includes('PPCB') || up.includes('CB') || up.includes('PAGA') || up.includes('PAGO') || up.includes('CONFIRMADA')) {
+      return 'bg-teal-100 text-teal-950 border-teal-300';
+    }
+    if (up.includes('AO') || up.includes('PP PRONTA')) {
+      return 'bg-emerald-100 text-emerald-950 border-emerald-300';
+    }
+    if (up.includes('CANCEL') || up.includes('REJEIT') || up.includes('RJ') || up.includes('ERRO')) {
+      return 'bg-rose-100 text-rose-900 border-rose-300';
+    }
+    if (up.includes('OBEDECE') && !up.includes('NÃO')) {
+      return 'bg-blue-100 text-blue-900 border-blue-300';
+    }
+    if (up.includes('NÃO OBEDECE') || up.includes('NAO OBEDECE') || up.includes('PENDENTE')) {
+      return 'bg-amber-100 text-amber-950 border-amber-300';
+    }
+    return 'bg-slate-100 text-slate-700 border-slate-200';
+  };
+
+  const getRowHighlightClass = (status?: string) => {
+    const up = (status || '').toUpperCase();
+    if (up.includes('PPCB') || up.includes('CB') || up.includes('PAGA') || up.includes('PAGO')) {
+      return 'bg-teal-50/25 hover:bg-teal-50/60';
+    }
+    if (up.includes('AO') || up.includes('PP PRONTA')) {
+      return 'bg-emerald-50/25 hover:bg-emerald-50/60';
+    }
+    if (up.includes('CANCEL') || up.includes('REJEIT') || up.includes('RJ')) {
+      return 'bg-rose-50/25 hover:bg-rose-50/50';
+    }
+    return 'hover:bg-slate-50';
+  };
+
+  const renderDocumentDisplay = (row: (typeof paginatedRows)[number]) => {
+    const parts: Array<{ label: string; value: string; cls: string }> = [];
+    const cleanMain = formatCleanNL(row.documentNumber);
+    const hasMainNl = cleanMain && cleanMain !== 'NL Pendente' && !cleanMain.startsWith('OB:') && !cleanMain.startsWith('PP:');
+
+    if (hasMainNl && cleanMain !== row.pp && cleanMain !== row.ob) {
+      parts.push({ label: '', value: cleanMain, cls: 'bg-slate-100 text-slate-900 border-slate-200' });
+    }
+    if (row.pp) {
+      parts.push({ label: 'PP', value: row.pp, cls: 'bg-emerald-50 text-emerald-900 border-emerald-200' });
+    }
+    if (row.ob) {
+      parts.push({ label: 'OB', value: row.ob, cls: 'bg-teal-50 text-teal-900 border-teal-200' });
+    }
+
+    if (parts.length === 0) {
+      return (
+        <span className="bg-slate-100 px-2 py-0.5 rounded border border-slate-200 text-[11px] font-mono font-bold text-slate-800 inline-block">
+          {cleanMain || '—'}
+        </span>
+      );
+    }
+
+    return (
+      <div className="flex flex-wrap items-center gap-1">
+        {parts.map((p, i) => (
+          <span
+            key={i}
+            className={`px-1.5 py-0.5 rounded border text-[11px] font-mono font-bold inline-block ${p.cls}`}
+          >
+            {p.label ? `${p.label}: ${p.value}` : p.value}
+          </span>
+        ))}
+      </div>
+    );
   };
 
   return (
@@ -193,7 +359,12 @@ export const ExtratoAuditoriaEmpresaModal: React.FC<ExtratoAuditoriaEmpresaModal
                 {summary.supplierName}
               </h2>
               <p className="text-xs text-emerald-200/80 font-mono mt-0.5">
-                CNPJ/CPF: <strong className="text-white">{summary.cnpj && summary.cnpj !== 'N/I' ? summary.cnpj : (resolveCnpj(summary.supplierName) || 'Não informado')}</strong>
+                CNPJ/CPF:{' '}
+                <strong className="text-white">
+                  {summary.cnpj && summary.cnpj !== 'N/I'
+                    ? summary.cnpj
+                    : resolveCnpj(summary.supplierName) || 'Não informado'}
+                </strong>
               </p>
             </div>
           </div>
@@ -201,16 +372,16 @@ export const ExtratoAuditoriaEmpresaModal: React.FC<ExtratoAuditoriaEmpresaModal
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => exportCompanyAuditToPdf(summary)}
+              onClick={handleExportPdf}
               className="px-3.5 py-2 bg-red-600 hover:bg-red-500 text-white text-xs font-bold rounded-xl transition flex items-center gap-1.5 cursor-pointer shadow-md shadow-red-600/20 active:scale-95"
-              title="Gerar Relatório em PDF com divisão mensal de pagamentos"
+              title="Gerar Relatório em PDF conforme o período selecionado"
             >
               <FileText className="w-3.5 h-3.5" />
               <span className="hidden sm:inline">Exportar PDF</span>
             </button>
             <button
               type="button"
-              onClick={handleExport}
+              onClick={handleExportExcel}
               className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold rounded-xl transition flex items-center gap-1.5 cursor-pointer shadow-md shadow-emerald-600/20 active:scale-95"
               title="Exportar Extrato Geral para Excel"
             >
@@ -237,108 +408,172 @@ export const ExtratoAuditoriaEmpresaModal: React.FC<ExtratoAuditoriaEmpresaModal
         </div>
 
         {/* Modal Scrollable Body */}
-        <div className="overflow-y-auto flex-1 p-6 space-y-6">
-          {/* Financial Summary Cards */}
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
-            {/* Soma Bruta Geral */}
+        <div className="overflow-y-auto flex-1 p-6 space-y-5">
+          {/* Period Selector Bar */}
+          <div className="bg-slate-50 border border-slate-200 rounded-2xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-center gap-2 text-xs font-bold text-slate-700">
+              <Calendar className="w-4 h-4 text-emerald-700 shrink-0" />
+              <span>Período de Apuração:</span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="inline-flex items-center bg-white border border-slate-200 rounded-xl p-1 gap-1">
+                <button
+                  type="button"
+                  onClick={() => setPeriodMode('completo')}
+                  className={`px-3 py-1 rounded-lg text-xs font-bold transition cursor-pointer ${
+                    periodMode === 'completo'
+                      ? 'bg-slate-900 text-white shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+                  }`}
+                >
+                  Completo
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPeriodMode('anual')}
+                  className={`px-3 py-1 rounded-lg text-xs font-bold transition cursor-pointer ${
+                    periodMode === 'anual'
+                      ? 'bg-slate-900 text-white shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+                  }`}
+                >
+                  Total Anual
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPeriodMode('mensal')}
+                  className={`px-3 py-1 rounded-lg text-xs font-bold transition cursor-pointer ${
+                    periodMode === 'mensal'
+                      ? 'bg-slate-900 text-white shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+                  }`}
+                >
+                  Mensal
+                </button>
+              </div>
+
+              {periodMode === 'anual' && (
+                <select
+                  value={selectedYear}
+                  onChange={(e) => setSelectedYear(e.target.value)}
+                  className="px-3 py-1.5 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 cursor-pointer"
+                >
+                  {availableYears.map((yr) => (
+                    <option key={yr} value={yr}>
+                      Ano {yr}
+                    </option>
+                  ))}
+                </select>
+              )}
+
+              {periodMode === 'mensal' && (
+                <select
+                  value={selectedMonth}
+                  onChange={(e) => setSelectedMonth(e.target.value)}
+                  className="px-3 py-1.5 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 cursor-pointer"
+                  disabled={availableMonths.length === 0}
+                >
+                  {availableMonths.length === 0 ? (
+                    <option value="">Sem datas mensais</option>
+                  ) : (
+                    availableMonths.map((m) => (
+                      <option key={m.key} value={m.key}>
+                        {m.label}
+                      </option>
+                    ))
+                  )}
+                </select>
+              )}
+            </div>
+          </div>
+
+          {/* 5 Aligned Financial Summary Cards (Matching Main Panel Columns) */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+            {/* 1. Valor Total */}
             <div className="bg-slate-900 text-white rounded-2xl p-3.5 space-y-1 shadow-xs border border-slate-800">
               <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">
-                Soma Bruta Geral
+                Valor Total
               </span>
-              <span className="text-sm sm:text-base font-black font-mono block text-emerald-400 break-words leading-tight" title={formatBRL(summary.totalConsolidatedValue)}>
+              <span
+                className="text-sm sm:text-base font-black tabular-nums block text-emerald-400 break-words leading-tight"
+                title={formatBRL(summary.totalConsolidatedValue)}
+              >
                 {formatBRL(summary.totalConsolidatedValue)}
               </span>
-              <span className="text-[10px] text-slate-400 block">
-                {summary.allRows.length} lançamentos
+              <span className="text-[10px] text-slate-400 tabular-nums block">
+                {consolidatedActiveCount} registro(s) ativos
               </span>
             </div>
 
-            {/* Base de PPs */}
-            <div className="bg-emerald-50/60 rounded-2xl p-3.5 space-y-1 border border-emerald-200">
+            {/* 2. Base de PPs */}
+            <div className="bg-emerald-50/70 rounded-2xl p-3.5 space-y-1 border border-emerald-200">
               <span className="text-[10px] font-bold text-emerald-800 uppercase tracking-wider block">
                 Base de PPs
               </span>
-              <span className="text-sm sm:text-base font-black font-mono block text-emerald-950 break-words leading-tight" title={formatBRL(summary.ppProntasAOValue || summary.ppProntasValue)}>
-                {formatBRL(summary.ppProntasAOValue || summary.ppProntasValue)}
+              <span
+                className="text-sm sm:text-base font-black tabular-nums block text-emerald-950 break-words leading-tight"
+                title={formatBRL(summary.ppProntasAOValue || 0)}
+              >
+                {formatBRL(summary.ppProntasAOValue || 0)}
               </span>
-              <span className="text-[10px] text-emerald-700 block">
-                {summary.ppProntasAOCount || summary.ppProntasCount} registros
+              <span className="text-[10px] text-emerald-700 tabular-nums block">
+                {summary.ppProntasAOCount || 0} registro(s) AO
               </span>
             </div>
 
-            {/* Enviadas a Banco (PPCB / PPNC) - se houver transição */}
-            {(summary.enviadasBancoCount || 0) > 0 && (
-              <div className="bg-blue-50/60 rounded-2xl p-3.5 space-y-1 border border-blue-300">
-                <span className="text-[10px] font-bold text-blue-900 uppercase tracking-wider block">
-                  Enviadas a Banco
-                </span>
-                <span className="text-sm sm:text-base font-black font-mono block text-blue-950 break-words leading-tight" title={formatBRL(summary.enviadasBancoValue || 0)}>
-                  {formatBRL(summary.enviadasBancoValue || 0)}
-                </span>
-                <span className="text-[10px] text-blue-800 font-bold block">
-                  {summary.enviadasBancoCount} (PPCB / PPNC)
-                </span>
-              </div>
-            )}
-
-            {/* Liquidado - Obedece */}
-            <div className="bg-blue-50/60 rounded-2xl p-3.5 space-y-1 border border-blue-200">
+            {/* 3. Liquidado - Obedece */}
+            <div className="bg-blue-50/70 rounded-2xl p-3.5 space-y-1 border border-blue-200">
               <span className="text-[10px] font-bold text-blue-800 uppercase tracking-wider block">
                 Liquidado - Obedece
               </span>
-              <span className="text-sm sm:text-base font-black font-mono block text-blue-950 break-words leading-tight" title={formatBRL(summary.liqObedeceValue)}>
+              <span
+                className="text-sm sm:text-base font-black tabular-nums block text-blue-950 break-words leading-tight"
+                title={formatBRL(summary.liqObedeceValue)}
+              >
                 {formatBRL(summary.liqObedeceValue)}
               </span>
-              <span className="text-[10px] text-blue-700 block">
-                {summary.liqObedeceCount} registros
+              <span className="text-[10px] text-blue-700 tabular-nums block">
+                {summary.liqObedeceCount} registro(s)
               </span>
             </div>
 
-            {/* Liquidado - Não Obedece */}
-            <div className="bg-amber-50/60 rounded-2xl p-3.5 space-y-1 border border-amber-200">
+            {/* 4. Liquidado - Não Obedece */}
+            <div className="bg-amber-50/70 rounded-2xl p-3.5 space-y-1 border border-amber-200">
               <span className="text-[10px] font-bold text-amber-800 uppercase tracking-wider block">
                 Liquidado - Não Obedece
               </span>
-              <span className="text-sm sm:text-base font-black font-mono block text-amber-950 break-words leading-tight" title={formatBRL(summary.liqNaoObedeceValue)}>
+              <span
+                className="text-sm sm:text-base font-black tabular-nums block text-amber-950 break-words leading-tight"
+                title={formatBRL(summary.liqNaoObedeceValue)}
+              >
                 {formatBRL(summary.liqNaoObedeceValue)}
               </span>
-              <span className="text-[10px] text-amber-700 block">
-                {summary.liqNaoObedeceCount} registros
+              <span className="text-[10px] text-amber-700 tabular-nums block">
+                {summary.liqNaoObedeceCount} registro(s)
               </span>
             </div>
 
-            {/* Quebra de Ordem (AO) - se houver */}
-            {(summary.quebraOrdemCount || 0) > 0 && (
-              <div className="bg-purple-50/60 rounded-2xl p-3.5 space-y-1 border border-purple-200">
-                <span className="text-[10px] font-bold text-purple-800 uppercase tracking-wider block">
-                  Quebra Ordem (AO)
-                </span>
-                <span className="text-sm sm:text-base font-black font-mono block text-purple-950 break-words leading-tight" title={formatBRL(summary.quebraOrdemValue)}>
-                  {formatBRL(summary.quebraOrdemValue)}
-                </span>
-                <span className="text-[10px] text-purple-700 block">
-                  {summary.quebraOrdemCount} OBs emitidas
-                </span>
-              </div>
-            )}
-
-            {/* Status Banco */}
-            <div className="bg-teal-50/60 rounded-2xl p-3.5 space-y-1 border border-teal-200">
+            {/* 5. Pago no Banco (OBs) */}
+            <div className="bg-teal-50/70 rounded-2xl p-3.5 space-y-1 border border-teal-200">
               <span className="text-[10px] font-bold text-teal-800 uppercase tracking-wider block">
-                Status Banco
+                Pago no Banco (OBs)
               </span>
-              <span className="text-sm sm:text-base font-black font-mono block text-teal-950 break-words leading-tight">
-                {summary.bancoRecordsCount} reg.
+              <span
+                className="text-sm sm:text-base font-black tabular-nums block text-teal-950 break-words leading-tight"
+                title={formatBRL(paymentsBreakdown.totalPago)}
+              >
+                {formatBRL(paymentsBreakdown.totalPago)}
               </span>
-              <span className="text-[10px] text-teal-700 block">
-                {summary.bancoConfirmedCount} confirmados
+              <span className="text-[10px] text-teal-700 tabular-nums block">
+                {paymentsBreakdown.confirmedBankOrders.length} OB(s) confirmada(s)
               </span>
             </div>
           </div>
 
           {/* Filter Bar */}
           <div className="bg-slate-50 p-4 rounded-2xl border border-slate-200 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
-            {/* Stage filter pills */}
+            {/* Stage filter buttons */}
             <div className="flex items-center gap-1.5 overflow-x-auto pb-1 sm:pb-0">
               <button
                 type="button"
@@ -361,7 +596,7 @@ export const ExtratoAuditoriaEmpresaModal: React.FC<ExtratoAuditoriaEmpresaModal
                     : 'bg-white text-blue-800 hover:bg-blue-50 border border-blue-200'
                 }`}
               >
-                Liquidações - Obedece ({summary.liqObedeceCount})
+                Obedece ({summary.liqObedeceCount})
               </button>
 
               <button
@@ -373,7 +608,7 @@ export const ExtratoAuditoriaEmpresaModal: React.FC<ExtratoAuditoriaEmpresaModal
                     : 'bg-white text-amber-800 hover:bg-amber-50 border border-amber-200'
                 }`}
               >
-                Liquidações - Não Obedece ({summary.liqNaoObedeceCount})
+                Não Obedece ({summary.liqNaoObedeceCount})
               </button>
 
               <button
@@ -385,7 +620,7 @@ export const ExtratoAuditoriaEmpresaModal: React.FC<ExtratoAuditoriaEmpresaModal
                     : 'bg-white text-teal-800 hover:bg-teal-50 border border-teal-200'
                 }`}
               >
-                Ordens bancárias ({summary.bancoRecordsCount || 0})
+                Ordens Bancárias ({summary.bancoRecordsCount || 0})
               </button>
 
               {summary.ppProntasCount > 0 && (
@@ -410,7 +645,7 @@ export const ExtratoAuditoriaEmpresaModal: React.FC<ExtratoAuditoriaEmpresaModal
                 type="text"
                 value={searchTerm}
                 onChange={(e) => setSearchTerm(e.target.value)}
-                placeholder="Filtrar por documento, processo, etc..."
+                placeholder="Buscar NL, PP, OB, situação, fonte..."
                 className="w-full pl-8 pr-3 py-1.5 bg-white border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
               />
             </div>
@@ -421,20 +656,22 @@ export const ExtratoAuditoriaEmpresaModal: React.FC<ExtratoAuditoriaEmpresaModal
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse text-xs">
                 <thead>
-                  <tr className="bg-slate-100/80 text-slate-700 font-extrabold uppercase tracking-wider border-b border-slate-200 text-[11px]">
+                  <tr className="bg-slate-100/90 text-slate-700 font-extrabold uppercase tracking-wider border-b border-slate-200 text-[11px]">
                     <th className="py-3 px-3 text-center w-10">#</th>
-                    <th className="py-3 px-3 w-40">LIQUIDAÇÃO</th>
-                    <th className="py-3 px-3 w-44 font-mono">NÚMERO DA LIQUIDAÇÃO</th>
-                    <th className="py-3 px-3 text-right w-32 font-mono">VALOR (R$)</th>
-                    <th className="py-3 px-3 text-center w-36">PUBLICAR</th>
-                    <th className="py-3 px-3 min-w-[120px]">FONTE DE RECURSO</th>
+                    <th className="py-3 px-3 w-24 text-center">Data</th>
+                    <th className="py-3 px-3 w-40">Etapa / Origem</th>
+                    <th className="py-3 px-3 min-w-[180px]">Documento (NL / PP / OB)</th>
+                    <th className="py-3 px-3 min-w-[140px]">Situação</th>
+                    <th className="py-3 px-3 w-24 text-center">Fonte</th>
+                    <th className="py-3 px-3 text-right w-32">Valor (R$)</th>
+                    <th className="py-3 px-3 text-center w-28">Publicar</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 font-medium">
                   {paginatedRows.length === 0 ? (
                     <tr>
-                      <td colSpan={6} className="py-10 text-center text-slate-400 italic">
-                        Nenhuma ocorrência encontrada para este filtro.
+                      <td colSpan={8} className="py-10 text-center text-slate-400 italic">
+                        Nenhuma ocorrência encontrada para o período e filtro selecionados.
                       </td>
                     </tr>
                   ) : (
@@ -442,24 +679,38 @@ export const ExtratoAuditoriaEmpresaModal: React.FC<ExtratoAuditoriaEmpresaModal
                       const realIndex = pageSize === 0 ? idx + 1 : (currentPage - 1) * pageSize + idx + 1;
                       const isSelected = paraPublicarService.isSelected(row.documentNumber, summary.cnpj);
                       return (
-                        <tr key={row.id} className="hover:bg-slate-50 transition-colors">
-                          <td className="py-2.5 px-3 text-center font-mono text-[11px] text-slate-400 border-r border-slate-100">
+                        <tr key={row.id} className={`transition-colors ${getRowHighlightClass(row.status)}`}>
+                          <td className="py-2.5 px-3 text-center tabular-nums text-[11px] text-slate-400 border-r border-slate-100">
                             {realIndex}
                           </td>
+                          <td className="py-2.5 px-3 text-center tabular-nums text-[11px] text-slate-600 border-r border-slate-100 whitespace-nowrap">
+                            {row.date || '—'}
+                          </td>
                           <td className="py-2.5 px-3 border-r border-slate-100">
-                            <span className={`inline-block px-2 py-0.5 rounded-md text-[10px] font-extrabold border ${getSourceBadgeStyle(row.sourceType, row.status)}`}>
+                            <span
+                              className={`inline-block px-2 py-0.5 rounded-md text-[10px] font-bold border ${getSourceBadgeStyle(row.sourceType)}`}
+                              title={row.sourceFileName}
+                            >
                               {row.sourceLabel}
                             </span>
                           </td>
-                          <td className="py-2.5 px-3 font-mono font-bold text-slate-900 border-r border-slate-100">
-                            <span className="bg-slate-100 px-2 py-0.5 rounded border border-slate-200 text-[11px] font-mono font-bold text-slate-900 inline-block">
-                              {formatCleanNL(row.documentNumber)}
+                          <td className="py-2.5 px-3 border-r border-slate-100">
+                            {renderDocumentDisplay(row)}
+                          </td>
+                          <td className="py-2.5 px-3 border-r border-slate-100">
+                            <span
+                              className={`inline-block px-2 py-0.5 rounded-md text-[10px] font-bold border ${getStatusBadgeStyle(row.status)}`}
+                            >
+                              {row.status || '—'}
                             </span>
                           </td>
-                          <td className="py-2.5 px-3 text-right font-mono font-bold text-slate-900 border-r border-slate-100">
+                          <td className="py-2.5 px-3 text-center text-slate-700 text-[11px] font-mono font-bold border-r border-slate-100 whitespace-nowrap">
+                            {row.fonteRecurso || '0.6.00'}
+                          </td>
+                          <td className="py-2.5 px-3 text-right tabular-nums font-bold text-slate-900 border-r border-slate-100 whitespace-nowrap">
                             {formatBRL(row.value)}
                           </td>
-                          <td className="py-2.5 px-3 text-center border-r border-slate-100">
+                          <td className="py-2.5 px-3 text-center">
                             <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
                               <input
                                 type="checkbox"
@@ -486,18 +737,28 @@ export const ExtratoAuditoriaEmpresaModal: React.FC<ExtratoAuditoriaEmpresaModal
                                     : 'text-slate-500 hover:text-slate-800'
                                 }`}
                               >
-                                {isSelected ? 'Selecionado' : 'Publicar'}
+                                {isSelected ? 'Sim' : 'Publicar'}
                               </span>
                             </label>
-                          </td>
-                          <td className="py-2.5 px-3 text-slate-700 text-[11px] font-mono font-bold">
-                            {row.fonteRecurso || '0.6.00'}
                           </td>
                         </tr>
                       );
                     })
                   )}
                 </tbody>
+                {filteredRows.length > 0 && (
+                  <tfoot>
+                    <tr className="bg-slate-100/90 border-t-2 border-slate-300 font-extrabold text-slate-900">
+                      <td colSpan={6} className="py-3 px-3 text-right uppercase text-[11px] tracking-wider">
+                        Subtotal Filtrado ({filteredRows.length} {filteredRows.length === 1 ? 'registro' : 'registros'}):
+                      </td>
+                      <td className="py-3 px-3 text-right tabular-nums text-xs text-emerald-900 whitespace-nowrap border-l border-slate-200">
+                        {formatBRL(filteredSubtotal)}
+                      </td>
+                      <td className="py-3 px-3" />
+                    </tr>
+                  </tfoot>
+                )}
               </table>
             </div>
           </div>
@@ -505,7 +766,7 @@ export const ExtratoAuditoriaEmpresaModal: React.FC<ExtratoAuditoriaEmpresaModal
           {/* Pagination */}
           {pageSize > 0 && totalPages > 1 && (
             <div className="flex items-center justify-between text-xs text-slate-500 pt-2">
-              <div>
+              <div className="tabular-nums">
                 Página <strong>{currentPage}</strong> de <strong>{totalPages}</strong> ({filteredRows.length} registros)
               </div>
               <div className="flex items-center gap-1.5">
@@ -516,7 +777,7 @@ export const ExtratoAuditoriaEmpresaModal: React.FC<ExtratoAuditoriaEmpresaModal
                 >
                   <ChevronLeft className="w-4 h-4" />
                 </button>
-                <span className="font-bold text-slate-800 px-2">
+                <span className="font-bold text-slate-800 px-2 tabular-nums">
                   {currentPage} / {totalPages}
                 </span>
                 <button
@@ -532,7 +793,10 @@ export const ExtratoAuditoriaEmpresaModal: React.FC<ExtratoAuditoriaEmpresaModal
         </div>
 
         {/* Modal Footer */}
-        <div className="bg-slate-50 px-6 py-4 border-t border-slate-200 flex items-center justify-end shrink-0">
+        <div className="bg-slate-50 px-6 py-4 border-t border-slate-200 flex items-center justify-between gap-3 shrink-0">
+          <span className="text-[11px] text-slate-500 font-medium">
+            Recorte ativo: <strong className="text-slate-700">{activePeriodSelection.label}</strong>
+          </span>
           <button
             type="button"
             onClick={onClose}

@@ -27,11 +27,11 @@ import { PublicacaoView } from './components/views/PublicacaoView';
 import { ParaPublicarView } from './components/views/ParaPublicarView';
 import { ExtratoAuditoriaEmpresaModal } from './components/ExtratoAuditoriaEmpresaModal';
 import { ToastAlertContainer } from './components/ToastAlertContainer';
-import { ModalAuditoriaML } from './components/ModalAuditoriaML';
+import { ModalConciliacaoNlPp } from './components/ModalConciliacaoNlPp';
 import { ModalVerificacaoNotificacao } from './components/ModalVerificacaoNotificacao';
 import { ModalHistoricoNotificacoes } from './components/ModalHistoricoNotificacoes';
 import { toastAlertService } from './utils/toastAlertService';
-import { mlInferenceService, getPendingInferences } from './utils/machineLearningInferenceService';
+import { conciliacaoNlPpService } from './utils/conciliacaoNlPpService';
 import { ToastAlert } from './types';
 import {
   OrdemBancariaItem,
@@ -201,8 +201,8 @@ export function App() {
   const [auditedSupplier, setAuditedSupplier] = useState<{ name: string; cnpj: string } | null>(null);
 
   // State for NL/PP Reconciliation & Retention Audit Modal
-  const [isModalMLOpen, setIsModalMLOpen] = useState(false);
-  const [pendingMLCount, setPendingMLCount] = useState(0);
+  const [isModalConciliacaoOpen, setIsModalConciliacaoOpen] = useState(false);
+  const [pendingConciliacoesCount, setPendingConciliacoesCount] = useState(0);
 
   // State for Toast Notification Verification / Alteration Modal
   const [selectedToastForVerification, setSelectedToastForVerification] = useState<ToastAlert | null>(null);
@@ -220,16 +220,16 @@ export function App() {
     updateAlerts();
     const unsubAlerts = toastAlertService.subscribe(updateAlerts);
 
-    const updateML = () => {
-      const count = mlInferenceService.getPendingMatchesCount();
-      setPendingMLCount((prev) => (prev !== count ? count : prev));
+    const updateConciliacao = () => {
+      const count = conciliacaoNlPpService.getPendingConciliacoesCount();
+      setPendingConciliacoesCount((prev) => (prev !== count ? count : prev));
     };
-    updateML();
-    const unsubML = mlInferenceService.subscribe(updateML);
+    updateConciliacao();
+    const unsubConciliacao = conciliacaoNlPpService.subscribe(updateConciliacao);
 
     return () => {
       unsubAlerts();
-      unsubML();
+      unsubConciliacao();
     };
   }, []);
 
@@ -466,14 +466,14 @@ export function App() {
           }
 
           try {
-            mlInferenceService.processFilesForInference(realFiles, obStored?.items || null);
-          } catch (mlErr) {
-            console.warn('Erro ao inferir ML no boot:', mlErr);
+            conciliacaoNlPpService.processarConciliacao(realFiles, obStored?.items || null);
+          } catch (concErr) {
+            console.warn('Erro ao processar conciliação NL/PP no boot:', concErr);
           }
         } else if (obStored?.items && obStored.items.length > 0) {
           try {
             toastAlertService.forceUpdateBaseline([], obStored.items);
-            mlInferenceService.processFilesForInference([], obStored.items);
+            conciliacaoNlPpService.processarConciliacao([], obStored.items);
           } catch (_) {}
           try {
             const cachedRaw = localStorage.getItem('painel_fes_metrics_cache_v1');
@@ -585,7 +585,7 @@ export function App() {
       alertAnalysisTimeoutRef.current = null;
       const targetOBs = currentOBs !== undefined ? currentOBs : ordensBancariasListRef.current;
       toastAlertService.analyzeFileTransitions(currentFiles, targetOBs);
-      mlInferenceService.processFilesForInference(currentFiles, targetOBs);
+      conciliacaoNlPpService.processarConciliacao(currentFiles, targetOBs);
     }, 250);
   };
 
@@ -606,7 +606,7 @@ export function App() {
       alertAnalysisTimeoutRef.current = null;
     }
     toastAlertService.analyzeFileTransitions(finalFiles, finalOBs);
-    mlInferenceService.processFilesForInference(finalFiles, finalOBs);
+    conciliacaoNlPpService.processarConciliacao(finalFiles, finalOBs);
     saveAppState(finalFiles, now);
     if (syncToCloud && sessionRef.current?.role === 'admin') {
       try {
@@ -893,7 +893,7 @@ export function App() {
       }, 2000);
     };
 
-    const unsubParaPublicar = paraPublicarService.subscribe(scheduleAdminPreferencesPush);
+    paraPublicarService.registerCloudSyncCallback(scheduleAdminPreferencesPush);
     const prefEvents = [
       'finance_atendimento_mensal_changed',
       'sigecon_categories_changed',
@@ -904,7 +904,7 @@ export function App() {
 
     return () => {
       unsubscribe();
-      unsubParaPublicar();
+      paraPublicarService.registerCloudSyncCallback(() => {});
       window.removeEventListener('finance_cloud_corrupted_detected', handleCloudCorruptedDetected);
       prefEvents.forEach((ev) => window.removeEventListener(ev, scheduleAdminPreferencesPush));
       if (cancelPrefPushTimer) cancelPrefPushTimer();
@@ -1134,7 +1134,7 @@ export function App() {
           });
         }
         toastAlertService.analyzeFileTransitions(currentFiles, currentOBs);
-        mlInferenceService.processFilesForInference(currentFiles, currentOBs);
+        conciliacaoNlPpService.processarConciliacao(currentFiles, currentOBs);
       } catch (err: any) {
         toastAlertService.addToast({
           tipo: 'critico',
@@ -1174,9 +1174,9 @@ export function App() {
         // 1. Salva no armazenamento local primeiro (garantia imediata)
         await saveAppState(currentFiles, now);
 
-        // 2. Analisa transições de alertas e aprendizado de máquina
+        // 2. Analisa transições de alertas e conciliação NL/PP
         toastAlertService.analyzeFileTransitions(currentFiles, currentOBs);
-        mlInferenceService.processFilesForInference(currentFiles, currentOBs);
+        conciliacaoNlPpService.processarConciliacao(currentFiles, currentOBs);
 
         // 3. Aguarda sincronização completa no Google Drive antes de notificar sucesso
         const ok = await cloudSyncService.pushToCloud(
@@ -1370,8 +1370,8 @@ export function App() {
           onExportStandaloneHtml={downloadStandaloneHtmlFile}
           onClearData={handleClearData}
           onSaveData={handleSaveData}
-          onOpenAuditoriaML={() => setIsModalMLOpen(true)}
-          pendingInferencesCount={pendingMLCount}
+          onOpenConciliacaoNlPp={() => setIsModalConciliacaoOpen(true)}
+          pendingConciliacoesCount={pendingConciliacoesCount}
           onOpenNotifications={() => setIsModalNotificacoesOpen(true)}
           unreadAlertsCount={alertsCount}
           isProcessed={metrics.isProcessed}
@@ -1575,10 +1575,10 @@ export function App() {
       )}
 
       {/* Conciliação NL/PP e Retenções Modal */}
-      {isModalMLOpen && (
-        <ModalAuditoriaML
-          isOpen={isModalMLOpen}
-          onClose={() => setIsModalMLOpen(false)}
+      {isModalConciliacaoOpen && (
+        <ModalConciliacaoNlPp
+          isOpen={isModalConciliacaoOpen}
+          onClose={() => setIsModalConciliacaoOpen(false)}
           files={files}
           ordensBancariasList={ordensBancariasList}
         />

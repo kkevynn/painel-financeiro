@@ -4,7 +4,6 @@ import {
   CheckCircle2,
   XCircle,
   ArrowRight,
-  ShieldCheck,
   Building,
   Trash2,
   CheckCheck,
@@ -17,8 +16,8 @@ import {
   Check,
   AlertCircle,
 } from 'lucide-react';
-import { InferredPaymentMatch, LearnedCreditorPattern, FileData } from '../types';
-import { mlInferenceService } from '../utils/machineLearningInferenceService';
+import { ConciliacaoNlPpItem, RegraRetencaoCredor, FileData } from '../types';
+import { conciliacaoNlPpService } from '../utils/conciliacaoNlPpService';
 import { formatBRL } from '../utils/excelParser';
 import { OrdemBancariaItem } from '../utils/ordemBancariaParser';
 import { SuggestionInput } from './common/SuggestionInput';
@@ -36,31 +35,40 @@ import {
   ObSuggestionItem,
 } from '../utils/suggestionService';
 
-interface ModalAuditoriaMLProps {
+interface ModalConciliacaoNlPpProps {
   isOpen: boolean;
   onClose: () => void;
   files?: FileData[];
   ordensBancariasList?: OrdemBancariaItem[] | null;
 }
 
-export const ModalAuditoriaML: React.FC<ModalAuditoriaMLProps> = ({
+export const ModalConciliacaoNlPp: React.FC<ModalConciliacaoNlPpProps> = ({
   isOpen,
   onClose,
   files = [],
   ordensBancariasList = null,
 }) => {
-  const [activeTab, setActiveTab] = useState<'validacao' | 'padroes'>('validacao');
+  const [activeTab, setActiveTab] = useState<'validacao' | 'regras'>('validacao');
   const [filterMode, setFilterMode] = useState<'pendentes' | 'f600' | 'confirmados' | 'all'>('pendentes');
-  const [matches, setMatches] = useState<InferredPaymentMatch[]>(() => mlInferenceService.getInferredMatches());
-  const [patterns, setPatterns] = useState<LearnedCreditorPattern[]>(() => mlInferenceService.getLearnedPatterns());
+  const [conciliacoes, setConciliacoes] = useState<ConciliacaoNlPpItem[]>(() =>
+    conciliacaoNlPpService.getConciliacoes()
+  );
+  const [regrasRetencao, setRegrasRetencao] = useState<RegraRetencaoCredor[]>(() =>
+    conciliacaoNlPpService.getRegrasRetencao()
+  );
   const [feedbackMsg, setFeedbackMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [isScanning, setIsScanning] = useState(false);
 
-  // Available suggestions from app files and OB list
   const availableNls = React.useMemo(() => extractAvailableNls(files), [files]);
-  const availablePPs = React.useMemo(() => extractAvailablePPs(files, ordensBancariasList), [files, ordensBancariasList]);
-  const availableOBs = React.useMemo(() => extractAvailableOBs(files, ordensBancariasList), [files, ordensBancariasList]);
+  const availablePPs = React.useMemo(
+    () => extractAvailablePPs(files, ordensBancariasList),
+    [files, ordensBancariasList]
+  );
+  const availableOBs = React.useMemo(
+    () => extractAvailableOBs(files, ordensBancariasList),
+    [files, ordensBancariasList]
+  );
 
   // Manual addition state
   const [isAddingManual, setIsAddingManual] = useState(false);
@@ -80,13 +88,15 @@ export const ModalAuditoriaML: React.FC<ModalAuditoriaMLProps> = ({
   const [editSituacao, setEditSituacao] = useState('AO');
   const [editValorPP, setEditValorPP] = useState('');
 
-  // Suggestions for manual addition form
   const manualNlSuggestions = React.useMemo(() => {
     return searchNls(manualNL, availableNls, 10).map((it) => ({
       id: `man_nl_${it.cleanDoc}`,
       title: it.nlNumero,
       badge: it.fonteLabel || (it.fonteTipo === 'federal' ? 'Fonte 0.600' : 'Fonte 0.500'),
-      badgeColor: it.fonteTipo === 'federal' ? 'bg-blue-50 text-blue-900 border-blue-200' : 'bg-emerald-50 text-emerald-900 border-emerald-200',
+      badgeColor:
+        it.fonteTipo === 'federal'
+          ? 'bg-blue-50 text-blue-900 border-blue-200'
+          : 'bg-emerald-50 text-emerald-900 border-emerald-200',
       subtitle: `${it.fornecedor} • ${it.cnpj ? `CNPJ: ${it.cnpj}` : ''} • ${it.stage === 'obedece' ? 'Fila Obedece' : 'Não Obedece'}`,
       extraInfo: formatBRL(it.valor),
       data: it,
@@ -98,7 +108,9 @@ export const ModalAuditoriaML: React.FC<ModalAuditoriaMLProps> = ({
       id: `man_pp_${it.cleanNum}`,
       title: it.ppNumero,
       badge: it.situacao || 'AO',
-      badgeColor: it.situacao?.includes('CB') ? 'bg-emerald-50 text-emerald-800 border-emerald-200' : 'bg-blue-50 text-blue-800 border-blue-200',
+      badgeColor: it.situacao?.includes('CB')
+        ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+        : 'bg-blue-50 text-blue-800 border-blue-200',
       subtitle: `${it.fornecedor || 'Credor'} • ${it.obNumero ? `OB: ${it.obNumero}` : 'Sem OB'}`,
       extraInfo: it.valor ? formatBRL(it.valor) : undefined,
       data: it,
@@ -117,7 +129,6 @@ export const ModalAuditoriaML: React.FC<ModalAuditoriaMLProps> = ({
     }));
   }, [manualOB, availableOBs]);
 
-  // Suggestions for inline edit form
   const editPpSuggestions = React.useMemo(() => {
     return searchPPs(editPP, availablePPs, 10).map((it) => ({
       id: `edit_pp_${it.cleanNum}`,
@@ -142,7 +153,6 @@ export const ModalAuditoriaML: React.FC<ModalAuditoriaMLProps> = ({
     }));
   }, [editOB, availableOBs]);
 
-  // Lock background scroll when open
   useEffect(() => {
     if (!isOpen) return;
     const origOverflow = document.body.style.overflow;
@@ -152,15 +162,14 @@ export const ModalAuditoriaML: React.FC<ModalAuditoriaMLProps> = ({
     };
   }, [isOpen]);
 
-  const handleRunAudit = () => {
+  const handleRunConciliacao = () => {
     setIsScanning(true);
-    // Defer execution so the UI thread updates the spinner without lag
     setTimeout(() => {
-      mlInferenceService.processFilesForInference(files, ordensBancariasList, true);
-      setMatches(mlInferenceService.getInferredMatches());
-      setPatterns(mlInferenceService.getLearnedPatterns());
-      const count = mlInferenceService.getInferredMatches().length;
-      setFeedbackMsg(`Auditoria finalizada! ${count} amostras detectadas.`);
+      conciliacaoNlPpService.processarConciliacao(files, ordensBancariasList, true);
+      setConciliacoes(conciliacaoNlPpService.getConciliacoes());
+      setRegrasRetencao(conciliacaoNlPpService.getRegrasRetencao());
+      const count = conciliacaoNlPpService.getConciliacoes().length;
+      setFeedbackMsg(`Conciliação finalizada! ${count} vínculo(s) identificado(s).`);
       setIsScanning(false);
       setTimeout(() => setFeedbackMsg(null), 3500);
     }, 40);
@@ -169,41 +178,36 @@ export const ModalAuditoriaML: React.FC<ModalAuditoriaMLProps> = ({
   useEffect(() => {
     if (!isOpen) return;
 
-    // Load available cached matches instantly so the modal opens with 0 latency
-    setMatches(mlInferenceService.getInferredMatches());
-    setPatterns(mlInferenceService.getLearnedPatterns());
+    setConciliacoes(conciliacaoNlPpService.getConciliacoes());
+    setRegrasRetencao(conciliacaoNlPpService.getRegrasRetencao());
 
-    // If no matches are cached yet and files are present, process asynchronously
-    if (mlInferenceService.getInferredMatches().length === 0 && (files.length > 0 || (ordensBancariasList && ordensBancariasList.length > 0))) {
+    if (
+      conciliacaoNlPpService.getConciliacoes().length === 0 &&
+      (files.length > 0 || (ordensBancariasList && ordensBancariasList.length > 0))
+    ) {
       setIsScanning(true);
       const timer = setTimeout(() => {
-        mlInferenceService.processFilesForInference(files, ordensBancariasList);
-        setMatches(mlInferenceService.getInferredMatches());
-        setPatterns(mlInferenceService.getLearnedPatterns());
+        conciliacaoNlPpService.processarConciliacao(files, ordensBancariasList);
+        setConciliacoes(conciliacaoNlPpService.getConciliacoes());
+        setRegrasRetencao(conciliacaoNlPpService.getRegrasRetencao());
         setIsScanning(false);
       }, 50);
       return () => clearTimeout(timer);
     }
 
     const refreshData = () => {
-      setMatches(mlInferenceService.getInferredMatches());
-      setPatterns(mlInferenceService.getLearnedPatterns());
+      setConciliacoes(conciliacaoNlPpService.getConciliacoes());
+      setRegrasRetencao(conciliacaoNlPpService.getRegrasRetencao());
     };
 
-    const unsubscribe = mlInferenceService.subscribe(refreshData);
+    const unsubscribe = conciliacaoNlPpService.subscribe(refreshData);
     return () => unsubscribe();
   }, [isOpen, files, ordensBancariasList]);
 
   if (!isOpen) return null;
 
-  // RULE: "Na análise de auditoria, está me mostrando liquidações de cpf, quero que me mostre apenas de cnpj"
-  const cnpjMatches = matches.filter((m) => {
+  const cnpjMatches = conciliacoes.filter((m) => {
     const digits = (m.cnpj || '').replace(/\D/g, '');
-    return digits.length !== 11;
-  });
-
-  const cnpjPatterns = patterns.filter((p) => {
-    const digits = (p.cnpj || '').replace(/\D/g, '');
     return digits.length !== 11;
   });
 
@@ -219,24 +223,24 @@ export const ModalAuditoriaML: React.FC<ModalAuditoriaMLProps> = ({
   });
 
   const handleConfirm = (id: string, credor: string) => {
-    mlInferenceService.confirmMatch(id);
-    setFeedbackMsg(`Conversão confirmada e memorizada para "${credor}".`);
+    conciliacaoNlPpService.confirmarVinculo(id);
+    setFeedbackMsg(`Vínculo confirmado e retenção registrada para "${credor}".`);
     setTimeout(() => setFeedbackMsg(null), 4000);
   };
 
   const handleReject = (id: string) => {
-    mlInferenceService.rejectMatch(id);
-    setFeedbackMsg('Conversão descartada.');
+    conciliacaoNlPpService.rejeitarVinculo(id);
+    setFeedbackMsg('Vínculo descartado.');
     setTimeout(() => setFeedbackMsg(null), 3000);
   };
 
   const handleReopen = (id: string) => {
-    mlInferenceService.reopenMatch(id);
+    conciliacaoNlPpService.reabrirVinculo(id);
   };
 
   const handleConfirmAll = () => {
-    mlInferenceService.confirmAllHighConfidence();
-    setFeedbackMsg('Todas as amostras consistentes foram confirmadas e memorizadas!');
+    conciliacaoNlPpService.confirmarTodasAltaConfianca();
+    setFeedbackMsg('Todos os vínculos consistentes foram confirmados e registrados!');
     setTimeout(() => setFeedbackMsg(null), 4000);
   };
 
@@ -251,7 +255,7 @@ export const ModalAuditoriaML: React.FC<ModalAuditoriaMLProps> = ({
     const valNL = parseFloat(manualValorNL) || 0;
     const valPP = manualValorPP ? parseFloat(manualValorPP) : valNL;
 
-    mlInferenceService.addManualInferredMatch({
+    conciliacaoNlPpService.adicionarVinculoManual({
       nlNumero: manualNL.trim(),
       credor: manualCredor.trim(),
       cnpj: manualCnpj.trim() || undefined,
@@ -262,7 +266,6 @@ export const ModalAuditoriaML: React.FC<ModalAuditoriaMLProps> = ({
       valorPP: valPP,
     });
 
-    // Record custom PP and OB so the app remembers and auto-suggests them everywhere
     if (manualPP.trim()) {
       recordCustomPP({
         ppNumero: manualPP.trim(),
@@ -284,8 +287,8 @@ export const ModalAuditoriaML: React.FC<ModalAuditoriaMLProps> = ({
       });
     }
 
-    setMatches(mlInferenceService.getInferredMatches());
-    setPatterns(mlInferenceService.getLearnedPatterns());
+    setConciliacoes(conciliacaoNlPpService.getConciliacoes());
+    setRegrasRetencao(conciliacaoNlPpService.getRegrasRetencao());
 
     setFeedbackMsg(`Ligação manual registrada e regra de retenção salva para "${manualCredor.trim()}"!`);
     setIsAddingManual(false);
@@ -302,7 +305,7 @@ export const ModalAuditoriaML: React.FC<ModalAuditoriaMLProps> = ({
     setTimeout(() => setFeedbackMsg(null), 4000);
   };
 
-  const handleStartEdit = (match: InferredPaymentMatch) => {
+  const handleStartEdit = (match: ConciliacaoNlPpItem) => {
     setEditingMatchId(match.id);
     setEditPP(match.ppNumero || '');
     setEditOB(match.obNumero || '');
@@ -320,14 +323,14 @@ export const ModalAuditoriaML: React.FC<ModalAuditoriaMLProps> = ({
 
     const valPP = parseFloat(editValorPP);
 
-    mlInferenceService.updateInferredMatch(matchId, {
+    conciliacaoNlPpService.atualizarVinculo(matchId, {
       ppNumero: editPP.trim(),
       obNumero: editOB.trim(),
       situacao: editSituacao.trim(),
       valorPP: !isNaN(valPP) && valPP > 0 ? valPP : undefined,
     });
 
-    const match = matches.find((m) => m.id === matchId);
+    const match = conciliacoes.find((m) => m.id === matchId);
     if (match) {
       if (editPP.trim()) {
         recordCustomPP({
@@ -351,8 +354,8 @@ export const ModalAuditoriaML: React.FC<ModalAuditoriaMLProps> = ({
       }
     }
 
-    setMatches(mlInferenceService.getInferredMatches());
-    setPatterns(mlInferenceService.getLearnedPatterns());
+    setConciliacoes(conciliacaoNlPpService.getConciliacoes());
+    setRegrasRetencao(conciliacaoNlPpService.getRegrasRetencao());
     setEditingMatchId(null);
     setFeedbackMsg('Ligação atualizada com sucesso e parâmetro de retenção salvo!');
     setTimeout(() => setFeedbackMsg(null), 3500);
@@ -361,7 +364,6 @@ export const ModalAuditoriaML: React.FC<ModalAuditoriaMLProps> = ({
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-xs overscroll-contain animate-in fade-in duration-200">
       <div className="bg-white rounded-3xl shadow-2xl border border-slate-200 w-full max-w-5xl max-h-[90vh] flex flex-col overflow-hidden overscroll-contain">
-        
         {/* Header */}
         <div className="p-6 bg-slate-900 text-white flex items-center justify-between border-b border-slate-800">
           <div className="flex items-center space-x-3">
@@ -384,7 +386,7 @@ export const ModalAuditoriaML: React.FC<ModalAuditoriaMLProps> = ({
           </button>
         </div>
 
-        {/* Tab Selector & Metrics */}
+        {/* Tab Selector & Actions */}
         <div className="bg-slate-50 border-b border-slate-200 px-6 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2">
             <button
@@ -395,26 +397,26 @@ export const ModalAuditoriaML: React.FC<ModalAuditoriaMLProps> = ({
                   : 'text-slate-600 hover:bg-slate-200/60'
               }`}
             >
-              <span>Amostras de Validação</span>
+              <span>Vínculos para Validação</span>
               {pendingMatches.length > 0 && (
-                <span className="bg-amber-500 text-slate-950 px-1.5 py-0.2 rounded-full text-[10px] font-black">
+                <span className="bg-amber-500 text-slate-950 px-1.5 py-0.2 rounded-full text-[10px] font-black tabular-nums">
                   {pendingMatches.length}
                 </span>
               )}
             </button>
 
             <button
-              onClick={() => setActiveTab('padroes')}
+              onClick={() => setActiveTab('regras')}
               className={`px-4 py-2 rounded-xl text-xs font-bold transition flex items-center gap-2 cursor-pointer ${
-                activeTab === 'padroes'
+                activeTab === 'regras'
                   ? 'bg-slate-900 text-white shadow-xs'
                   : 'text-slate-600 hover:bg-slate-200/60'
               }`}
             >
               <Database className="w-3.5 h-3.5" />
-              <span>Padrões Registrados</span>
-              <span className="bg-slate-200 text-slate-700 px-1.5 py-0.2 rounded-full text-[10px] font-black">
-                {patterns.length}
+              <span>Regras de Retenção</span>
+              <span className="bg-slate-200 text-slate-700 px-1.5 py-0.2 rounded-full text-[10px] font-black tabular-nums">
+                {regrasRetencao.length}
               </span>
             </button>
           </div>
@@ -431,13 +433,13 @@ export const ModalAuditoriaML: React.FC<ModalAuditoriaMLProps> = ({
             </button>
 
             <button
-              onClick={handleRunAudit}
+              onClick={handleRunConciliacao}
               disabled={isScanning}
               className="px-3.5 py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-900 border border-indigo-200 text-xs font-bold rounded-xl transition flex items-center gap-1.5 shadow-2xs cursor-pointer active:scale-98 disabled:opacity-50"
-              title="Reexecutar Auditoria"
+              title="Reexecutar Conciliação"
             >
               <RefreshCw className={`w-3.5 h-3.5 text-indigo-600 ${isScanning ? 'animate-spin' : ''}`} />
-              <span>{isScanning ? 'Analisando...' : 'Reexecutar Auditoria'}</span>
+              <span>{isScanning ? 'Analisando...' : 'Reexecutar Conciliação'}</span>
             </button>
 
             {activeTab === 'validacao' && pendingMatches.length > 0 && (
@@ -446,14 +448,14 @@ export const ModalAuditoriaML: React.FC<ModalAuditoriaMLProps> = ({
                 className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold rounded-xl transition flex items-center gap-1.5 shadow-sm cursor-pointer active:scale-98"
               >
                 <CheckCheck className="w-3.5 h-3.5" />
-                <span>Aprovar Amostras de Alta Confiança</span>
+                <span>Aprovar Vínculos Consistentes</span>
               </button>
             )}
           </div>
         </div>
 
         {/* Filter Sub-Bar when on Validation Tab */}
-        {activeTab === 'validacao' && matches.length > 0 && (
+        {activeTab === 'validacao' && conciliacoes.length > 0 && (
           <div className="bg-white border-b border-slate-200 px-6 py-2.5 flex flex-wrap items-center gap-2 text-xs">
             <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider mr-1">Filtrar:</span>
             <button
@@ -499,7 +501,7 @@ export const ModalAuditoriaML: React.FC<ModalAuditoriaMLProps> = ({
                   : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
               }`}
             >
-              Todos ({matches.length})
+              Todos ({cnpjMatches.length})
             </button>
           </div>
         )}
@@ -533,7 +535,6 @@ export const ModalAuditoriaML: React.FC<ModalAuditoriaMLProps> = ({
         <div className="flex-1 overflow-y-auto p-6 space-y-4">
           {activeTab === 'validacao' && (
             <>
-              {/* Form to add manual match (NL virou PP/OB) */}
               {isAddingManual && (
                 <div className="bg-emerald-50/70 border border-emerald-300 rounded-2xl p-5 space-y-4 shadow-sm animate-in fade-in duration-200">
                   <div className="flex items-center justify-between border-b border-emerald-200 pb-2">
@@ -609,7 +610,7 @@ export const ModalAuditoriaML: React.FC<ModalAuditoriaMLProps> = ({
                         value={manualValorNL}
                         onChange={(e) => setManualValorNL(e.target.value)}
                         placeholder="0.00"
-                        className="w-full px-3 py-1.5 bg-white border border-slate-300 rounded-xl text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500 font-mono"
+                        className="w-full px-3 py-1.5 bg-white border border-slate-300 rounded-xl text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500 tabular-nums"
                       />
                     </div>
 
@@ -673,7 +674,7 @@ export const ModalAuditoriaML: React.FC<ModalAuditoriaMLProps> = ({
                         value={manualValorPP}
                         onChange={(e) => setManualValorPP(e.target.value)}
                         placeholder="Deixe vazio se for igual à NL"
-                        className="w-full px-3 py-1.5 bg-white border border-slate-300 rounded-xl text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500 font-mono"
+                        className="w-full px-3 py-1.5 bg-white border border-slate-300 rounded-xl text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500 tabular-nums"
                       />
                     </div>
                   </div>
@@ -692,7 +693,7 @@ export const ModalAuditoriaML: React.FC<ModalAuditoriaMLProps> = ({
                       className="px-4 py-1.5 bg-emerald-700 hover:bg-emerald-600 text-white rounded-xl text-xs font-bold transition flex items-center gap-1.5 cursor-pointer shadow-sm active:scale-98"
                     >
                       <Check className="w-3.5 h-3.5" />
-                      <span>Salvar e Memorizar Padrão</span>
+                      <span>Salvar Regra de Retenção</span>
                     </button>
                   </div>
                 </div>
@@ -704,19 +705,19 @@ export const ModalAuditoriaML: React.FC<ModalAuditoriaMLProps> = ({
                     <GitCompareArrows className="w-6 h-6" />
                   </div>
                   <h4 className="text-sm font-bold text-slate-800">
-                    {matches.length === 0
-                      ? 'Nenhuma amostra pendente de validação'
-                      : 'Nenhuma amostra encontrada para o filtro selecionado'}
+                    {conciliacoes.length === 0
+                      ? 'Nenhum vínculo pendente de validação'
+                      : 'Nenhum vínculo encontrado para o filtro selecionado'}
                   </h4>
                   <div className="pt-2">
                     <button
                       type="button"
-                      onClick={handleRunAudit}
+                      onClick={handleRunConciliacao}
                       disabled={isScanning}
                       className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-bold transition flex items-center gap-2 mx-auto cursor-pointer shadow-md disabled:opacity-50"
                     >
                       <RefreshCw className={`w-3.5 h-3.5 ${isScanning ? 'animate-spin' : ''}`} />
-                      <span>{isScanning ? 'Executando Auditoria...' : 'Executar Auditoria Agora'}</span>
+                      <span>{isScanning ? 'Executando Conciliação...' : 'Executar Conciliação Agora'}</span>
                     </button>
                   </div>
                 </div>
@@ -742,8 +743,6 @@ export const ModalAuditoriaML: React.FC<ModalAuditoriaMLProps> = ({
                         }`}
                       >
                         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-                          
-                          {/* Creditor Info & Transition */}
                           <div className="space-y-2 flex-1 min-w-0">
                             <div className="flex items-center gap-2 flex-wrap">
                               <span className="font-bold text-slate-900 text-sm flex items-center gap-1.5">
@@ -762,7 +761,7 @@ export const ModalAuditoriaML: React.FC<ModalAuditoriaMLProps> = ({
                               {item.automaticamenteConfirmado && (
                                 <span className="inline-flex items-center gap-1 text-[10px] font-black bg-blue-100 text-blue-800 border border-blue-300 px-2 py-0.5 rounded-full">
                                   <CheckCircle2 className="w-3 h-3 text-blue-600" />
-                                  Auto-Confirmado via Histórico Registrado
+                                  Confirmado via Vínculo Registrado
                                 </span>
                               )}
                               {isConfirmed && !item.automaticamenteConfirmado && (
@@ -777,10 +776,8 @@ export const ModalAuditoriaML: React.FC<ModalAuditoriaMLProps> = ({
                               )}
                             </div>
 
-                            {/* Transition Visual Block */}
                             {!isEditing ? (
                               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 bg-slate-50 p-3 rounded-xl border border-slate-200/80 text-xs">
-                                {/* Left: NL Original (Liquidado) */}
                                 <div className="space-y-1">
                                   <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block">
                                     Liquidado ({item.baseOrigem === 'obedece' ? 'Obedece' : 'Não Obedece'})
@@ -788,26 +785,24 @@ export const ModalAuditoriaML: React.FC<ModalAuditoriaMLProps> = ({
                                   <div className="font-mono font-bold text-slate-900">
                                     NL {item.nlNumero}
                                   </div>
-                                  <div className="text-slate-600 font-mono font-bold text-xs">
+                                  <div className="text-slate-600 tabular-nums font-bold text-xs">
                                     {formatBRL(item.valorNL)}
                                   </div>
                                 </div>
 
-                                {/* Center: Imposto Retido */}
                                 <div className="space-y-1 border-y sm:border-y-0 sm:border-x border-slate-200/80 py-1 sm:py-0 sm:px-3">
                                   <span className="text-[10px] font-bold text-amber-800 uppercase tracking-wider block flex items-center gap-1">
                                     <TrendingDown className="w-3 h-3" />
                                     <span>Retenção Tributária</span>
                                   </span>
-                                  <div className="text-amber-900 font-mono font-bold text-xs">
+                                  <div className="text-amber-900 tabular-nums font-bold text-xs">
                                     {formatBRL(item.diferencaImpostos)}
                                   </div>
-                                  <div className="text-[10px] font-semibold text-amber-700">
+                                  <div className="text-[10px] font-semibold text-amber-700 tabular-nums">
                                     {(item.percentualRetencao * 100).toFixed(2).replace('.', ',')}% retido
                                   </div>
                                 </div>
 
-                                {/* Right: A Pagar (PP / OB) */}
                                 <div className="space-y-1">
                                   <span className="text-[10px] font-bold text-emerald-700 uppercase tracking-wider block flex items-center gap-1">
                                     <ArrowRight className="w-3 h-3" />
@@ -816,13 +811,12 @@ export const ModalAuditoriaML: React.FC<ModalAuditoriaMLProps> = ({
                                   <div className="font-mono font-bold text-emerald-950">
                                     PP {item.ppNumero} {item.obNumero ? `| OB ${item.obNumero}` : ''}
                                   </div>
-                                  <div className="text-emerald-800 font-mono font-bold text-xs">
+                                  <div className="text-emerald-800 tabular-nums font-bold text-xs">
                                     {formatBRL(item.valorPP)}
                                   </div>
                                 </div>
                               </div>
                             ) : (
-                              /* Inline Editing Mode */
                               <div className="bg-amber-50/60 p-3.5 rounded-xl border border-amber-300 space-y-3 text-xs animate-in fade-in duration-150">
                                 <div className="flex items-center justify-between">
                                   <span className="font-bold text-amber-950 text-xs flex items-center gap-1.5">
@@ -830,7 +824,8 @@ export const ModalAuditoriaML: React.FC<ModalAuditoriaMLProps> = ({
                                     <span>Editando Dados da PP / OB para NL {item.nlNumero}</span>
                                   </span>
                                   <span className="text-[11px] text-slate-500">
-                                    Valor da NL: <strong className="font-mono text-slate-800">{formatBRL(item.valorNL)}</strong>
+                                    Valor da NL:{' '}
+                                    <strong className="tabular-nums text-slate-800">{formatBRL(item.valorNL)}</strong>
                                   </span>
                                 </div>
 
@@ -841,11 +836,12 @@ export const ModalAuditoriaML: React.FC<ModalAuditoriaMLProps> = ({
                                       required
                                       value={editPP}
                                       onChange={(val) => setEditPP(val)}
-                                      onSelect={(item: PpSuggestionItem) => {
-                                        setEditPP(item.ppNumero);
-                                        if (item.obNumero && !editOB) setEditOB(item.obNumero);
-                                        if (item.valor) setEditValorPP(String(item.valor));
-                                        if (item.situacao) setEditSituacao(item.situacao.includes('CB') ? 'PPCB' : 'AO');
+                                      onSelect={(sItem: PpSuggestionItem) => {
+                                        setEditPP(sItem.ppNumero);
+                                        if (sItem.obNumero && !editOB) setEditOB(sItem.obNumero);
+                                        if (sItem.valor) setEditValorPP(String(sItem.valor));
+                                        if (sItem.situacao)
+                                          setEditSituacao(sItem.situacao.includes('CB') ? 'PPCB' : 'AO');
                                       }}
                                       suggestions={editPpSuggestions}
                                       placeholder="ex: 2026PP00123"
@@ -857,10 +853,10 @@ export const ModalAuditoriaML: React.FC<ModalAuditoriaMLProps> = ({
                                       label="Nº da OB"
                                       value={editOB}
                                       onChange={(val) => setEditOB(val)}
-                                      onSelect={(item: ObSuggestionItem) => {
-                                        setEditOB(item.obNumero);
-                                        if (item.ppNumero && !editPP) setEditPP(item.ppNumero);
-                                        if (item.valor && !editValorPP) setEditValorPP(String(item.valor));
+                                      onSelect={(sItem: ObSuggestionItem) => {
+                                        setEditOB(sItem.obNumero);
+                                        if (sItem.ppNumero && !editPP) setEditPP(sItem.ppNumero);
+                                        if (sItem.valor && !editValorPP) setEditValorPP(String(sItem.valor));
                                       }}
                                       suggestions={editObSuggestions}
                                       placeholder="Opcional"
@@ -892,7 +888,7 @@ export const ModalAuditoriaML: React.FC<ModalAuditoriaMLProps> = ({
                                       step="0.01"
                                       value={editValorPP}
                                       onChange={(e) => setEditValorPP(e.target.value)}
-                                      className="w-full px-2.5 py-1 bg-white border border-slate-300 rounded-lg text-slate-900 font-mono text-xs focus:ring-2 focus:ring-emerald-500"
+                                      className="w-full px-2.5 py-1 bg-white border border-slate-300 rounded-lg text-slate-900 tabular-nums text-xs focus:ring-2 focus:ring-emerald-500"
                                     />
                                   </div>
                                 </div>
@@ -918,7 +914,9 @@ export const ModalAuditoriaML: React.FC<ModalAuditoriaMLProps> = ({
                             )}
 
                             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 text-[11px] text-slate-500">
-                              <span>Motivo: {item.motivo} (Confiança estimada: {item.confianca}%)</span>
+                              <span>
+                                Motivo: {item.motivo} (Aderência: {item.confianca}%)
+                              </span>
                               {isPending && (
                                 <span className="font-bold text-amber-700">
                                   Aguardando confirmação do usuário
@@ -927,9 +925,7 @@ export const ModalAuditoriaML: React.FC<ModalAuditoriaMLProps> = ({
                             </div>
                           </div>
 
-                          {/* Action Buttons */}
                           <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 shrink-0 self-end lg:self-center">
-                            {/* Edit Button */}
                             {!isEditing && (
                               <button
                                 type="button"
@@ -948,7 +944,7 @@ export const ModalAuditoriaML: React.FC<ModalAuditoriaMLProps> = ({
                                   type="button"
                                   onClick={() => handleConfirm(item.id, item.credor)}
                                   className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold rounded-xl transition flex items-center justify-center gap-1.5 shadow-sm cursor-pointer active:scale-98"
-                                  title="Confirmar esta ligação de despesa equivalente e memorizar para o fornecedor"
+                                  title="Confirmar este vínculo e registrar alíquota de retenção para o fornecedor"
                                 >
                                   <CheckCircle2 className="w-4 h-4" />
                                   <span>Sim, Confirmar Ligação</span>
@@ -969,7 +965,7 @@ export const ModalAuditoriaML: React.FC<ModalAuditoriaMLProps> = ({
                                 type="button"
                                 onClick={() => handleReopen(item.id)}
                                 className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-600 text-xs font-semibold rounded-xl transition cursor-pointer"
-                                title="Reabrir validação desta amostra"
+                                title="Reabrir validação deste vínculo"
                               >
                                 Reabrir Validação
                               </button>
@@ -984,14 +980,14 @@ export const ModalAuditoriaML: React.FC<ModalAuditoriaMLProps> = ({
             </>
           )}
 
-          {activeTab === 'padroes' && (
+          {activeTab === 'regras' && (
             <>
-              {patterns.length === 0 ? (
+              {regrasRetencao.length === 0 ? (
                 <div className="py-16 text-center text-slate-400 space-y-2">
                   <Database className="w-10 h-10 mx-auto text-slate-300" />
-                  <p className="text-sm font-semibold text-slate-600">Nenhum padrão registrado ainda</p>
+                  <p className="text-sm font-semibold text-slate-600">Nenhuma regra de retenção registrada ainda</p>
                   <p className="text-xs text-slate-400 max-w-md mx-auto">
-                    Ao confirmar que uma NL virou uma PP na aba de validação, a taxa de retenção tributária daquele credor será registrada no sistema para associação automática futura.
+                    Ao confirmar que uma NL virou uma PP na aba de validação, a alíquota de retenção tributária daquele credor será registrada no sistema para conciliação futura.
                   </p>
                 </div>
               ) : (
@@ -1003,35 +999,32 @@ export const ModalAuditoriaML: React.FC<ModalAuditoriaMLProps> = ({
                         <th className="py-3 px-3">CNPJ</th>
                         <th className="py-3 px-3 text-right">ALÍQUOTA DE RETENÇÃO REGISTRADA</th>
                         <th className="py-3 px-3 text-center">CONFIRMAÇÕES</th>
-                        <th className="py-3 px-3">ÚLTIMA AMOSTRA</th>
+                        <th className="py-3 px-3">ÚLTIMA REFERÊNCIA</th>
                         <th className="py-3 px-3 text-center w-16">AÇÃO</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 font-medium">
-                      {patterns.map((p) => (
-                        <tr key={p.cnpj || p.credor} className="hover:bg-slate-50 transition-colors">
-                          <td className="py-3 px-4 font-bold text-slate-900">
-                            {p.credor}
-                          </td>
-                          <td className="py-3 px-3 font-mono text-slate-600">
-                            {p.cnpj || 'N/I'}
-                          </td>
-                          <td className="py-3 px-3 text-right font-mono font-bold text-emerald-800">
-                            {(p.aliquotaImpostoRetidoMedia * 100).toFixed(2).replace('.', ',')}% (±{(p.toleranciaPercentual * 100).toFixed(1).replace('.', ',')}%)
+                      {regrasRetencao.map((r) => (
+                        <tr key={r.cnpj || r.credor} className="hover:bg-slate-50 transition-colors">
+                          <td className="py-3 px-4 font-bold text-slate-900">{r.credor}</td>
+                          <td className="py-3 px-3 font-mono text-slate-600">{r.cnpj || 'N/I'}</td>
+                          <td className="py-3 px-3 text-right tabular-nums font-bold text-emerald-800">
+                            {(r.aliquotaImpostoRetidoMedia * 100).toFixed(2).replace('.', ',')}% (±
+                            {(r.toleranciaPercentual * 100).toFixed(1).replace('.', ',')}%)
                           </td>
                           <td className="py-3 px-3 text-center">
-                            <span className="bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded-full font-bold text-[10px]">
-                              {p.totalConfirmacoes}x confirmada
+                            <span className="bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded-full font-bold text-[10px] tabular-nums">
+                              {r.totalConfirmacoes}x confirmada
                             </span>
                           </td>
                           <td className="py-3 px-3 text-slate-500 font-mono text-[11px]">
-                            {p.sampleNL} → {p.samplePP}
+                            {r.sampleNL} → {r.samplePP}
                           </td>
                           <td className="py-3 px-3 text-center">
                             <button
-                              onClick={() => mlInferenceService.deleteLearnedPattern(p.cnpj || p.credor)}
+                              onClick={() => conciliacaoNlPpService.excluirRegraRetencao(r.cnpj || r.credor)}
                               className="p-1.5 text-slate-400 hover:text-rose-600 rounded-lg hover:bg-rose-50 transition cursor-pointer"
-                              title="Remover padrão memorizado"
+                              title="Remover regra de retenção"
                             >
                               <Trash2 className="w-4 h-4" />
                             </button>
@@ -1055,7 +1048,6 @@ export const ModalAuditoriaML: React.FC<ModalAuditoriaMLProps> = ({
             Concluir
           </button>
         </div>
-
       </div>
     </div>
   );

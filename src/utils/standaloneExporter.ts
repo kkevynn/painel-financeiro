@@ -6,11 +6,6 @@ export function generateStandaloneHtml(): string {
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Painel Financeiro - FES/SESAP - Resumo de Credores</title>
   
-  <!-- Fonts -->
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-  
   <!-- Tailwind CSS CDN -->
   <script src="https://cdn.tailwindcss.com"></script>
   <script>
@@ -18,7 +13,9 @@ export function generateStandaloneHtml(): string {
       theme: {
         extend: {
           fontFamily: {
-            sans: ['Plus Jakarta Sans', 'sans-serif'],
+            sans: ['Arial', 'Helvetica', 'sans-serif'],
+            heading: ['Trebuchet MS', 'Arial Narrow', 'Arial', 'sans-serif'],
+            mono: ['Consolas', 'Lucida Console', 'monospace'],
           }
         }
       }
@@ -29,13 +26,16 @@ export function generateStandaloneHtml(): string {
   <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
 
   <style>
-    body { font-family: 'Plus Jakarta Sans', sans-serif; background-color: #f8fafc; }
+    body { font-family: Arial, Helvetica, sans-serif; background-color: #f8fafc; }
+    h1, h2, h3 { font-family: 'Trebuchet MS', 'Arial Narrow', Arial, sans-serif; letter-spacing: -0.015em; }
+    table, .tabular-nums { font-variant-numeric: tabular-nums; }
+    .font-mono { font-family: 'Consolas', 'Lucida Console', monospace; }
     ::-webkit-scrollbar { width: 6px; height: 6px; }
     ::-webkit-scrollbar-track { background: #f1f5f9; }
     ::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 4px; }
   </style>
 </head>
-<body class="text-slate-800 antialiased flex min-h-screen">
+<body class="text-slate-800 antialiased flex min-h-screen font-sans">
 
   <!-- SIDEBAR -->
   <aside class="w-64 bg-[#061d15] text-emerald-100 flex flex-col justify-between shrink-0 min-h-screen border-r border-emerald-900/80 shadow-2xl z-30">

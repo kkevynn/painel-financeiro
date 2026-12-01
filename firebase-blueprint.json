@@ -78,9 +78,9 @@
       },
       "required": ["documentNumber", "supplierName", "cnpj", "value"]
     },
-    "MlPatternDoc": {
-      "title": "MlPatternDoc",
-      "description": "Machine learning manual links between NL and PP/OB",
+    "VinculoConciliacaoDoc": {
+      "title": "VinculoConciliacaoDoc",
+      "description": "Manual and reconciliation links between NL and PP/OB",
       "type": "object",
       "properties": {
         "nl": { "type": "string" },
@@ -125,9 +125,9 @@
       "schema": "ParaPublicarDoc",
       "description": "Liquidations queue marked for publication"
     },
-    "/workspaces/{workspaceId}/ml_patterns/{patternId}": {
-      "schema": "MlPatternDoc",
-      "description": "Manual mappings and learned patterns for NL to PP/OB matching"
+    "/workspaces/{workspaceId}/vinculos_conciliacao/{vinculoId}": {
+      "schema": "VinculoConciliacaoDoc",
+      "description": "Manual mappings and reconciliation links for NL to PP/OB matching"
     }
   }
 }

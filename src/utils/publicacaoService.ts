@@ -1,7 +1,7 @@
 import { FileData, PublicacaoItem, PublicacaoStatus } from '../types';
 import { parseCurrencyValue, parseFavorecidoField, formatBRL, isTotalizadorRow } from './excelParser';
 import { OrdemBancariaItem } from './ordemBancariaParser';
-import { mlInferenceService } from './machineLearningInferenceService';
+import { conciliacaoNlPpService } from './conciliacaoNlPpService';
 import {
   indexAppKnowledge,
   resolveCnpj,
@@ -192,9 +192,9 @@ export function saveManualPublicacaoResolution(params: {
 
   persistResolvedCacheToStorage();
 
-  // Register in retention pattern registry
+  // Register in retention rules registry
   if (params.fornecedor || params.cnpj) {
-    mlInferenceService.recordManualPattern({
+    conciliacaoNlPpService.registrarRegraRetencao({
       credor: params.fornecedor || 'Fornecedor',
       cnpj: params.cnpj,
       valorNL,

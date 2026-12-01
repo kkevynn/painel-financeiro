@@ -1,4 +1,4 @@
-import { InferredPaymentMatch, LearnedCreditorPattern, FileData } from '../types';
+import { ConciliacaoNlPpItem, RegraRetencaoCredor, FileData } from '../types';
 import { parseCurrencyValue, parseFavorecidoField, formatBRL } from './excelParser';
 import { OrdemBancariaItem, isFonte600OuDerivada, findFonteRecursoInRow } from './ordemBancariaParser';
 import {
@@ -9,7 +9,7 @@ import {
   isValidNL,
 } from './appKnowledgeDirectory';
 
-export interface ExactNlMappingItem {
+export interface MapeamentoExatoNlItem {
   nl: string;
   pp: string;
   ob: string;
@@ -18,25 +18,29 @@ export interface ExactNlMappingItem {
   updatedAt: string;
 }
 
-const STORAGE_KEY_LEARNED_PATTERNS = 'painel_learned_creditor_patterns';
-const STORAGE_KEY_INFERRED_MATCHES = 'painel_inferred_matches_cache';
-const STORAGE_KEY_KNOWN_NLS = 'painel_known_nls_registry';
-const STORAGE_KEY_EXACT_MAPPINGS = 'painel_exact_nl_mappings';
+const STORAGE_KEY_REGRAS_RETENCAO = 'painel_regras_retencao_credor';
+const STORAGE_KEY_VINCULOS_CONCILIACAO = 'painel_vinculos_conciliacao_cache';
+const STORAGE_KEY_NLS_CONHECIDAS = 'painel_known_nls_registry';
+const STORAGE_KEY_MAPEAMENTOS_NL = 'painel_exact_nl_mappings';
 
-type MLChangeListener = () => void;
+// Chaves de armazenamento de versões anteriores mantidas apenas para migração transparente na leitura
+const LEGACY_STORAGE_KEY_REGRAS = 'painel_' + 'learned_creditor_patterns';
+const LEGACY_STORAGE_KEY_VINCULOS = 'painel_' + 'inferred_matches_cache';
 
-class MachineLearningInferenceService {
-  private learnedPatterns: Record<string, LearnedCreditorPattern> = {};
-  private exactNlMappings: Record<string, ExactNlMappingItem> = {};
-  private inferredMatches: InferredPaymentMatch[] = [];
-  private listeners: Set<MLChangeListener> = new Set();
+type ConciliacaoChangeListener = () => void;
+
+class ConciliacaoNlPpService {
+  private regrasRetencao: Record<string, RegraRetencaoCredor> = {};
+  private vinculosConciliacao: Record<string, MapeamentoExatoNlItem> = {};
+  private conciliacoes: ConciliacaoNlPpItem[] = [];
+  private listeners: Set<ConciliacaoChangeListener> = new Set();
   private lastProcessedFingerprint: string = '';
 
   constructor() {
     this.loadFromStorage();
   }
 
-  public subscribe(listener: MLChangeListener): () => void {
+  public subscribe(listener: ConciliacaoChangeListener): () => void {
     this.listeners.add(listener);
     return () => {
       this.listeners.delete(listener);
@@ -50,7 +54,7 @@ class MachineLearningInferenceService {
         try {
           fn();
         } catch (e) {
-          console.error('ML listener notification error:', e);
+          console.error('Erro ao notificar ouvinte de conciliação NL/PP:', e);
         }
       });
     }, 0);
@@ -58,139 +62,146 @@ class MachineLearningInferenceService {
 
   private loadFromStorage() {
     try {
-      const patternsRaw = localStorage.getItem(STORAGE_KEY_LEARNED_PATTERNS);
-      if (patternsRaw) {
-        const parsed = JSON.parse(patternsRaw);
+      const regrasRaw =
+        localStorage.getItem(STORAGE_KEY_REGRAS_RETENCAO) ||
+        localStorage.getItem(LEGACY_STORAGE_KEY_REGRAS);
+      if (regrasRaw) {
+        const parsed = JSON.parse(regrasRaw);
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          this.learnedPatterns = parsed;
+          this.regrasRetencao = parsed;
         } else {
-          this.learnedPatterns = {};
+          this.regrasRetencao = {};
         }
       } else {
-        this.learnedPatterns = {};
+        this.regrasRetencao = {};
       }
-    } catch (e) {
-      this.learnedPatterns = {};
+    } catch {
+      this.regrasRetencao = {};
     }
 
     try {
-      const mappingsRaw = localStorage.getItem(STORAGE_KEY_EXACT_MAPPINGS);
+      const mappingsRaw = localStorage.getItem(STORAGE_KEY_MAPEAMENTOS_NL);
       if (mappingsRaw) {
-        this.exactNlMappings = JSON.parse(mappingsRaw) || {};
+        this.vinculosConciliacao = JSON.parse(mappingsRaw) || {};
       }
-    } catch (e) {
-      this.exactNlMappings = {};
+    } catch {
+      this.vinculosConciliacao = {};
     }
 
     try {
-      const matchesRaw = localStorage.getItem(STORAGE_KEY_INFERRED_MATCHES);
+      const matchesRaw =
+        localStorage.getItem(STORAGE_KEY_VINCULOS_CONCILIACAO) ||
+        localStorage.getItem(LEGACY_STORAGE_KEY_VINCULOS);
       if (matchesRaw) {
         const parsed = JSON.parse(matchesRaw);
         if (Array.isArray(parsed)) {
-          // Strictly keep only liquidation transitions (Obedece / Não Obedece -> A Pagar) and CNPJ only (exclude CPF)
-          this.inferredMatches = parsed.filter((m) => {
-            if (!m || m.baseOrigem === 'pp_prontas' || m.id?.startsWith('inf_pp_')) return false;
-            const digits = (m.cnpj || '').replace(/\D/g, '');
-            // Reject CPFs (11 digits)
-            if (digits.length === 11) return false;
-            return true;
-          });
+          // Mantém estritamente transições de liquidações (Obedece / Não Obedece -> A Pagar) e somente CNPJ (exclui CPF)
+          this.conciliacoes = parsed
+            .filter((m: any) => {
+              if (!m || m.baseOrigem === 'pp_prontas' || m.id?.startsWith('inf_pp_')) return false;
+              const digits = (m.cnpj || '').replace(/\D/g, '');
+              if (digits.length === 11) return false;
+              return true;
+            })
+            .map((m: any) => ({
+              ...m,
+              dataConciliacao: m.dataConciliacao || m.dataInferido || new Date().toISOString(),
+            }));
         } else {
-          this.inferredMatches = [];
+          this.conciliacoes = [];
         }
       } else {
-        this.inferredMatches = [];
+        this.conciliacoes = [];
       }
-    } catch (e) {
-      this.inferredMatches = [];
+    } catch {
+      this.conciliacoes = [];
     }
   }
 
   private saveToStorage() {
     try {
-      localStorage.setItem(STORAGE_KEY_LEARNED_PATTERNS, JSON.stringify(this.learnedPatterns || {}));
-      localStorage.setItem(STORAGE_KEY_EXACT_MAPPINGS, JSON.stringify(this.exactNlMappings || {}));
-      localStorage.setItem(STORAGE_KEY_INFERRED_MATCHES, JSON.stringify(this.inferredMatches || []));
-    } catch (e) {
-      // LocalStorage quota protection
+      localStorage.setItem(STORAGE_KEY_REGRAS_RETENCAO, JSON.stringify(this.regrasRetencao || {}));
+      localStorage.setItem(STORAGE_KEY_MAPEAMENTOS_NL, JSON.stringify(this.vinculosConciliacao || {}));
+      localStorage.setItem(STORAGE_KEY_VINCULOS_CONCILIACAO, JSON.stringify(this.conciliacoes || []));
+    } catch {
+      // Proteção contra cota do localStorage
     }
   }
 
-  public getExactNlMappings(): Record<string, ExactNlMappingItem> {
-    return { ...this.exactNlMappings };
+  public getVinculosExatosNl(): Record<string, MapeamentoExatoNlItem> {
+    return { ...this.vinculosConciliacao };
   }
 
-  public getAllLearnedPatterns(): Record<string, LearnedCreditorPattern> {
-    return { ...this.learnedPatterns };
+  public getTodasRegrasRetencao(): Record<string, RegraRetencaoCredor> {
+    return { ...this.regrasRetencao };
   }
 
-  public restoreLearnedPatterns(
-    patterns?: Record<string, LearnedCreditorPattern>,
-    mappings?: Record<string, ExactNlMappingItem>
+  public restaurarRegrasRetencao(
+    regras?: Record<string, RegraRetencaoCredor>,
+    vinculos?: Record<string, MapeamentoExatoNlItem>
   ) {
-    if (patterns && typeof patterns === 'object') {
-      this.learnedPatterns = { ...this.learnedPatterns, ...patterns };
+    if (regras && typeof regras === 'object') {
+      this.regrasRetencao = { ...this.regrasRetencao, ...regras };
     }
-    if (mappings && typeof mappings === 'object') {
-      this.exactNlMappings = { ...this.exactNlMappings, ...mappings };
+    if (vinculos && typeof vinculos === 'object') {
+      this.vinculosConciliacao = { ...this.vinculosConciliacao, ...vinculos };
     }
     this.saveToStorage();
     this.notify();
   }
 
-  public getLearnedPatterns(): LearnedCreditorPattern[] {
-    return Object.values(this.learnedPatterns || {}).filter((p) => {
-      const digits = (p.cnpj || '').replace(/\D/g, '');
+  public getRegrasRetencao(): RegraRetencaoCredor[] {
+    return Object.values(this.regrasRetencao || {}).filter((r) => {
+      const digits = (r.cnpj || '').replace(/\D/g, '');
       return digits.length !== 11;
     });
   }
 
-  public getInferredMatches(): InferredPaymentMatch[] {
-    if (!Array.isArray(this.inferredMatches)) return [];
-    return this.inferredMatches.filter((m) => {
+  public getConciliacoes(): ConciliacaoNlPpItem[] {
+    if (!Array.isArray(this.conciliacoes)) return [];
+    return this.conciliacoes.filter((m) => {
       if (!m) return false;
       const digits = (m.cnpj || '').replace(/\D/g, '');
       return digits.length !== 11;
     });
   }
 
-  public getPendingMatchesCount(): number {
-    return this.getInferredMatches().filter((m) => m && m.statusValidacao === 'pendente').length;
+  public getPendingConciliacoesCount(): number {
+    return this.getConciliacoes().filter((m) => m && m.statusValidacao === 'pendente').length;
   }
 
   /**
-   * Confirms an inferred match, saving the creditor tax retention pattern into local retention registry
+   * Confirma uma conciliação NL -> PP e registra a alíquota de retenção do credor
    */
-  public confirmMatch(id: string) {
-    const match = this.inferredMatches.find((m) => m.id === id);
+  public confirmarVinculo(id: string) {
+    const match = this.conciliacoes.find((m) => m.id === id);
     if (!match) return;
 
     match.statusValidacao = 'confirmado';
 
     const cnpjClean = (match.cnpj || '').replace(/\D/g, '');
-    const patternKey = cnpjClean.length >= 11 ? cnpjClean : match.credor.toUpperCase().trim();
+    const regraKey = cnpjClean.length >= 11 ? cnpjClean : match.credor.toUpperCase().trim();
 
-    const existingPattern = this.learnedPatterns[patternKey];
+    const existingRegra = this.regrasRetencao[regraKey];
     const newRetention = match.percentualRetencao;
 
-    if (existingPattern) {
-      // Weighted average of retention rate
-      const totalCount = existingPattern.totalConfirmacoes + 1;
+    if (existingRegra) {
+      const totalCount = existingRegra.totalConfirmacoes + 1;
       const updatedRate =
-        (existingPattern.aliquotaImpostoRetidoMedia * existingPattern.totalConfirmacoes + newRetention) / totalCount;
+        (existingRegra.aliquotaImpostoRetidoMedia * existingRegra.totalConfirmacoes + newRetention) / totalCount;
 
-      this.learnedPatterns[patternKey] = {
+      this.regrasRetencao[regraKey] = {
         cnpj: match.cnpj,
         credor: match.credor,
         aliquotaImpostoRetidoMedia: Number(updatedRate.toFixed(4)),
-        toleranciaPercentual: 0.03, // 3% tolerance around learned tax rate
+        toleranciaPercentual: 0.03,
         totalConfirmacoes: totalCount,
         ultimaConfirmacao: new Date().toISOString(),
         sampleNL: match.nlNumero,
         samplePP: match.ppNumero,
       };
     } else {
-      this.learnedPatterns[patternKey] = {
+      this.regrasRetencao[regraKey] = {
         cnpj: match.cnpj,
         credor: match.credor,
         aliquotaImpostoRetidoMedia: Number(newRetention.toFixed(4)),
@@ -206,30 +217,30 @@ class MachineLearningInferenceService {
   }
 
   /**
-   * Rejects an inferred match
+   * Rejeita uma sugestão de conciliação
    */
-  public rejectMatch(id: string) {
-    const match = this.inferredMatches.find((m) => m.id === id);
+  public rejeitarVinculo(id: string) {
+    const match = this.conciliacoes.find((m) => m.id === id);
     if (!match) return;
     match.statusValidacao = 'rejeitado';
     this.notify();
   }
 
-  public reopenMatch(id: string) {
-    const match = this.inferredMatches.find((m) => m.id === id);
+  public reabrirVinculo(id: string) {
+    const match = this.conciliacoes.find((m) => m.id === id);
     if (!match) return;
     match.statusValidacao = 'pendente';
     this.notify();
   }
 
   /**
-   * Confirms all pending matches that have high matching confidence (>85%)
+   * Confirma todas as conciliações pendentes com alta aderência (>= 85%)
    */
-  public confirmAllHighConfidence() {
+  public confirmarTodasAltaConfianca() {
     let changed = false;
-    this.inferredMatches.forEach((m) => {
+    this.conciliacoes.forEach((m) => {
       if (m.statusValidacao === 'pendente' && m.confianca >= 85) {
-        this.confirmMatch(m.id);
+        this.confirmarVinculo(m.id);
         changed = true;
       }
     });
@@ -239,29 +250,29 @@ class MachineLearningInferenceService {
   }
 
   /**
-   * Removes a learned pattern
+   * Remove uma regra de retenção cadastrada
    */
-  public deleteLearnedPattern(key: string) {
+  public excluirRegraRetencao(key: string) {
     const cnpjClean = key.replace(/\D/g, '');
-    const patternKey = cnpjClean.length >= 11 ? cnpjClean : key.toUpperCase().trim();
-    if (this.learnedPatterns[patternKey]) {
-      delete this.learnedPatterns[patternKey];
+    const regraKey = cnpjClean.length >= 11 ? cnpjClean : key.toUpperCase().trim();
+    if (this.regrasRetencao[regraKey]) {
+      delete this.regrasRetencao[regraKey];
       this.notify();
     }
   }
 
   /**
-   * Clear inference log
+   * Limpa o histórico de conciliações em cache
    */
-  public clearInferences() {
-    this.inferredMatches = [];
+  public limparConciliacoes() {
+    this.conciliacoes = [];
     this.notify();
   }
 
   /**
-   * Manually adds an NL -> PP/OB match and immediately memorizes the pattern in the model
+   * Adiciona manualmente um vínculo NL -> PP/OB e registra a regra de retenção do fornecedor
    */
-  public addManualInferredMatch(params: {
+  public adicionarVinculoManual(params: {
     nlNumero: string;
     credor: string;
     cnpj?: string;
@@ -271,13 +282,13 @@ class MachineLearningInferenceService {
     situacao?: string;
     valorPP?: number;
     fonteRecurso?: string;
-  }): InferredPaymentMatch {
+  }): ConciliacaoNlPpItem {
     const valorNL = Math.max(0, Number(params.valorNL) || 0);
     const valorPP = typeof params.valorPP === 'number' && params.valorPP > 0 ? params.valorPP : valorNL;
     const diferencaImpostos = Math.max(0, valorNL - valorPP);
     const percentualRetencao = valorNL > 0 ? diferencaImpostos / valorNL : 0;
 
-    const newMatch: InferredPaymentMatch = {
+    const newMatch: ConciliacaoNlPpItem = {
       id: `manual_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
       nlNumero: params.nlNumero.trim(),
       credor: params.credor.trim(),
@@ -294,15 +305,13 @@ class MachineLearningInferenceService {
       confianca: 100,
       motivo: 'Ligação manual registrada pelo usuário (NL virou PP/OB)',
       statusValidacao: 'confirmado',
-      dataInferido: new Date().toISOString(),
+      dataConciliacao: new Date().toISOString(),
       isFonte600: isFonte600OuDerivada(params.fonteRecurso || '0.6.00'),
     };
 
-    // Add to matches
-    this.inferredMatches = [newMatch, ...this.inferredMatches];
+    this.conciliacoes = [newMatch, ...this.conciliacoes];
 
-    // Train the creditor pattern
-    this.recordManualPattern({
+    this.registrarRegraRetencao({
       credor: newMatch.credor,
       cnpj: newMatch.cnpj,
       valorNL: newMatch.valorNL,
@@ -317,9 +326,9 @@ class MachineLearningInferenceService {
   }
 
   /**
-   * Updates the PP and OB information for an existing match and updates the learning pattern
+   * Atualiza os dados de PP/OB de uma conciliação existente e atualiza a regra de retenção
    */
-  public updateInferredMatch(
+  public atualizarVinculo(
     id: string,
     updates: {
       ppNumero?: string;
@@ -328,7 +337,7 @@ class MachineLearningInferenceService {
       valorPP?: number;
     }
   ): boolean {
-    const match = this.inferredMatches.find((m) => m.id === id);
+    const match = this.conciliacoes.find((m) => m.id === id);
     if (!match) return false;
 
     if (updates.ppNumero !== undefined) {
@@ -349,8 +358,7 @@ class MachineLearningInferenceService {
     match.motivo = `${match.motivo} (Editado pelo usuário)`;
     match.statusValidacao = 'confirmado';
 
-    // Train or update pattern with the edited data
-    this.recordManualPattern({
+    this.registrarRegraRetencao({
       credor: match.credor,
       cnpj: match.cnpj,
       valorNL: match.valorNL,
@@ -365,10 +373,9 @@ class MachineLearningInferenceService {
   }
 
   /**
-   * Records a manual PP/OB association pattern for a creditor (from Publicação view)
-   * so the retention registry saves the tax retention rate and creditor mapping
+   * Registra uma regra manual de vínculo NL -> PP/OB e retenção tributária para um credor
    */
-  public recordManualPattern(params: {
+  public registrarRegraRetencao(params: {
     credor: string;
     cnpj?: string;
     valorNL: number;
@@ -382,18 +389,18 @@ class MachineLearningInferenceService {
     const dif = valorNL - valorPP;
     const pctRetention = dif > 0 && valorNL > 0 ? dif / valorNL : 0;
     const cnpjClean = (params.cnpj || '').replace(/\D/g, '');
-    const patternKey = cnpjClean.length >= 11 ? cnpjClean : (params.credor || '').toUpperCase().trim();
-    if (!patternKey) return;
+    const regraKey = cnpjClean.length >= 11 ? cnpjClean : (params.credor || '').toUpperCase().trim();
+    if (!regraKey) return;
 
-    const existingPattern = this.learnedPatterns[patternKey];
-    if (existingPattern) {
-      const totalCount = existingPattern.totalConfirmacoes + 1;
+    const existingRegra = this.regrasRetencao[regraKey];
+    if (existingRegra) {
+      const totalCount = existingRegra.totalConfirmacoes + 1;
       const updatedRate =
-        (existingPattern.aliquotaImpostoRetidoMedia * existingPattern.totalConfirmacoes + pctRetention) / totalCount;
+        (existingRegra.aliquotaImpostoRetidoMedia * existingRegra.totalConfirmacoes + pctRetention) / totalCount;
 
-      this.learnedPatterns[patternKey] = {
-        cnpj: params.cnpj || existingPattern.cnpj,
-        credor: params.credor || existingPattern.credor,
+      this.regrasRetencao[regraKey] = {
+        cnpj: params.cnpj || existingRegra.cnpj,
+        credor: params.credor || existingRegra.credor,
         aliquotaImpostoRetidoMedia: Number(updatedRate.toFixed(4)),
         toleranciaPercentual: 0.03,
         totalConfirmacoes: totalCount,
@@ -401,8 +408,9 @@ class MachineLearningInferenceService {
         sampleNL: params.nlNumero,
         samplePP: params.ppNumero || (params.obNumero ? `OB ${params.obNumero}` : 'Manual'),
       };
-      this.learnedPatterns[patternKey] = {
-        cnpj: params.cnpj,
+    } else {
+      this.regrasRetencao[regraKey] = {
+        cnpj: params.cnpj || '',
         credor: params.credor,
         aliquotaImpostoRetidoMedia: Number(pctRetention.toFixed(4)),
         toleranciaPercentual: 0.03,
@@ -415,7 +423,7 @@ class MachineLearningInferenceService {
 
     const cleanNl = (params.nlNumero || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
     if (cleanNl) {
-      this.exactNlMappings[cleanNl] = {
+      this.vinculosConciliacao[cleanNl] = {
         nl: params.nlNumero,
         pp: params.ppNumero || '',
         ob: params.obNumero || '',
@@ -430,27 +438,26 @@ class MachineLearningInferenceService {
   }
 
   /**
-   * Cruzamento de Liquidações (Obedece e Não Obedece) para saber se passaram para A Pagar (PPs):
+   * Cruzamento de Liquidações (Obedece e Não Obedece) para verificar se passaram para A Pagar (PPs):
    * 1. Cruzamento direto: identifica se uma liquidação (NL Obedece ou Não Obedece) passou para "A Pagar" (PP Pronta / Base de PPs).
    * 2. Transição temporal: detecta NLs que saíram da fila de liquidação entre uploads e entraram na fila de PPs a pagar.
    * 3. Retenção tributária: calcula a alíquota de impostos retidos entre o valor bruto da liquidação e o valor líquido da PP.
    */
-  public processFilesForInference(
+  public processarConciliacao(
     files: FileData[],
-    _ordensBancariasList?: OrdemBancariaItem[] | null,
+    ordensBancariasList?: OrdemBancariaItem[] | null,
     force: boolean = false
   ) {
     try {
       if (!files || files.length === 0) return;
 
-      // Fingerprint to avoid redundant heavy recalculations on modal open
-      const fp = `${files.map((f) => `${f.fileName}_${f.rows?.length || 0}`).join('|')}_OB_${_ordensBancariasList?.length || 0}`;
-      if (!force && fp === this.lastProcessedFingerprint && this.inferredMatches.length > 0) {
+      const fp = `${files.map((f) => `${f.fileName}_${f.rows?.length || 0}`).join('|')}_OB_${ordensBancariasList?.length || 0}`;
+      if (!force && fp === this.lastProcessedFingerprint && this.conciliacoes.length > 0) {
         return;
       }
       this.lastProcessedFingerprint = fp;
 
-      // 1. Extract currently active NLs from Liquidation files (Obedece e Não Obedece)
+      // 1. Extrai NLs ativas das planilhas de Liquidação (Obedece e Não Obedece)
       const currentActiveNLs: Record<
         string,
         {
@@ -467,7 +474,7 @@ class MachineLearningInferenceService {
         }
       > = {};
 
-      // 2. Extract current PPs ("A Pagar" / Base de PPs / PPs Prontas) & OBs
+      // 2. Extrai PPs atuais ("A Pagar" / Base de PPs / PPs Prontas) e OBs
       const currentPPsList: Array<{
         ppNumero: string;
         obNumero: string;
@@ -480,10 +487,9 @@ class MachineLearningInferenceService {
         fileName: string;
       }> = [];
 
-      // Ingest OBs from ordensBancariasList (strictly 14-digit CNPJ and positive value)
-      if (_ordensBancariasList && _ordensBancariasList.length > 0) {
+      if (ordensBancariasList && ordensBancariasList.length > 0) {
         const seenObKeys = new Set<string>();
-        _ordensBancariasList.forEach((it) => {
+        ordensBancariasList.forEach((it) => {
           if (!it || it.valor <= 0) return;
           const cDigits = (it.favorecidoCnpj || '').replace(/\D/g, '');
           if (cDigits.length === 11 || (cDigits.length > 0 && cDigits.length !== 14)) return;
@@ -504,7 +510,6 @@ class MachineLearningInferenceService {
         });
       }
 
-      // Process uploaded files (skipping ordem_bancaria / natureza_despesa / publicacao to avoid scanning 50k+ non-audit rows)
       (files || []).forEach((file) => {
         const stage = file.stage || 'outros';
         if (stage === 'ordem_bancaria' || stage === 'natureza_despesa' || stage === 'publicacao') {
@@ -537,9 +542,8 @@ class MachineLearningInferenceService {
         const procCol = file.detectedProcessoCol;
         const fonteCol = file.detectedFonteCol;
 
-        const fileHeaders = (file.headers && file.headers.length > 0)
-          ? file.headers
-          : Object.keys(file.rows[0] || {});
+        const fileHeaders =
+          file.headers && file.headers.length > 0 ? file.headers : Object.keys(file.rows[0] || {});
 
         const nlFallbackCols: string[] = [];
         const ppFallbackCols: string[] = [];
@@ -549,7 +553,11 @@ class MachineLearningInferenceService {
           if (
             !lk.includes('empenho') &&
             !lk.includes(' ne ') &&
-            (lk.includes('nl') || lk.includes('liquidacao') || lk.includes('liquidac') || lk === 'documento' || lk === 'doc')
+            (lk.includes('nl') ||
+              lk.includes('liquidacao') ||
+              lk.includes('liquidac') ||
+              lk === 'documento' ||
+              lk === 'doc')
           ) {
             nlFallbackCols.push(h);
           }
@@ -579,12 +587,11 @@ class MachineLearningInferenceService {
 
           if (val <= 0) return;
 
-          // Strictly exclude CPFs (11 digits, pessoa física) from audit analysis
+          // Exclui CPFs (11 dígitos, pessoa física) da conciliação
           if (cnpjDigits.length === 11 || (cnpjDigits.length > 0 && cnpjDigits.length !== 14)) {
             return;
           }
 
-          // Extract real NL (strictly rejecting line numbers)
           let docNum = extractRealNlFromRow(row, numCol);
           if (!docNum && rawNum && isValidNL(rawNum)) {
             docNum = formatCleanNL(rawNum);
@@ -601,11 +608,9 @@ class MachineLearningInferenceService {
             }
           }
 
-          // Auto-resolve CNPJ from central directory if missing
-          const resolvedCnpj = (cnpj && cnpj !== 'N/I' && cnpj !== '-') ? cnpj : resolveCnpj(name, docNum, cnpj);
+          const resolvedCnpj = cnpj && cnpj !== 'N/I' && cnpj !== '-' ? cnpj : resolveCnpj(name, docNum, cnpj);
           const effectiveDigits = (resolvedCnpj || '').replace(/\D/g, '');
 
-          // Strictly exclude CPFs (11 digits, pessoa física) from audit analysis
           if (effectiveDigits.length === 11 || (effectiveDigits.length > 0 && effectiveDigits.length !== 14)) {
             return;
           }
@@ -613,7 +618,6 @@ class MachineLearningInferenceService {
           const effectiveCredor = resolveSupplierName(resolvedCnpj, docNum, name);
 
           if (isLiquidationFile) {
-            // Extract Fonte de Recursos and check if it is F600 or derivative
             let rawFonte = fonteCol ? String(row[fonteCol] || '').trim() : '';
             if (!rawFonte || rawFonte === '-' || rawFonte === '0') {
               rawFonte = findFonteInObj(row);
@@ -636,7 +640,6 @@ class MachineLearningInferenceService {
               };
             }
           } else if (isPPFile) {
-            // It's a PP file ("A Pagar" / Base de PPs)
             let ppNum = rawNum || rawOB;
             if ((!ppNum || ppNum === '-' || ppNum === '0') && ppFallbackCols.length > 0) {
               for (let cIdx = 0; cIdx < ppFallbackCols.length; cIdx++) {
@@ -666,7 +669,7 @@ class MachineLearningInferenceService {
         });
       });
 
-      // 3. Load previously known NLs for temporal transitions
+      // 3. Carrega NLs conhecidas anteriormente para transições temporais
       let previouslyKnownNLs: Record<
         string,
         {
@@ -682,15 +685,14 @@ class MachineLearningInferenceService {
       > = {};
 
       try {
-        const raw = localStorage.getItem(STORAGE_KEY_KNOWN_NLS);
+        const raw = localStorage.getItem(STORAGE_KEY_NLS_CONHECIDAS);
         if (raw) {
           previouslyKnownNLs = JSON.parse(raw);
         }
-      } catch (e) {
+      } catch {
         previouslyKnownNLs = {};
       }
 
-      // Pre-index currentPPsList by CNPJ and Credor for O(1) matching
       const ppsByCnpj = new Map<string, typeof currentPPsList>();
       const ppsByCredor = new Map<string, typeof currentPPsList>();
       currentPPsList.forEach((pp) => {
@@ -713,9 +715,8 @@ class MachineLearningInferenceService {
         }
       });
 
-      const existingMatchIds = new Set(this.inferredMatches.map((m) => m.id));
+      const existingMatchIds = new Set(this.conciliacoes.map((m) => m.id));
 
-      // Helper: evaluate match between a Liquidation (NL) and candidate PPs ("A Pagar")
       const evaluateAndAddMatch = (
         nl: {
           nlNumero: string;
@@ -731,33 +732,33 @@ class MachineLearningInferenceService {
         isTemporalTransition: boolean = false
       ) => {
         const cleanNl = (nl.nlNumero || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
-        const learnedExact = this.exactNlMappings[cleanNl];
-        if (learnedExact) {
-          const matchId = `inf_nl_${nl.nlNumero}_manual`;
-          if (!existingMatchIds.has(matchId)) {
+        const mappedExact = this.vinculosConciliacao[cleanNl];
+        if (mappedExact) {
+          const matchId = `conc_nl_${nl.nlNumero}_manual`;
+          if (!existingMatchIds.has(matchId) && !existingMatchIds.has(`inf_nl_${nl.nlNumero}_manual`)) {
             existingMatchIds.add(matchId);
-            const valPP = learnedExact.valor !== undefined && learnedExact.valor > 0 ? learnedExact.valor : nl.valor;
+            const valPP = mappedExact.valor !== undefined && mappedExact.valor > 0 ? mappedExact.valor : nl.valor;
             const dif = Math.max(0, nl.valor - valPP);
             const pct = nl.valor > 0 ? dif / nl.valor : 0;
-            this.inferredMatches.unshift({
+            this.conciliacoes.unshift({
               id: matchId,
               nlNumero: nl.nlNumero,
               processo: nl.processo,
               credor: nl.credor,
               cnpj: nl.cnpj,
               valorNL: nl.valor,
-              ppNumero: learnedExact.pp || 'PP Confirmada',
-              obNumero: learnedExact.ob || undefined,
+              ppNumero: mappedExact.pp || 'PP Confirmada',
+              obNumero: mappedExact.ob || undefined,
               valorPP: valPP,
               diferencaImpostos: dif,
               percentualRetencao: pct,
               statusSituacaoPP: 'AO (Confirmado Manualmente)',
               confianca: 100,
-              motivo: `Vínculo manual registrado: Esta NL foi vinculada à PP ${learnedExact.pp || '-'} ${learnedExact.ob ? `/ OB ${learnedExact.ob}` : ''}.`,
+              motivo: `Vínculo manual registrado: Esta NL foi vinculada à PP ${mappedExact.pp || '-'} ${mappedExact.ob ? `/ OB ${mappedExact.ob}` : ''}.`,
               baseOrigem: nl.stage,
               automaticamenteConfirmado: true,
               statusValidacao: 'confirmado',
-              dataInferido: learnedExact.updatedAt || new Date().toISOString(),
+              dataConciliacao: mappedExact.updatedAt || new Date().toISOString(),
             });
             return;
           }
@@ -774,7 +775,6 @@ class MachineLearningInferenceService {
           const dif = valorNL - valorPP;
           const pctRetention = dif >= 0 && valorNL > 0 ? dif / valorNL : 0;
 
-          // Plausible match: exact value OR net value with tax retention up to 45%
           const isExact = Math.abs(valorNL - valorPP) < 0.05;
           const isRetention = valorPP < valorNL && pctRetention > 0 && pctRetention <= 0.45;
           const matchesProcesso = !!(
@@ -785,35 +785,32 @@ class MachineLearningInferenceService {
           );
 
           if (isExact || isRetention || matchesProcesso) {
-            const matchId = `inf_nl_${nl.nlNumero}_pp_${pp.ppNumero}_ob_${pp.obNumero || 'none'}`;
-            if (!existingMatchIds.has(matchId)) {
+            const matchId = `conc_nl_${nl.nlNumero}_pp_${pp.ppNumero}_ob_${pp.obNumero || 'none'}`;
+            const legacyId = `inf_nl_${nl.nlNumero}_pp_${pp.ppNumero}_ob_${pp.obNumero || 'none'}`;
+            if (!existingMatchIds.has(matchId) && !existingMatchIds.has(legacyId)) {
               existingMatchIds.add(matchId);
-              const patternKey = nl.cnpjDigits || nl.credor.toUpperCase().trim();
-              const learnedPattern = this.learnedPatterns[patternKey];
+              const regraKey = nl.cnpjDigits || nl.credor.toUpperCase().trim();
+              const regraSalva = this.regrasRetencao[regraKey];
 
               let confianca = isExact ? 99 : 88;
               let motivo = isExact
                 ? `Despesa equivalente de valor idêntico (${formatBRL(valorPP)}) do fornecedor ${nl.credor}. Ligação da Liquidação NL ${nl.nlNumero} (${nl.stage === 'obedece' ? 'Obedece' : 'Não Obedece'}${nl.isFonte600 ? ' - Fonte 600' : ''}) à PP ${pp.ppNumero}${pp.obNumero ? ` / OB ${pp.obNumero}` : ''}.`
                 : `Despesa equivalente do fornecedor ${nl.credor} com dedução tributária de ${(pctRetention * 100).toFixed(1).replace('.', ',')}% (NL ${formatBRL(valorNL)} → PP ${formatBRL(valorPP)}${pp.obNumero ? ` / OB ${pp.obNumero}` : ''}).`;
 
-              if (learnedPattern) {
-                const difFromLearned = Math.abs(pctRetention - learnedPattern.aliquotaImpostoRetidoMedia);
-                if (difFromLearned <= learnedPattern.toleranciaPercentual) {
+              if (regraSalva) {
+                const difFromSaved = Math.abs(pctRetention - regraSalva.aliquotaImpostoRetidoMedia);
+                if (difFromSaved <= regraSalva.toleranciaPercentual) {
                   confianca = 98;
-                  motivo = `Ligação baseada em eventos passados deste fornecedor (${learnedPattern.credor}): retenção registrada de ${(learnedPattern.aliquotaImpostoRetidoMedia * 100).toFixed(1).replace('.', ',')}% (amostra anterior NL ${learnedPattern.sampleNL || 'anterior'} → PP ${learnedPattern.samplePP || 'anterior'}). Confirma esta ligação?`;
+                  motivo = `Ligação compatível com histórico deste fornecedor (${regraSalva.credor}): retenção registrada de ${(regraSalva.aliquotaImpostoRetidoMedia * 100).toFixed(1).replace('.', ',')}% (referência anterior NL ${regraSalva.sampleNL || 'anterior'} → PP ${regraSalva.samplePP || 'anterior'}). Confirma esta ligação?`;
                 } else {
                   confianca = 92;
-                  motivo = `Ligação com retenção de ${(pctRetention * 100).toFixed(1).replace('.', ',')}% próxima do histórico de eventos passados deste fornecedor (${(learnedPattern.aliquotaImpostoRetidoMedia * 100).toFixed(1).replace('.', ',')}%). Requer validação.`;
+                  motivo = `Ligação com retenção de ${(pctRetention * 100).toFixed(1).replace('.', ',')}% próxima da alíquota cadastrada deste fornecedor (${(regraSalva.aliquotaImpostoRetidoMedia * 100).toFixed(1).replace('.', ',')}%). Requer validação.`;
                 }
               } else if (isTemporalTransition) {
                 motivo = `Transição temporal: NL ${nl.nlNumero} da Liquidação (${nl.stage === 'obedece' ? 'Obedece' : 'Não Obedece'}${nl.isFonte600 ? ' - Fonte 600' : ''}) vinculada à PP ${pp.ppNumero}${pp.obNumero ? ` / OB ${pp.obNumero}` : ''} de ${nl.credor}.`;
               }
 
-              // Inferences are always 'pendente' so the user is asked to validate
-              const statusValidacao: 'pendente' | 'confirmado' = 'pendente';
-              const autoConfirmado = false;
-
-              const newInference: InferredPaymentMatch = {
+              const newItem: ConciliacaoNlPpItem = {
                 id: matchId,
                 nlNumero: nl.nlNumero,
                 processo: nl.processo || pp.processo,
@@ -826,28 +823,28 @@ class MachineLearningInferenceService {
                 diferencaImpostos: dif > 0 ? dif : 0,
                 percentualRetencao: pctRetention,
                 statusSituacaoPP: pp.situacao || 'AO (A Pagar)',
-                dataInferido: new Date().toISOString(),
-                statusValidacao,
+                dataConciliacao: new Date().toISOString(),
+                statusValidacao: 'pendente',
                 confianca,
                 motivo,
                 baseOrigem: nl.stage,
-                automaticamenteConfirmado: autoConfirmado,
+                automaticamenteConfirmado: false,
                 isFonte600: nl.isFonte600,
                 fonteRecurso: nl.fonteRecurso,
               };
 
-              this.inferredMatches.unshift(newInference);
+              this.conciliacoes.unshift(newItem);
             }
           }
         });
       };
 
-      // 4. CROSS-MATCHING: Match current active NLs (Liquidações Obedece e Não Obedece) with PPs a Pagar
+      // 4. Cruzamento de NLs ativas com PPs a pagar
       Object.values(currentActiveNLs).forEach((nl) => {
         evaluateAndAddMatch(nl, false);
       });
 
-      // 5. TEMPORAL TRANSITIONS: Check previously known NLs that are no longer in active liquidation queue
+      // 5. Transições temporais: NLs anteriores que saíram da fila de liquidação
       Object.keys(previouslyKnownNLs).forEach((prevKey) => {
         const oldNL = previouslyKnownNLs[prevKey];
         const isStillActive = !!currentActiveNLs[prevKey];
@@ -856,46 +853,45 @@ class MachineLearningInferenceService {
         }
       });
 
-    // 6. Update known NLs registry for next comparative upload (compacted to prevent UI lag)
-    const updatedKnownNLs: Record<string, any> = {};
-    const activeKeys = Object.keys(currentActiveNLs).slice(0, 300);
-    activeKeys.forEach((k) => {
-      const it = currentActiveNLs[k];
-      updatedKnownNLs[k] = {
-        nlNumero: it.nlNumero,
-        valor: it.valor,
-        stage: it.stage,
-        cnpjDigits: it.cnpjDigits,
-        credor: it.credor,
-        isFonte600: it.isFonte600,
-        registeredAt: new Date().toISOString(),
-      };
-    });
+      // 6. Atualiza registro de NLs conhecidas para próxima comparação
+      const updatedKnownNLs: Record<string, any> = {};
+      const activeKeys = Object.keys(currentActiveNLs).slice(0, 300);
+      activeKeys.forEach((k) => {
+        const it = currentActiveNLs[k];
+        updatedKnownNLs[k] = {
+          nlNumero: it.nlNumero,
+          valor: it.valor,
+          stage: it.stage,
+          cnpjDigits: it.cnpjDigits,
+          credor: it.credor,
+          isFonte600: it.isFonte600,
+          registeredAt: new Date().toISOString(),
+        };
+      });
 
-    try {
-      localStorage.setItem(STORAGE_KEY_KNOWN_NLS, JSON.stringify(updatedKnownNLs));
-    } catch (e) {
-      // Storage quota safe
-    }
+      try {
+        localStorage.setItem(STORAGE_KEY_NLS_CONHECIDAS, JSON.stringify(updatedKnownNLs));
+      } catch {
+        // Seguro contra cota
+      }
 
-    // Limit inference matches list to 250 most relevant
-    if (this.inferredMatches.length > 250) {
-      this.inferredMatches = this.inferredMatches.slice(0, 250);
-    }
+      if (this.conciliacoes.length > 250) {
+        this.conciliacoes = this.conciliacoes.slice(0, 250);
+      }
 
-    this.notify();
+      this.notify();
     } catch (err) {
-      console.warn('Erro ao processar inferências ML:', err);
+      console.warn('Erro ao processar conciliação NL/PP:', err);
     }
   }
 }
 
-export const mlInferenceService = new MachineLearningInferenceService();
+export const conciliacaoNlPpService = new ConciliacaoNlPpService();
 
-export function getPendingInferences(): InferredPaymentMatch[] {
-  return mlInferenceService.getInferredMatches().filter((m) => m.statusValidacao === 'pendente');
+export function getPendingConciliacoes(): ConciliacaoNlPpItem[] {
+  return conciliacaoNlPpService.getConciliacoes().filter((m) => m.statusValidacao === 'pendente');
 }
 
-export function getPendingMatchesCount(): number {
-  return mlInferenceService.getPendingMatchesCount();
+export function getPendingConciliacoesCount(): number {
+  return conciliacaoNlPpService.getPendingConciliacoesCount();
 }

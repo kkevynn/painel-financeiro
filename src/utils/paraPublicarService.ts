@@ -66,7 +66,7 @@ class ParaPublicarService {
     }
   }
 
-  private notify() {
+  private notify(skipCloudCallback: boolean = false) {
     this.saveToStorage();
     const currentItems = this.getItems();
     setTimeout(() => {
@@ -77,7 +77,7 @@ class ParaPublicarService {
           console.error('Erro no listener do ParaPublicarService:', err);
         }
       });
-      if (this.onItemsChangedCloudCallback) {
+      if (!skipCloudCallback && this.onItemsChangedCloudCallback) {
         try {
           this.onItemsChangedCloudCallback();
         } catch {
@@ -191,7 +191,7 @@ class ParaPublicarService {
   public restoreItems(items: ParaPublicarItem[]): void {
     if (Array.isArray(items)) {
       this.items = [...items];
-      this.notify();
+      this.notify(true);
     }
   }
 }

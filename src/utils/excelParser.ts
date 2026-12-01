@@ -1,7 +1,6 @@
 import * as XLSX from 'xlsx';
 import { FileData, ConsolidatedSupplier, DashboardMetrics, StageKey } from '../types';
 import { toastAlertService } from './toastAlertService';
-import { mlInferenceService } from './machineLearningInferenceService';
 import { backgroundDelay } from './backgroundScheduler';
 
 export function detectStageFromFileName(fileName: string): StageKey {
@@ -1316,19 +1315,66 @@ export function autoDetectColumns(
     }
 
     if (!favorecidoCol) {
+      const excludedCols = new Set<string>(
+        [
+          valorCol,
+          obCol,
+          ppCol,
+          numeroCol,
+          notaEmpenhoCol,
+          situacaoCol,
+          situacaoObCol,
+          fonteCol,
+          naturezaCol,
+          processoCol,
+        ].filter(Boolean)
+      );
+      const isDocCodeValue = (s: string) =>
+        /^\d{4}(PP|OB|NE|NL)\d+$/i.test(s) ||
+        /^\d{2}\/\d{2}\/\d{4}$/.test(s) ||
+        /^[\d.,R$\s-]+$/.test(s);
+
       let bestFavCol = '';
-      let bestFavMatches = 0;
+      let bestFavScore = 0;
       for (const h of headers) {
-        if (h === valorCol) continue;
-        let matchCount = 0;
+        if (excludedCols.has(h)) continue;
+        const normH = normalize(h);
+        if (
+          normH === 'numero' ||
+          normH === 'num' ||
+          normH === 'pp' ||
+          normH === 'ob' ||
+          normH === 'nl' ||
+          normH === 'ne' ||
+          normH.includes('empenho') ||
+          normH.includes('processo') ||
+          normH.includes('valor') ||
+          normH.includes('data') ||
+          normH.includes('atualizac') ||
+          normH.includes('nao mexer')
+        ) {
+          continue;
+        }
+        let score = 0;
+        let validHits = 0;
         sample.forEach((row) => {
-          const str = String(row[h] || '');
-          if (/\d{2}\.?\d{3}\.?\d{3}\/?\d{4}-?\d{2}|\b\d{14}\b/.test(str) || str.length > 8) {
-            matchCount++;
+          const str = String(row[h] || '').trim();
+          if (!str || str.length < 4 || isDocCodeValue(str)) return;
+          const hasCnpj = /\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2}|\b\d{14}\b/.test(str);
+          const hasLetters = /[A-Za-zÀ-ÿ]{3,}/.test(str);
+          if (hasCnpj && hasLetters) {
+            score += 10;
+            validHits++;
+          } else if (hasLetters && str.length >= 8 && /\s/.test(str)) {
+            score += 5;
+            validHits++;
+          } else if (hasCnpj) {
+            score += 3;
+            validHits++;
           }
         });
-        if (matchCount > bestFavMatches && matchCount >= 2) {
-          bestFavMatches = matchCount;
+        if (validHits >= 2 && score > bestFavScore) {
+          bestFavScore = score;
           bestFavCol = h;
         }
       }
@@ -1336,7 +1382,12 @@ export function autoDetectColumns(
     }
   }
 
-  if (!favorecidoCol && headers.length > 0) favorecidoCol = headers[0];
+  if (!favorecidoCol && headers.length > 0) {
+    const safeFirst = headers.find(
+      (h) => h !== obCol && h !== ppCol && h !== numeroCol && h !== valorCol && h !== notaEmpenhoCol
+    );
+    favorecidoCol = safeFirst || headers[0];
+  }
 
   // Verificação de segurança estrita: valorCol NUNCA pode ser coluna de Fonte de Recursos
   if (valorCol && (isBudgetOrFonteHeader(normalize(valorCol)) || valorCol === fonteCol)) {
@@ -3260,6 +3311,38 @@ export async function parseExcelFile(file: File): Promise<FileData> {
   return list[0];
 }
 
+/**
+ * Valida em tempo de execução se detectedFavorecidoCol realmente aponta para nomes/CNPJs de fornecedores.
+ * Se apontar erroneamente para uma coluna de código de documento (ex: "Número" com "2026PP..."),
+ * re-detecta automaticamente a coluna real de favorecido a partir do conteúdo das linhas.
+ */
+export function resolveEffectiveFavorecidoCol(file: FileData): string {
+  const current = file.detectedFavorecidoCol || '';
+  const rows = file.rows || [];
+  if (rows.length === 0) return current;
+
+  const sample = rows.slice(0, 25);
+  const isDocLike = (v: any) => /^\d{4}(PP|OB|NE|NL)\d+$/i.test(String(v || '').trim());
+
+  let currentLooksWrong = !current;
+  if (current) {
+    const nonEmpty = sample.filter((r) => String(r?.[current] || '').trim() !== '');
+    if (nonEmpty.length > 0) {
+      const docHits = nonEmpty.filter((r) => isDocLike(r[current])).length;
+      if (docHits / nonEmpty.length >= 0.5) {
+        currentLooksWrong = true;
+      }
+    }
+  }
+
+  if (!currentLooksWrong) return current;
+
+  const headers =
+    file.headers && file.headers.length > 0 ? file.headers : Object.keys(rows[0] || {});
+  const detected = autoDetectColumns(headers, sample);
+  return detected.favorecidoCol || current;
+}
+
 // Consolidate data from all uploaded files into supplier list
 export function processUploadedFiles(files: FileData[]): DashboardMetrics {
   if (!files || files.length === 0) {
@@ -3321,7 +3404,7 @@ export function processUploadedFiles(files: FileData[]): DashboardMetrics {
 
   // Pass 1: Extract, deduplicate, and upsert records into canonical transaction database
   files.forEach((file) => {
-    const favCol = file.detectedFavorecidoCol;
+    const favCol = resolveEffectiveFavorecidoCol(file);
     const valCol = file.detectedValorCol;
     const cnpjCol = file.detectedCnpjCol;
     const numCol = file.detectedNumeroCol || file.detectedPpCol;

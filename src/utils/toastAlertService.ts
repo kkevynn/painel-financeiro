@@ -14,7 +14,7 @@ import {
   isFonte600OuDerivada,
   findFonteRecursoInRow,
 } from './ordemBancariaParser';
-import { mlInferenceService } from './machineLearningInferenceService';
+import { conciliacaoNlPpService } from './conciliacaoNlPpService';
 import { saveKVToDB, loadKVFromDB, deleteKVFromDB } from './storageService';
 
 const TOAST_STORAGE_KEY = 'painel_pp_status_history';
@@ -720,8 +720,8 @@ class ToastAlertManager {
     toast.tipo = 'sucesso';
     toast.titulo = `Transição Confirmada: NL ${toast.nl || ''} → PP ${toast.pp || ''}`;
 
-    if (toast.inferenceMatchId) {
-      mlInferenceService.confirmMatch(toast.inferenceMatchId);
+    if (toast.conciliacaoMatchId) {
+      conciliacaoNlPpService.confirmarVinculo(toast.conciliacaoMatchId);
     }
 
     this.saveAlertsHistory();
@@ -739,8 +739,8 @@ class ToastAlertManager {
     toast.tipo = 'info';
     toast.titulo = `Transição Descartada: NL ${toast.nl || ''}`;
 
-    if (toast.inferenceMatchId) {
-      mlInferenceService.rejectMatch(toast.inferenceMatchId);
+    if (toast.conciliacaoMatchId) {
+      conciliacaoNlPpService.rejeitarVinculo(toast.conciliacaoMatchId);
     }
 
     this.saveAlertsHistory();

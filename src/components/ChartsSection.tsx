@@ -66,8 +66,8 @@ export const ChartsSection: React.FC<ChartsSectionProps> = ({ metrics }) => {
       tooltip: {
         backgroundColor: '#0f172a',
         padding: 12,
-        titleFont: { family: 'sans-serif', size: 12, weight: 700 },
-        bodyFont: { family: 'sans-serif', size: 12 },
+        titleFont: { family: 'Arial', size: 12, weight: 700 },
+        bodyFont: { family: 'Arial', size: 12 },
         callbacks: {
           title: (items: any) => {
             if (!items.length) return '';
@@ -84,7 +84,7 @@ export const ChartsSection: React.FC<ChartsSectionProps> = ({ metrics }) => {
       x: {
         beginAtZero: true,
         ticks: {
-          font: { family: 'sans-serif', size: 10 },
+          font: { family: 'Arial', size: 10 },
           callback: (val: any) => {
             if (val >= 1000000) return `R$ ${(val / 1000000).toFixed(1).replace('.', ',')}M`;
             if (val >= 1000) return `R$ ${(val / 1000).toFixed(0)}k`;
@@ -94,7 +94,7 @@ export const ChartsSection: React.FC<ChartsSectionProps> = ({ metrics }) => {
         grid: { color: '#f1f5f9' },
       },
       y: {
-        ticks: { font: { family: 'sans-serif', size: 11, weight: 600 } },
+        ticks: { font: { family: 'Arial', size: 11, weight: 600 } },
         grid: { display: false },
       },
     },

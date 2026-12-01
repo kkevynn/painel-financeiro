@@ -22,8 +22,8 @@ interface HeaderProps {
   onExportStandaloneHtml: () => void;
   onClearData: () => void;
   onSaveData?: () => Promise<void> | void;
-  onOpenAuditoriaML?: () => void;
-  pendingInferencesCount?: number;
+  onOpenConciliacaoNlPp?: () => void;
+  pendingConciliacoesCount?: number;
   onOpenNotifications?: () => void;
   unreadAlertsCount?: number;
   isProcessed: boolean;
@@ -91,8 +91,8 @@ export const Header: React.FC<HeaderProps> = ({
   onExportStandaloneHtml,
   onClearData,
   onSaveData,
-  onOpenAuditoriaML,
-  pendingInferencesCount,
+  onOpenConciliacaoNlPp,
+  pendingConciliacoesCount,
   onOpenNotifications,
   unreadAlertsCount,
   isProcessed,
@@ -190,12 +190,12 @@ export const Header: React.FC<HeaderProps> = ({
           )}
 
           {/* Conciliação NL/PP Button - Admin Only */}
-          {userRole === 'admin' && onOpenAuditoriaML && (
+          {userRole === 'admin' && onOpenConciliacaoNlPp && (
             <button
               type="button"
-              onClick={onOpenAuditoriaML}
+              onClick={onOpenConciliacaoNlPp}
               className={`px-3.5 py-2 rounded-xl text-xs font-bold transition flex items-center gap-1.5 border shadow-2xs cursor-pointer active:scale-95 ${
-                typeof pendingInferencesCount === 'number' && pendingInferencesCount > 0
+                typeof pendingConciliacoesCount === 'number' && pendingConciliacoesCount > 0
                   ? 'bg-amber-50 hover:bg-amber-100 text-amber-950 border-amber-300 ring-2 ring-amber-400/30'
                   : 'bg-indigo-50 hover:bg-indigo-100 text-indigo-900 border-indigo-200'
               }`}
@@ -203,15 +203,15 @@ export const Header: React.FC<HeaderProps> = ({
             >
               <GitCompareArrows
                 className={`w-4 h-4 ${
-                  typeof pendingInferencesCount === 'number' && pendingInferencesCount > 0
+                  typeof pendingConciliacoesCount === 'number' && pendingConciliacoesCount > 0
                     ? 'text-amber-600 animate-pulse'
                     : 'text-indigo-600'
                 }`}
               />
               <span>Conciliação NL/PP</span>
-              {typeof pendingInferencesCount === 'number' && pendingInferencesCount > 0 && (
+              {typeof pendingConciliacoesCount === 'number' && pendingConciliacoesCount > 0 && (
                 <span className="bg-amber-600 text-white text-[10px] font-black px-1.5 py-0.5 rounded-full leading-none tabular-nums">
-                  {pendingInferencesCount}
+                  {pendingConciliacoesCount}
                 </span>
               )}
             </button>

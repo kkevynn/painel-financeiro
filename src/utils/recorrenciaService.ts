@@ -42,17 +42,74 @@ export function getManualRecurringSuppliers(): ManualRecurringSupplierEntry[] {
 }
 
 /**
- * Save manual recurring suppliers to persistent storage
+ * Save manual recurring suppliers to persistent storage and notify listeners/cloud sync
  */
-export function saveManualRecurringSuppliers(list: ManualRecurringSupplierEntry[]): void {
+export function saveManualRecurringSuppliers(
+  list: ManualRecurringSupplierEntry[],
+  silent: boolean = false
+): void {
   try {
     cachedRecurring = list;
     const str = JSON.stringify(list);
     lastRecurringRaw = str;
     localStorage.setItem(RECURRING_STORAGE_KEY, str);
+    if (!silent && typeof window !== 'undefined') {
+      window.dispatchEvent(new Event('finance_recurring_changed'));
+    }
   } catch (err) {
     console.error('Erro ao salvar fornecedores recorrentes:', err);
   }
+}
+
+/**
+ * Mescla recorrentes vindos da nuvem com a lista local sem apagar registros recém-adicionados localmente.
+ */
+export function mergeRecurringFromCloud(remoteRawJson: string): {
+  merged: ManualRecurringSupplierEntry[];
+  localHadNewer: boolean;
+} {
+  let remoteList: ManualRecurringSupplierEntry[] = [];
+  try {
+    const parsed = JSON.parse(remoteRawJson);
+    if (Array.isArray(parsed)) {
+      remoteList = parsed.filter((item: any) => item && !item.id?.startsWith('rec_init_'));
+    }
+  } catch {
+    remoteList = [];
+  }
+
+  cachedRecurring = null;
+  lastRecurringRaw = null;
+  const localList = getManualRecurringSuppliers();
+
+  const makeKey = (item: ManualRecurringSupplierEntry) => {
+    const digits = (item.cnpj || '').replace(/\D/g, '');
+    if (digits.length === 14) return `cnpj_${digits}`;
+    return `name_${(item.name || '').trim().toUpperCase()}`;
+  };
+
+  const remoteKeys = new Set(remoteList.map(makeKey));
+  const mergedMap = new Map<string, ManualRecurringSupplierEntry>();
+  for (const item of remoteList) {
+    mergedMap.set(makeKey(item), item);
+  }
+
+  let localHadNewer = false;
+  for (const item of localList) {
+    const k = makeKey(item);
+    if (!remoteKeys.has(k)) {
+      // Preserva entradas locais criadas nos últimos 10 minutos caso o pull ocorra antes do push terminar
+      const createdMs = Date.parse(item.createdAt || '') || 0;
+      if (Date.now() - createdMs < 10 * 60 * 1000) {
+        mergedMap.set(k, item);
+        localHadNewer = true;
+      }
+    }
+  }
+
+  const merged = Array.from(mergedMap.values());
+  saveManualRecurringSuppliers(merged, true);
+  return { merged, localHadNewer };
 }
 
 /**

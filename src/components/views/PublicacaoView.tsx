@@ -1122,7 +1122,7 @@ export const PublicacaoView: React.FC<PublicacaoViewProps> = ({
                 </div>
                 <div>
                   <h3 className="text-base font-black text-white">Vincular PP e OB Manualmente</h3>
-                  <p className="text-[11px] text-slate-400">Regularização e aprendizado de padrão de retenção</p>
+                  <p className="text-[11px] text-slate-400">Regularização e registro de retenção</p>
                 </div>
               </div>
               <button
