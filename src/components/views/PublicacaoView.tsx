@@ -96,7 +96,7 @@ export const PublicacaoView: React.FC<PublicacaoViewProps> = ({
       return {
         id: `nl_${it.cleanDoc}`,
         title: it.nlNumero,
-        badge: it.fonteLabel || (it.fonteTipo === 'federal' ? 'Fonte 0.600 (Fed)' : 'Fonte 0.500 (Est)'),
+        badge: it.fonteLabel || (it.fonteRecurso ? `Fonte ${it.fonteRecurso}` : 'Sem Fonte'),
         badgeColor:
           it.fonteTipo === 'federal'
             ? 'bg-blue-50 text-blue-900 border-blue-200'
@@ -158,7 +158,7 @@ export const PublicacaoView: React.FC<PublicacaoViewProps> = ({
       detectedFonte = foundNl.fonteRecurso;
       autoDet = true;
     }
-    setManualFonte(detectedFonte || '0.600');
+    setManualFonte(detectedFonte || '');
     setFonteAutoDetected(autoDet || !!item.fonteRecurso);
   };
 

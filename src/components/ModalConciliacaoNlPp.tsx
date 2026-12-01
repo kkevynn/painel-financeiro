@@ -92,7 +92,7 @@ export const ModalConciliacaoNlPp: React.FC<ModalConciliacaoNlPpProps> = ({
     return searchNls(manualNL, availableNls, 10).map((it) => ({
       id: `man_nl_${it.cleanDoc}`,
       title: it.nlNumero,
-      badge: it.fonteLabel || (it.fonteTipo === 'federal' ? 'Fonte 0.600' : 'Fonte 0.500'),
+      badge: it.fonteLabel || (it.fonteRecurso ? `Fonte ${it.fonteRecurso}` : 'Sem Fonte'),
       badgeColor:
         it.fonteTipo === 'federal'
           ? 'bg-blue-50 text-blue-900 border-blue-200'
@@ -752,10 +752,10 @@ export const ModalConciliacaoNlPp: React.FC<ModalConciliacaoNlPpProps> = ({
                               <span className="text-[11px] font-mono bg-slate-100 text-slate-700 px-2 py-0.5 rounded border border-slate-200">
                                 {item.cnpj || 'N/I'}
                               </span>
-                              {item.isFonte600 && (
-                                <span className="inline-flex items-center gap-1 text-[10px] font-black bg-emerald-100 text-emerald-900 border border-emerald-300 px-2 py-0.5 rounded-full">
+                              {(item.fonteRecurso || item.isFonte600) && (
+                                <span className="inline-flex items-center gap-1 text-[10px] font-black font-mono bg-emerald-100 text-emerald-900 border border-emerald-300 px-2 py-0.5 rounded-full">
                                   <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-                                  Fonte 600 ({item.fonteRecurso || '0.6.00'})
+                                  Fonte {item.fonteRecurso || '—'}
                                 </span>
                               )}
                               {item.automaticamenteConfirmado && (

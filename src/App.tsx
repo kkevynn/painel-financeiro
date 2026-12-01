@@ -56,9 +56,11 @@ import { paraPublicarService } from './utils/paraPublicarService';
 import { auth } from './firebase';
 import { authService, getCurrentSession, AuthSession } from './utils/authService';
 import { LoginScreen } from './components/LoginScreen';
+import { AppLoadingScreen } from './components/AppLoadingScreen';
 import {
   backgroundDelay,
   scheduleBackgroundTimeout,
+  scheduleBackgroundInterval,
   withActiveProcessingLock,
 } from './utils/backgroundScheduler';
 
@@ -89,6 +91,74 @@ export function App() {
     setSession(null);
   }, []);
 
+  // Timer oculto de 30 minutos para logout automático (admin e consulta)
+  useEffect(() => {
+    if (!session) return;
+
+    let lastTouchTs = Date.now();
+    const TOUCH_THROTTLE_MS = 30 * 1000;
+
+    const verifySessionExpiration = () => {
+      const current = authService.getCurrentSession();
+      if (!current || authService.isSessionExpired(current)) {
+        handleLogout();
+        return true;
+      }
+      return false;
+    };
+
+    const handleUserActivity = () => {
+      const now = Date.now();
+      if (now - lastTouchTs < TOUCH_THROTTLE_MS) return;
+      lastTouchTs = now;
+      if (!authService.touchSessionActivity()) {
+        handleLogout();
+      }
+    };
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        verifySessionExpiration();
+      }
+    };
+
+    const handleStorageChange = (e: StorageEvent) => {
+      if (e.key === 'painel_fes_auth_session_v1' && !e.newValue) {
+        setSession(null);
+      }
+    };
+
+    // Garante registro inicial da atividade ao montar sessão
+    authService.touchSessionActivity();
+
+    const activityEvents: (keyof WindowEventMap)[] = [
+      'mousemove',
+      'mousedown',
+      'keydown',
+      'scroll',
+      'touchstart',
+      'click',
+    ];
+    activityEvents.forEach((evt) => {
+      window.addEventListener(evt, handleUserActivity, { passive: true });
+    });
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('storage', handleStorageChange);
+
+    const cancelInterval = scheduleBackgroundInterval(() => {
+      verifySessionExpiration();
+    }, 15000);
+
+    return () => {
+      activityEvents.forEach((evt) => {
+        window.removeEventListener(evt, handleUserActivity);
+      });
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('storage', handleStorageChange);
+      cancelInterval();
+    };
+  }, [session, handleLogout]);
+
   // Viewer cannot stay on importacoes tab: redirect to painel
   useEffect(() => {
     if (session?.role === 'viewer' && activeTab === 'importacoes') {
@@ -116,6 +186,8 @@ export function App() {
   const [processingMessage, setProcessingMessage] = useState<string>('Processando dados...');
   const [activeMappingFileId, setActiveMappingFileId] = useState<string | null>(null);
   const [isStorageLoaded, setIsStorageLoaded] = useState(false);
+  const [isInitialBootLoading, setIsInitialBootLoading] = useState(true);
+  const [bootLoadingMessage, setBootLoadingMessage] = useState<string>('Carregando base de dados financeira...');
 
   // State for Relatório "Listar Ordem Bancária" (Pagos / Detalhamento por Fonte e Mês)
   const [ordensBancariasList, setOrdensBancariasList] = useState<OrdemBancariaItem[] | null>(null);
@@ -537,14 +609,36 @@ export function App() {
       } finally {
         setIsStorageLoaded(true);
         // Index app knowledge across loaded files and OBs
+        let hasLocalData = false;
         try {
           const { cleanFiles: cleanForIndex } = filterCleanFiles(stored?.files || []);
           indexAppKnowledge(cleanForIndex, obStored?.items || null);
+          hasLocalData = cleanForIndex.length > 0 || (obStored?.items && obStored.items.length > 0);
         } catch (_) {}
-        // Automatic cloud sync verification: pulls updates directly from the cloud on startup
-        cloudSyncService.checkAndAutoSync().catch((e) => {
-          console.warn('Auto-sync na inicialização:', e);
-        });
+
+        if (hasLocalData) {
+          setIsInitialBootLoading(false);
+          // Verifica atualizações na nuvem em segundo plano sem bloquear a visualização
+          cloudSyncService.checkAndAutoSync().catch((e) => {
+            console.warn('Auto-sync na inicialização:', e);
+          });
+        } else {
+          // Sem dados locais ainda: mantém a tela de carregamento elegante enquanto busca na nuvem
+          setBootLoadingMessage('Sincronizando dados atualizados da nuvem...');
+          const safetyTimeout = new Promise<void>((resolve) => {
+            scheduleBackgroundTimeout(resolve, 10000);
+          });
+          try {
+            await Promise.race([
+              cloudSyncService.checkAndAutoSync().catch((e) => {
+                console.warn('Auto-sync na inicialização:', e);
+              }),
+              safetyTimeout,
+            ]);
+          } finally {
+            setIsInitialBootLoading(false);
+          }
+        }
       }
     }
     initStorage();
@@ -1320,6 +1414,8 @@ export function App() {
       <LoginScreen
         onLoginSuccess={async (newSession) => {
           setSession(newSession);
+          setIsInitialBootLoading(true);
+          setBootLoadingMessage('Sincronizando informações do painel...');
           setIsProcessing(true);
           setProcessingMessage('Carregando dados atualizados...');
           try {
@@ -1328,8 +1424,19 @@ export function App() {
             console.warn('Erro ao sincronizar dados após login:', err);
           } finally {
             setIsProcessing(false);
+            setIsInitialBootLoading(false);
           }
         }}
+      />
+    );
+  }
+
+  // Tela de carregamento institucional enquanto busca dados iniciais locais ou da nuvem
+  if (!isStorageLoaded || isInitialBootLoading) {
+    return (
+      <AppLoadingScreen
+        message={bootLoadingMessage || processingMessage || 'Carregando base de dados financeira...'}
+        progress={processingProgress > 0 ? processingProgress : undefined}
       />
     );
   }

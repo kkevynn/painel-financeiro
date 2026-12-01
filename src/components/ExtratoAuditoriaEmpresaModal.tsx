@@ -652,116 +652,136 @@ export const ExtratoAuditoriaEmpresaModal: React.FC<ExtratoAuditoriaEmpresaModal
           </div>
 
           {/* Occurrences Table */}
-          <div className="border border-slate-200 rounded-2xl overflow-hidden">
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse text-xs">
-                <thead>
-                  <tr className="bg-slate-100/90 text-slate-700 font-extrabold uppercase tracking-wider border-b border-slate-200 text-[11px]">
-                    <th className="py-3 px-3 text-center w-10">#</th>
-                    <th className="py-3 px-3 w-24 text-center">Data</th>
-                    <th className="py-3 px-3 w-40">Etapa / Origem</th>
-                    <th className="py-3 px-3 min-w-[180px]">Documento (NL / PP / OB)</th>
-                    <th className="py-3 px-3 min-w-[140px]">Situação</th>
-                    <th className="py-3 px-3 w-24 text-center">Fonte</th>
-                    <th className="py-3 px-3 text-right w-32">Valor (R$)</th>
-                    <th className="py-3 px-3 text-center w-28">Publicar</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 font-medium">
-                  {paginatedRows.length === 0 ? (
-                    <tr>
-                      <td colSpan={8} className="py-10 text-center text-slate-400 italic">
-                        Nenhuma ocorrência encontrada para o período e filtro selecionados.
-                      </td>
-                    </tr>
-                  ) : (
-                    paginatedRows.map((row, idx) => {
-                      const realIndex = pageSize === 0 ? idx + 1 : (currentPage - 1) * pageSize + idx + 1;
-                      const isSelected = paraPublicarService.isSelected(row.documentNumber, summary.cnpj);
-                      return (
-                        <tr key={row.id} className={`transition-colors ${getRowHighlightClass(row.status)}`}>
-                          <td className="py-2.5 px-3 text-center tabular-nums text-[11px] text-slate-400 border-r border-slate-100">
-                            {realIndex}
-                          </td>
-                          <td className="py-2.5 px-3 text-center tabular-nums text-[11px] text-slate-600 border-r border-slate-100 whitespace-nowrap">
-                            {row.date || '—'}
-                          </td>
-                          <td className="py-2.5 px-3 border-r border-slate-100">
-                            <span
-                              className={`inline-block px-2 py-0.5 rounded-md text-[10px] font-bold border ${getSourceBadgeStyle(row.sourceType)}`}
-                              title={row.sourceFileName}
-                            >
-                              {row.sourceLabel}
-                            </span>
-                          </td>
-                          <td className="py-2.5 px-3 border-r border-slate-100">
-                            {renderDocumentDisplay(row)}
-                          </td>
-                          <td className="py-2.5 px-3 border-r border-slate-100">
-                            <span
-                              className={`inline-block px-2 py-0.5 rounded-md text-[10px] font-bold border ${getStatusBadgeStyle(row.status)}`}
-                            >
-                              {row.status || '—'}
-                            </span>
-                          </td>
-                          <td className="py-2.5 px-3 text-center text-slate-700 text-[11px] font-mono font-bold border-r border-slate-100 whitespace-nowrap">
-                            {row.fonteRecurso || '0.6.00'}
-                          </td>
-                          <td className="py-2.5 px-3 text-right tabular-nums font-bold text-slate-900 border-r border-slate-100 whitespace-nowrap">
-                            {formatBRL(row.value)}
-                          </td>
-                          <td className="py-2.5 px-3 text-center">
-                            <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
-                              <input
-                                type="checkbox"
-                                checked={isSelected}
-                                onChange={() =>
-                                  paraPublicarService.toggleItem({
-                                    documentNumber: row.documentNumber,
-                                    supplierName: summary.supplierName,
-                                    cnpj: resolveCnpj(summary.supplierName, row.documentNumber, summary.cnpj),
-                                    value: row.value,
-                                    fonteRecurso: row.fonteRecurso,
-                                    sourceType: row.sourceType,
-                                    sourceLabel: row.sourceLabel,
-                                    status: row.status,
-                                    date: row.date,
-                                  })
-                                }
-                                className="w-4 h-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500 cursor-pointer"
-                              />
-                              <span
-                                className={`text-[10px] font-bold px-1.5 py-0.5 rounded transition ${
-                                  isSelected
-                                    ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
-                                    : 'text-slate-500 hover:text-slate-800'
-                                }`}
-                              >
-                                {isSelected ? 'Sim' : 'Publicar'}
-                              </span>
-                            </label>
+          {(() => {
+            const hidePublicarColumn = activeFilterStage === 'base_pps';
+            const isFromBasePps = (r: (typeof paginatedRows)[number]) =>
+              r.sourceType === 'base_pps' ||
+              r.sourceType === 'pp_prontas' ||
+              (r.sourceLabel || '').toLowerCase().includes('base de pps') ||
+              (r.sourceLabel || '').toLowerCase().includes('pp pronta');
+
+            return (
+              <div className="border border-slate-200 rounded-2xl overflow-hidden">
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="bg-slate-100/90 text-slate-700 font-extrabold uppercase tracking-wider border-b border-slate-200 text-[11px]">
+                        <th className="py-3 px-3 text-center w-10">#</th>
+                        <th className="py-3 px-3 w-24 text-center">Data</th>
+                        <th className="py-3 px-3 w-40">Etapa / Origem</th>
+                        <th className="py-3 px-3 min-w-[180px]">Documento (NL / PP / OB)</th>
+                        <th className="py-3 px-3 min-w-[140px]">Situação</th>
+                        <th className="py-3 px-3 min-w-[120px] text-center">Fonte</th>
+                        <th className="py-3 px-3 text-right w-32">Valor (R$)</th>
+                        {!hidePublicarColumn && (
+                          <th className="py-3 px-3 text-center w-28">Publicar</th>
+                        )}
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 font-medium">
+                      {paginatedRows.length === 0 ? (
+                        <tr>
+                          <td colSpan={hidePublicarColumn ? 7 : 8} className="py-10 text-center text-slate-400 italic">
+                            Nenhuma ocorrência encontrada para o período e filtro selecionados.
                           </td>
                         </tr>
-                      );
-                    })
-                  )}
-                </tbody>
-                {filteredRows.length > 0 && (
-                  <tfoot>
-                    <tr className="bg-slate-100/90 border-t-2 border-slate-300 font-extrabold text-slate-900">
-                      <td colSpan={6} className="py-3 px-3 text-right uppercase text-[11px] tracking-wider">
-                        Subtotal Filtrado ({filteredRows.length} {filteredRows.length === 1 ? 'registro' : 'registros'}):
-                      </td>
-                      <td className="py-3 px-3 text-right tabular-nums text-xs text-emerald-900 whitespace-nowrap border-l border-slate-200">
-                        {formatBRL(filteredSubtotal)}
-                      </td>
-                      <td className="py-3 px-3" />
-                    </tr>
-                  </tfoot>
-                )}
-              </table>
-            </div>
-          </div>
+                      ) : (
+                        paginatedRows.map((row, idx) => {
+                          const realIndex = pageSize === 0 ? idx + 1 : (currentPage - 1) * pageSize + idx + 1;
+                          const rowFromBasePps = isFromBasePps(row);
+                          const isSelected = !rowFromBasePps && paraPublicarService.isSelected(row.documentNumber, summary.cnpj);
+                          return (
+                            <tr key={row.id} className={`transition-colors ${getRowHighlightClass(row.status)}`}>
+                              <td className="py-2.5 px-3 text-center tabular-nums text-[11px] text-slate-400 border-r border-slate-100">
+                                {realIndex}
+                              </td>
+                              <td className="py-2.5 px-3 text-center tabular-nums text-[11px] text-slate-600 border-r border-slate-100 whitespace-nowrap">
+                                {row.date || '—'}
+                              </td>
+                              <td className="py-2.5 px-3 border-r border-slate-100">
+                                <span
+                                  className={`inline-block px-2 py-0.5 rounded-md text-[10px] font-bold border ${getSourceBadgeStyle(row.sourceType)}`}
+                                  title={row.sourceFileName}
+                                >
+                                  {row.sourceLabel}
+                                </span>
+                              </td>
+                              <td className="py-2.5 px-3 border-r border-slate-100">
+                                {renderDocumentDisplay(row)}
+                              </td>
+                              <td className="py-2.5 px-3 border-r border-slate-100">
+                                <span
+                                  className={`inline-block px-2 py-0.5 rounded-md text-[10px] font-bold border ${getStatusBadgeStyle(row.status)}`}
+                                >
+                                  {row.status || '—'}
+                                </span>
+                              </td>
+                              <td className="py-2.5 px-3 text-center text-slate-700 text-[11px] font-mono font-bold border-r border-slate-100 whitespace-nowrap">
+                                {row.fonteRecurso || '—'}
+                              </td>
+                              <td className="py-2.5 px-3 text-right tabular-nums font-bold text-slate-900 border-r border-slate-100 whitespace-nowrap">
+                                {formatBRL(row.value)}
+                              </td>
+                              {!hidePublicarColumn && (
+                                <td className="py-2.5 px-3 text-center">
+                                  {rowFromBasePps ? (
+                                    <span className="text-slate-300 text-[11px]">—</span>
+                                  ) : (
+                                    <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+                                      <input
+                                        type="checkbox"
+                                        checked={isSelected}
+                                        onChange={() =>
+                                          paraPublicarService.toggleItem({
+                                            documentNumber: row.documentNumber,
+                                            supplierName: summary.supplierName,
+                                            cnpj: resolveCnpj(summary.supplierName, row.documentNumber, summary.cnpj),
+                                            value: row.value,
+                                            fonteRecurso: row.fonteRecurso,
+                                            sourceType: row.sourceType,
+                                            sourceLabel: row.sourceLabel,
+                                            status: row.status,
+                                            date: row.date,
+                                          })
+                                        }
+                                        className="w-4 h-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500 cursor-pointer"
+                                      />
+                                      <span
+                                        className={`text-[10px] font-bold px-1.5 py-0.5 rounded transition ${
+                                          isSelected
+                                            ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
+                                            : 'text-slate-500 hover:text-slate-800'
+                                        }`}
+                                      >
+                                        {isSelected ? 'Sim' : 'Publicar'}
+                                      </span>
+                                    </label>
+                                  )}
+                                </td>
+                              )}
+                            </tr>
+                          );
+                        })
+                      )}
+                    </tbody>
+                    {filteredRows.length > 0 && (
+                      <tfoot>
+                        <tr className="bg-slate-100/90 border-t-2 border-slate-300 font-extrabold text-slate-900">
+                          <td colSpan={6} className="py-3 px-3 text-right uppercase text-[11px] tracking-wider">
+                            Subtotal Filtrado ({filteredRows.length} {filteredRows.length === 1 ? 'registro' : 'registros'}):
+                          </td>
+                          <td className="py-3 px-3 text-right tabular-nums text-xs text-emerald-900 whitespace-nowrap border-l border-slate-200">
+                            {formatBRL(filteredSubtotal)}
+                          </td>
+                          {!hidePublicarColumn && <td className="py-3 px-3" />}
+                        </tr>
+                      </tfoot>
+                    )}
+                  </table>
+                </div>
+              </div>
+            );
+          })()}
 
           {/* Pagination */}
           {pageSize > 0 && totalPages > 1 && (

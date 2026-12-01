@@ -1,6 +1,7 @@
 import { FileData } from '../types';
 import { parseCurrencyValue, parseFavorecidoField } from './excelParser';
 import { OrdemBancariaItem, findFonteRecursoInRow, isFonte600OuDerivada } from './ordemBancariaParser';
+import { extractFullFonteRecurso, classifyFonteOrigin } from './sigefUtils';
 import {
   extractRealNlFromRow,
   resolveCnpj,
@@ -68,44 +69,37 @@ export function normalizeFonteRecurso(rawFonte: any): {
   label: string;
 } {
   if (!rawFonte) {
-    return { code: '0.600', tipo: 'federal', label: '0.600 (Federal - SUS)' };
+    return { code: '', tipo: 'outro', label: 'Não informada' };
   }
   const s = String(rawFonte).trim();
+  const fullCode = extractFullFonteRecurso(s) || (s !== '-' && s !== '0' ? s : '');
+  if (!fullCode) {
+    return { code: '', tipo: 'outro', label: 'Não informada' };
+  }
+
   const upper = s.toUpperCase();
-  const digits = s.replace(/\D/g, '');
+  const classified = classifyFonteOrigin(fullCode);
 
   if (
-    isFonte600OuDerivada(s) ||
-    upper.includes('0.600') ||
-    upper.includes('0.6.00') ||
-    upper.includes('600') ||
-    digits.startsWith('0600') ||
-    digits.endsWith('000600') ||
+    classified.tipo === 'federal' ||
+    isFonte600OuDerivada(fullCode) ||
     upper.includes('SUS') ||
     upper.includes('FNS') ||
     upper.includes('FEDERAL')
   ) {
-    return { code: '0.600', tipo: 'federal', label: '0.600 (Federal - SUS)' };
+    return { code: fullCode, tipo: 'federal', label: `${fullCode} (Federal - SUS)` };
   }
 
   if (
-    upper.includes('0.500') ||
-    upper.includes('0.5.00') ||
-    upper.includes('500') ||
-    digits.startsWith('0500') ||
-    digits.endsWith('000500') ||
+    classified.tipo === 'estadual' ||
     upper.includes('FES') ||
     upper.includes('TESOURO') ||
     upper.includes('ESTADUAL')
   ) {
-    return { code: '0.500', tipo: 'estadual', label: '0.500 (Estadual - FES)' };
+    return { code: fullCode, tipo: 'estadual', label: `${fullCode} (Estadual - FES)` };
   }
 
-  if (s && s !== '-' && s !== '0') {
-    return { code: s, tipo: 'outro', label: `Fonte ${s}` };
-  }
-
-  return { code: '0.600', tipo: 'federal', label: '0.600 (Federal - SUS)' };
+  return { code: fullCode, tipo: 'outro', label: `Fonte ${fullCode}` };
 }
 
 /**

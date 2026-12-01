@@ -624,17 +624,20 @@ export function isFonteHeader(headerName: any): boolean {
 export function isFonteString(val: any): boolean {
   if (val === null || val === undefined) return false;
   if (typeof val === 'number') {
-    if (val === 600 || val === 500 || val === 1500 || val === 1600 || val === 0.6 || val === 0.5 || val === 100) return true;
+    if (val === 600 || val === 500 || val === 621 || val === 704 || val === 1500 || val === 1600 || val === 0.6 || val === 0.5 || val === 100) return true;
   }
   const s = String(val).trim().toUpperCase();
   if (!s || s === '-' || s === '0') return false;
+  if (s.includes('R$') || /,\d{2}$/.test(s)) return false;
+  if (/\d{1,2}\/\d{1,2}(?:\/\d{2,4})?/.test(s) || /^\d{4}-\d{2}-\d{2}/.test(s)) return false;
+  if (/^\d{4}(?:OB|PP|NL|NE|PD|GR)/i.test(s)) return false;
 
-  // Padrões estruturados do SIGEF: 0.6.00.000600, 0.5.00.000500, 0.6.00, 0.5.00, 0.1.00, 1.5.00
-  if (/\b\d\.\s?\d(?:\.\d{2})?(?:\.\d{4,6})?\b/.test(s)) return true;
+  // Padrões estruturados do SIGEF: 0.6.00.000600, 1.5.00.000000, 2.7.04.000000, 0.6.21, 0.6.00, 0.5.00, 0.1.00
+  if (/\b\d(?:\.\s?\d{1,6}){1,5}\b/.test(s)) return true;
   // Padrões como 0.600, 0,600, 0.500, 0,500, 1.500, 1,500, ou 0.6, 0.5, 0,6, 0,5
-  if (/^0?[,\.][56]0{0,3}$/.test(s) || /^1[,\.][56]0{0,3}$/.test(s)) return true;
+  if (/^\d[,\.]\d{1,3}$/.test(s)) return true;
   // Códigos de fontes federais e estaduais isolados comuns em planilhas
-  if (/^(?:0500|0600|1500|1600|0100|1000|600|500)$/.test(s)) return true;
+  if (/^(?:0500|0600|0601|0602|0621|0704|1500|1600|1601|1621|1704|2500|2600|0100|1000|600|500|621|704)$/.test(s)) return true;
   // Textos explícitos de fontes
   if (s.startsWith('FONTE') || s.startsWith('FR ') || s.includes('FONTE DE RECURSO') || s.includes('FONTE:') || s.includes('FONTE ')) return true;
 

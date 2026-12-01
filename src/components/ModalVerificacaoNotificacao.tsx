@@ -168,9 +168,9 @@ export const ModalVerificacaoNotificacao: React.FC<ModalVerificacaoNotificacaoPr
                   <ShieldCheck className="w-4 h-4 text-indigo-700 shrink-0" />
                   <span>Auditoria de Transição (NL → PP/OB)</span>
                 </span>
-                {toast.isFonte600 && (
-                  <span className="text-[10px] font-black uppercase px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-950 border border-emerald-300">
-                    Fonte 600 ({toast.fonteRecurso || '0.6.00'})
+                {(toast.fonteRecurso || toast.isFonte600) && (
+                  <span className="text-[10px] font-black font-mono px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-950 border border-emerald-300">
+                    Fonte {toast.fonteRecurso || '—'}
                   </span>
                 )}
               </div>

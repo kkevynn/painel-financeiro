@@ -20,6 +20,7 @@ import autoTable from 'jspdf-autotable';
 import { paraPublicarService, ItemParaPublicar } from '../../utils/paraPublicarService';
 import { formatBRL } from '../../utils/excelParser';
 import { resolveCnpj } from '../../utils/appKnowledgeDirectory';
+import { extractSigefSituacaoSigla } from '../../utils/sigefUtils';
 
 export const ParaPublicarView: React.FC = () => {
   const [items, setItems] = useState<ItemParaPublicar[]>(paraPublicarService.getItems());
@@ -92,9 +93,9 @@ export const ParaPublicarView: React.FC = () => {
       'Fornecedor / Razão Social': item.supplierName,
       'CNPJ / CPF': item.cnpj || resolveCnpj(item.supplierName, item.documentNumber) || '-',
       'Origem': item.sourceLabel || item.sourceType,
-      'Fonte de Recurso': item.fonteRecurso || '0.6.00',
+      'Fonte de Recurso': item.fonteRecurso || '-',
       'Valor (R$)': item.value,
-      'Status Atual': item.status || 'Pendente de Publicação',
+      'Situação': extractSigefSituacaoSigla(item.status || 'LI'),
       'Data de Seleção': new Date(item.addedAt).toLocaleString('pt-BR'),
     }));
 
@@ -131,13 +132,14 @@ export const ParaPublicarView: React.FC = () => {
       item.supplierName,
       item.cnpj || resolveCnpj(item.supplierName, item.documentNumber) || '-',
       item.sourceLabel || item.sourceType,
-      item.fonteRecurso || '0.6.00',
+      item.fonteRecurso || '-',
+      extractSigefSituacaoSigla(item.status || 'LI'),
       formatBRL(item.value),
     ]);
 
     autoTable(doc, {
       startY: 75,
-      head: [['#', 'Nº LIQUIDAÇÃO', 'FORNECEDOR', 'CNPJ/CPF', 'ORIGEM', 'FONTE', 'VALOR (R$)']],
+      head: [['#', 'Nº LIQUIDAÇÃO', 'FORNECEDOR', 'CNPJ/CPF', 'ORIGEM', 'FONTE', 'SITUAÇÃO', 'VALOR (R$)']],
       body: rows,
       theme: 'grid',
       headStyles: {
@@ -151,16 +153,17 @@ export const ParaPublicarView: React.FC = () => {
         cellPadding: 4,
       },
       columnStyles: {
-        0: { cellWidth: 25, halign: 'center' },
-        1: { cellWidth: 90, fontStyle: 'bold' },
-        2: { cellWidth: 280 },
-        3: { cellWidth: 100 },
-        4: { cellWidth: 110 },
-        5: { cellWidth: 60, halign: 'center' },
-        6: { cellWidth: 90, halign: 'right', fontStyle: 'bold' },
+        0: { cellWidth: 24, halign: 'center' },
+        1: { cellWidth: 85, fontStyle: 'bold' },
+        2: { cellWidth: 235 },
+        3: { cellWidth: 95 },
+        4: { cellWidth: 100 },
+        5: { cellWidth: 85, halign: 'center', fontStyle: 'bold' },
+        6: { cellWidth: 50, halign: 'center', fontStyle: 'bold' },
+        7: { cellWidth: 88, halign: 'right', fontStyle: 'bold' },
       },
       foot: [
-        ['', '', 'TOTAL CONSOLIDADO', '', '', `${items.length} itens`, formatBRL(totalValue)],
+        ['', '', 'TOTAL CONSOLIDADO', '', '', '', `${items.length} itens`, formatBRL(totalValue)],
       ],
       footStyles: {
         fillColor: [241, 245, 249],
@@ -423,8 +426,8 @@ export const ParaPublicarView: React.FC = () => {
                         {item.sourceLabel || item.sourceType}
                       </span>
                     </td>
-                    <td className="py-3 px-4 text-center font-mono font-bold text-slate-700 border-r border-slate-100">
-                      {item.fonteRecurso || '0.6.00'}
+                    <td className="py-3 px-4 text-center font-mono font-bold text-slate-700 border-r border-slate-100 whitespace-nowrap">
+                      {item.fonteRecurso || '—'}
                     </td>
                     <td className="py-3 px-4 text-right font-mono font-bold text-slate-900 border-r border-slate-100">
                       {formatBRL(item.value)}

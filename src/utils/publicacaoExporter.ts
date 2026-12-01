@@ -3,6 +3,7 @@ import autoTable from 'jspdf-autotable';
 import * as XLSX from 'xlsx';
 import { PublicacaoItem } from '../types';
 import { formatBRL } from './excelParser';
+import { extractSigefSituacaoSigla } from './sigefUtils';
 
 /**
  * Generates an Excel spreadsheet (.xlsx) with the complete status of Publicação NLs
@@ -28,7 +29,8 @@ export function exportPublicacaoToExcel(
     'Valor Líquido PP/OB (R$)': it.valorEquivalente ? it.valorEquivalente : '-',
     'Diferença Tributária (R$)': it.diferencaValor ? it.diferencaValor : 0,
     '% Retenção': it.percentualRetencao ? `${(it.percentualRetencao * 100).toFixed(1).replace('.', ',')}%` : '0,0%',
-    'Situação': it.situacaoEquivalente || '-',
+    'Fonte de Recursos': it.fonteRecurso || '-',
+    'Situação': extractSigefSituacaoSigla(it.situacaoEquivalente),
     'Diagnóstico / Detalhamento': it.statusDetalhe,
     'Arquivo Origem': it.fileName || '-',
   }));
@@ -191,8 +193,8 @@ export function exportPublicacaoToPdf(
       'OBEDECE?',
       'PP EQUIV.',
       'OB EQUIV.',
+      'FONTE',
       'VALOR PAGO (R$)',
-      'DIF. / TRIB.',
       'SITUAÇÃO',
     ],
   ];
@@ -201,7 +203,6 @@ export function exportPublicacaoToPdf(
     const isConcluido = it.status === 'concluido';
     const statusText = isConcluido ? 'CONCLUÍDO' : 'PENDENTE';
     const obedeceText = it.sumiuObedece ? 'Saiu' : 'Em Fila';
-    const difText = it.diferencaValor && it.diferencaValor > 0 ? formatBRL(it.diferencaValor) : '-';
 
     return [
       idx + 1,
@@ -214,9 +215,9 @@ export function exportPublicacaoToPdf(
       obedeceText,
       it.equivalentePP || '-',
       it.equivalenteOB || '-',
+      it.fonteRecurso || '-',
       it.valorEquivalente ? formatBRL(it.valorEquivalente) : '-',
-      difText,
-      it.situacaoEquivalente || '-',
+      extractSigefSituacaoSigla(it.situacaoEquivalente),
     ];
   });
 
@@ -245,15 +246,15 @@ export function exportPublicacaoToPdf(
       1: { cellWidth: 14, halign: 'center', fontStyle: 'bold' },
       2: { cellWidth: 18, fontStyle: 'bold' },
       3: { cellWidth: 20, fontStyle: 'bold' },
-      4: { cellWidth: 50 },
-      5: { cellWidth: 26 },
-      6: { cellWidth: 24, halign: 'right', fontStyle: 'bold' },
-      7: { cellWidth: 15, halign: 'center' },
+      4: { cellWidth: 44 },
+      5: { cellWidth: 25 },
+      6: { cellWidth: 22, halign: 'right', fontStyle: 'bold' },
+      7: { cellWidth: 14, halign: 'center' },
       8: { cellWidth: 20 },
       9: { cellWidth: 20 },
-      10: { cellWidth: 22, halign: 'right' },
-      11: { cellWidth: 16, halign: 'right' },
-      12: { cellWidth: 16, halign: 'center' },
+      10: { cellWidth: 26, halign: 'center', fontStyle: 'bold' },
+      11: { cellWidth: 22, halign: 'right' },
+      12: { cellWidth: 16, halign: 'center', fontStyle: 'bold' },
     },
     didParseCell: (data) => {
       // Color-coding for status (column 2)

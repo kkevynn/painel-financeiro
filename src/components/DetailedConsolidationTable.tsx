@@ -16,7 +16,8 @@ import {
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import { DashboardMetrics, ConsolidatedSupplier, FileData, QuebraOrdemItem, CategoryDefinition } from '../types';
-import { formatBRL } from '../utils/excelParser';
+import { formatBRL, parseFavorecidoField, isFonteHeader, resolveEffectiveFavorecidoCol } from '../utils/excelParser';
+import { extractFullFonteRecurso, isValidSigefFonteCode } from '../utils/sigefUtils';
 import {
   getManualRecurringSuppliers,
   addManualRecurringSupplier,
@@ -250,6 +251,90 @@ export const DetailedConsolidationTable: React.FC<DetailedConsolidationTableProp
 
   const [isExporting, setIsExporting] = useState(false);
 
+  // Mapa de TODAS as Fontes de Recursos completas por fornecedor (sem omitir nenhum dado das importações)
+  const supplierFontesMap = useMemo(() => {
+    const byCnpj = new Map<string, Set<string>>();
+    const byName = new Map<string, Set<string>>();
+
+    const addFonte = (name: string, cnpj: string, rawFonte: any) => {
+      const code = extractFullFonteRecurso(rawFonte);
+      if (!code || !isValidSigefFonteCode(code)) return;
+      const digits = (cnpj || '').replace(/\D/g, '');
+      if (digits.length >= 11) {
+        if (!byCnpj.has(digits)) byCnpj.set(digits, new Set());
+        byCnpj.get(digits)!.add(code);
+        if (digits.length === 14) {
+          const root8 = digits.slice(0, 8);
+          if (!byCnpj.has(root8)) byCnpj.set(root8, new Set());
+          byCnpj.get(root8)!.add(code);
+        }
+      }
+      const normName = (name || '').trim().toUpperCase().replace(/\s+/g, ' ');
+      if (normName && normName !== 'NÃO INFORMADO') {
+        if (!byName.has(normName)) byName.set(normName, new Set());
+        byName.get(normName)!.add(code);
+      }
+    };
+
+    // 1. Fontes já vinculadas nas Ordens Bancárias
+    if (ordensBancariasList && ordensBancariasList.length > 0) {
+      ordensBancariasList.forEach((ob) => {
+        addFonte(ob.favorecidoName || ob.favorecidoRaw || '', ob.favorecidoCnpj || '', ob.fonteRecurso);
+      });
+    }
+
+    // 2. Fontes presentes em todas as planilhas importadas (Base de PPs, Obedece, Não Obedece, OBs, etc.)
+    if (files && files.length > 0) {
+      files.forEach((file) => {
+        if (!file.rows || file.rows.length === 0) return;
+        const headers = file.headers || Object.keys(file.rows[0] || {});
+        const favCol = resolveEffectiveFavorecidoCol(file);
+        const fonteCol =
+          file.detectedFonteCol ||
+          headers.find((h) => isFonteHeader(h)) ||
+          '';
+        const cnpjCol =
+          file.detectedCnpjCol ||
+          headers.find((h) => h.toLowerCase().includes('cnpj') || h.toLowerCase().includes('cpf')) ||
+          '';
+
+        if (!fonteCol) return;
+        file.rows.forEach((row) => {
+          const rawFonte = row[fonteCol];
+          if (rawFonte === undefined || rawFonte === null || rawFonte === '') return;
+          const rawFav = favCol ? String(row[favCol] || '').trim() : '';
+          const parsed = parseFavorecidoField(rawFav);
+          const rawCnpj = cnpjCol ? String(row[cnpjCol] || '').trim() : parsed.cnpj;
+          addFonte(parsed.name || rawFav, rawCnpj || parsed.cnpj || '', rawFonte);
+        });
+      });
+    }
+
+    return { byCnpj, byName };
+  }, [files, ordensBancariasList]);
+
+  const getSupplierFullFontes = (supplier: ConsolidatedSupplier): string[] => {
+    const found = new Set<string>();
+    if (supplier.pagamentosDetalhePorFonte) {
+      Object.keys(supplier.pagamentosDetalhePorFonte).forEach((f) => {
+        const clean = extractFullFonteRecurso(f);
+        if (clean) found.add(clean);
+      });
+    }
+    const digits = (supplier.cnpj || '').replace(/\D/g, '');
+    if (digits.length >= 11) {
+      supplierFontesMap.byCnpj.get(digits)?.forEach((f) => found.add(f));
+      if (digits.length === 14) {
+        supplierFontesMap.byCnpj.get(digits.slice(0, 8))?.forEach((f) => found.add(f));
+      }
+    }
+    const normName = (supplier.name || '').trim().toUpperCase().replace(/\s+/g, ' ');
+    if (normName) {
+      supplierFontesMap.byName.get(normName)?.forEach((f) => found.add(f));
+    }
+    return Array.from(found).sort();
+  };
+
   const handleExportConsolidatedExcel = () => {
     if (!filteredSuppliers || filteredSuppliers.length === 0 || isExporting) return;
 
@@ -257,9 +342,11 @@ export const DetailedConsolidationTable: React.FC<DetailedConsolidationTableProp
     setTimeout(() => {
       try {
         const dataToExport = filteredSuppliers.map((s) => {
+          const fontes = getSupplierFullFontes(s);
           return {
             'FAVORECIDO': s.name,
             'CNPJ': s.cnpj,
+            'FONTES DE RECURSO': fontes.length > 0 ? fontes.join(', ') : '-',
             'NATUREZAS / SERVIÇOS': (s.naturezasDespesa || []).join('; '),
             'PPS PRONTAS (R$)': s.ppProntasValue || 0,
             'LIQUIDAÇÃO OBEDECE (R$)': s.liqObedeceValue || 0,
@@ -505,15 +592,26 @@ export const DetailedConsolidationTable: React.FC<DetailedConsolidationTableProp
                               {supplier.name}
                             </span>
                           </button>
-                          {catTheme && (
-                            <span
-                              className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[10px] font-extrabold border shadow-2xs whitespace-nowrap ${catTheme.badgeText}`}
-                              title={`Categoria: ${cat.name}`}
-                            >
-                              <span className={`w-1.5 h-1.5 rounded-full ${catTheme.badge} shrink-0`} />
-                              <span>{cat.name}</span>
-                            </span>
-                          )}
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {catTheme && (
+                              <span
+                                className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[10px] font-extrabold border shadow-2xs whitespace-nowrap ${catTheme.badgeText}`}
+                                title={`Categoria: ${cat.name}`}
+                              >
+                                <span className={`w-1.5 h-1.5 rounded-full ${catTheme.badge} shrink-0`} />
+                                <span>{cat.name}</span>
+                              </span>
+                            )}
+                            {getSupplierFullFontes(supplier).map((fCode) => (
+                              <span
+                                key={fCode}
+                                className="inline-flex items-center px-1.5 py-0.5 rounded bg-teal-50 text-teal-900 border border-teal-200/80 font-mono text-[10px] font-bold whitespace-nowrap"
+                                title={`Fonte de Recursos: ${fCode}`}
+                              >
+                                Fonte {fCode}
+                              </span>
+                            ))}
+                          </div>
                         </div>
                       </td>
 

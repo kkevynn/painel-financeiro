@@ -6,7 +6,8 @@
  */
 import { FileData } from '../types';
 import { OrdemBancariaItem } from './ordemBancariaParser';
-import { parseCurrencyValue, parseFavorecidoField } from './excelParser';
+import { parseCurrencyValue, parseFavorecidoField, isFonteHeader } from './excelParser';
+import { extractFullFonteRecurso, isValidSigefFonteCode } from './sigefUtils';
 
 export interface KnownNlInfo {
   nl: string;
@@ -221,29 +222,37 @@ export function indexAppKnowledge(
       const realNl = extractRealNlFromRow(row, numCol);
       const val = valCol ? parseCurrencyValue(row[valCol]) : 0;
 
-      // Extract Fonte de Recurso
+      // Extract Fonte de Recurso preservando o código completo original sem encurtar ou omitir
       let fonte = '';
-      if (fonteCol && row[fonteCol]) {
-        fonte = String(row[fonteCol]).trim();
+      if (fonteCol && row[fonteCol] !== undefined && row[fonteCol] !== null) {
+        fonte = extractFullFonteRecurso(row[fonteCol]);
       }
       if (!fonte) {
         for (const k in row) {
           const v = row[k];
-          if (!v) continue;
-          const s = String(v).trim();
-          if (/\b0\s*[.,]\s*600\b/i.test(s) || /600/i.test(s)) {
-            fonte = '0.600';
-            break;
-          }
-          if (/\b0\s*[.,]\s*500\b/i.test(s) || /500/i.test(s)) {
-            fonte = '0.500';
-            break;
+          if (v === undefined || v === null) continue;
+          if (isFonteHeader(k)) {
+            const candidate = extractFullFonteRecurso(v);
+            if (candidate) {
+              fonte = candidate;
+              break;
+            }
           }
         }
       }
-      if (fonte) {
-        if (/600/.test(fonte)) fonte = '0.600';
-        else if (/500/.test(fonte)) fonte = '0.500';
+      if (!fonte) {
+        for (const k in row) {
+          const v = row[k];
+          if (typeof v !== 'string') continue;
+          const s = v.trim();
+          if ((s.includes('.') || /^FONTE\b/i.test(s)) && isValidSigefFonteCode(s)) {
+            const candidate = extractFullFonteRecurso(s);
+            if (candidate) {
+              fonte = candidate;
+              break;
+            }
+          }
+        }
       }
 
       if (realNl && realNl !== 'NL Pendente') {
@@ -275,23 +284,37 @@ export function indexAppKnowledge(
     });
   });
 
-  // 2. Index Ordens Bancárias
+  // 2. Index Ordens Bancárias (incluindo todas as fontes completas)
   if (ordensBancariasList && ordensBancariasList.length > 0) {
     ordensBancariasList.forEach((ob) => {
       const fav = ob.favorecidoName || ob.favorecidoRaw || '';
       const cnpj = ob.favorecidoCnpj || '';
       const cnpjDigits = cnpj.replace(/\D/g, '');
+      const fullFonte = extractFullFonteRecurso(ob.fonteRecurso);
 
-      if (fav && cnpjDigits.length >= 11) {
+      if (fav) {
         const normKey = normalizeSupplierKey(fav);
-        const formatted = formatCnpj(cnpj);
-        if (normKey && formatted) {
-          if (!supplierNameToCnpj.has(normKey)) {
-            supplierNameToCnpj.set(normKey, formatted);
+        if (normKey) {
+          const formatted = cnpjDigits.length >= 11 ? formatCnpj(cnpj) : '';
+          if (formatted) {
+            if (!supplierNameToCnpj.has(normKey)) {
+              supplierNameToCnpj.set(normKey, formatted);
+            }
+            if (!cnpjDigitsToSupplierName.has(cnpjDigits)) {
+              cnpjDigitsToSupplierName.set(cnpjDigits, fav);
+            }
           }
-          if (!cnpjDigitsToSupplierName.has(cnpjDigits)) {
-            cnpjDigitsToSupplierName.set(cnpjDigits, fav);
+          const existingSup = supplierDirectory.get(normKey) || {
+            canonicalName: fav,
+            cnpj: formatted || '',
+            cnpjDigits,
+            totalNls: 0,
+            fontes: new Set<string>(),
+          };
+          if (fullFonte) {
+            existingSup.fontes.add(fullFonte);
           }
+          supplierDirectory.set(normKey, existingSup);
         }
       }
     });
@@ -389,8 +412,9 @@ export function resolveFonteRecurso(
   supplierName?: string,
   existingFonte?: string
 ): string {
-  if (existingFonte && (existingFonte.includes('600') || existingFonte.includes('500') || existingFonte.length >= 3)) {
-    return existingFonte.includes('600') ? '0.600' : existingFonte.includes('500') ? '0.500' : existingFonte;
+  const cleanExisting = extractFullFonteRecurso(existingFonte);
+  if (cleanExisting) {
+    return cleanExisting;
   }
 
   if (nlNumero) {
@@ -405,11 +429,11 @@ export function resolveFonteRecurso(
     const normKey = normalizeSupplierKey(supplierName);
     const sEntry = supplierDirectory.get(normKey);
     if (sEntry && sEntry.fontes.size > 0) {
-      return Array.from(sEntry.fontes)[0];
+      return Array.from(sEntry.fontes).join(', ');
     }
   }
 
-  return '0.600'; // Default Federal
+  return '';
 }
 
 /**

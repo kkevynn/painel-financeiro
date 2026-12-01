@@ -17,8 +17,11 @@ import {
   ChevronRight as ChevronRightIcon,
   ChevronsUpDown,
   Settings2,
+  FileText,
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
+import jsPDF from 'jspdf';
+import autoTable from 'jspdf-autotable';
 import {
   OrdemBancariaItem,
   parseListarOrdemBancariaMatrixAsync,
@@ -27,6 +30,7 @@ import {
   isValidFonteRecursoCode,
 } from '../../utils/ordemBancariaParser';
 import { readSpreadsheetAsMatrix, formatBRL, parseCurrencyValue } from '../../utils/excelParser';
+import { extractSigefSituacaoSigla } from '../../utils/sigefUtils';
 import { FileData } from '../../types';
 import { isAdmin } from '../../utils/authService';
 
@@ -492,24 +496,35 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
     return list;
   }, [supplierRows, searchTerm, selectedMes, sortField, sortOrder]);
 
-  // Totals for table footer and KPI cards
+  // Totals for table footer, KPI cards, and full breakdown of ALL Fonte de Recursos
   const columnTotals = useMemo(() => {
     let totalPagoNoMes = 0;
     let totalGeral = 0;
     let totalOrdens = 0;
+    const fonteTotalsMap = new Map<string, { fonte: string; total: number; qtdOrdens: number }>();
 
     for (let i = 0; i < filteredSuppliers.length; i++) {
       const s = filteredSuppliers[i];
       totalPagoNoMes += s.pagoNoMes;
       totalGeral += s.totalGeral;
       totalOrdens += s.qtdOrdens;
+      for (const d of s.despesas) {
+        const fKey = d.fonteRecurso || 'Fonte Não Identificada';
+        const cur = fonteTotalsMap.get(fKey) || { fonte: fKey, total: 0, qtdOrdens: 0 };
+        cur.total += d.valor;
+        cur.qtdOrdens += 1;
+        fonteTotalsMap.set(fKey, cur);
+      }
     }
+
+    const fonteBreakdown = Array.from(fonteTotalsMap.values()).sort((a, b) => b.total - a.total);
 
     return {
       totalPagoNoMes,
       totalGeral,
       totalOrdens,
       fornecedoresCount: filteredSuppliers.length,
+      fonteBreakdown,
     };
   }, [filteredSuppliers]);
 
@@ -554,17 +569,18 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
     setCurrentPage(1);
   };
 
-  // Export to Excel: Matrix with each Fonte in a column + Pago no Mês
+  // Export to Excel: Matrix with each Fonte in a column + Pago no Mês (situações estritamente em siglas SIGEF)
   const handleExportExcel = () => {
     if (filteredSuppliers.length === 0) return;
 
-    // Sheet 1: Main Supplier summary with Fonte breakdown
+    // Sheet 1: Main Supplier summary with Fonte breakdown (todas as fontes completas, sem omissão)
     const matrixRows = filteredSuppliers.map((s, idx) => {
       const row: any = {
         '#': idx + 1,
         'Fornecedor / Favorecido': s.name,
         'CNPJ / CPF': s.cnpj,
         'Qtd de Ordens': s.qtdOrdens,
+        'Fontes Utilizadas': Object.keys(s.fontesValues).join(', '),
       };
 
       availableFontes.forEach((fonte) => {
@@ -591,7 +607,7 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
           'Data': d.dataReferencia || '',
           'Mês': d.mesAnoLabel || '',
           'Fonte de Recursos': d.fonteRecurso || '',
-          'Situação': d.situacao || '',
+          'Situação': extractSigefSituacaoSigla(d.situacao),
           'Valor Pago (R$)': d.valor,
         });
       });
@@ -603,6 +619,303 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
     }
 
     XLSX.writeFile(wb, `Pagamentos_Fornecedores_Por_Fonte_${new Date().toISOString().slice(0, 10)}.xlsx`);
+  };
+
+  // Export structured, clear and objective PDF report for searched supplier(s)
+  const handleExportSupplierPdf = (specificSuppliers?: SupplierFonteRow[]) => {
+    const targetList = specificSuppliers && specificSuppliers.length > 0 ? specificSuppliers : filteredSuppliers;
+    if (targetList.length === 0) return;
+
+    const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+    const pageWidth = doc.internal.pageSize.getWidth();
+    const margin = 14;
+    const contentWidth = pageWidth - margin * 2;
+    const nowStr = new Date().toLocaleString('pt-BR', {
+      day: '2-digit',
+      month: '2-digit',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+    const periodLabel = selectedMes === 'all' ? 'Todos os Meses (Acumulado)' : activeMonthLabel;
+
+    const drawHeader = (isFirst: boolean) => {
+      doc.setFillColor(6, 29, 21);
+      doc.rect(0, 0, pageWidth, 28, 'F');
+      doc.setFillColor(16, 185, 129);
+      doc.rect(0, 28, pageWidth, 1.2, 'F');
+
+      doc.setTextColor(110, 231, 183);
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(7.5);
+      doc.text('FUNDO ESTADUAL DE SAÚDE • SESAP / RN', margin, 9);
+
+      doc.setTextColor(255, 255, 255);
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(13.5);
+      doc.text('RELATÓRIO DE PAGAMENTOS POR FONTE — FORNECEDOR', margin, 16.5);
+
+      doc.setTextColor(209, 250, 229);
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(8);
+      const subtitleText = `Período: ${periodLabel}  |  Emissão: ${nowStr}${
+        isFirst && !specificSuppliers && searchTerm.trim() ? `  |  Pesquisa: "${searchTerm.trim()}"` : ''
+      }`;
+      doc.text(subtitleText, margin, 23.5);
+    };
+
+    targetList.forEach((supplier, supIdx) => {
+      if (supIdx > 0) {
+        doc.addPage();
+      }
+      drawHeader(supIdx === 0);
+
+      let y = 35;
+
+      // Bloco de Identificação do Fornecedor
+      doc.setFillColor(248, 250, 252);
+      doc.setDrawColor(203, 213, 225);
+      doc.roundedRect(margin, y, contentWidth, 21, 2, 2, 'FD');
+
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(7);
+      doc.setTextColor(100, 116, 139);
+      doc.text('FORNECEDOR / FAVORECIDO', margin + 4, y + 5.5);
+
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(10.5);
+      doc.setTextColor(15, 23, 42);
+      const truncatedName = doc.splitTextToSize(supplier.name || 'NÃO INFORMADO', contentWidth - 8)[0];
+      doc.text(truncatedName, margin + 4, y + 11.5);
+
+      const fontesList = Object.keys(supplier.fontesValues);
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(8);
+      doc.setTextColor(51, 65, 85);
+      doc.text(
+        `CNPJ / CPF: ${supplier.cnpj || 'N/I'}   •   Ordens Bancárias: ${supplier.qtdOrdens}   •   Fontes de Recursos: ${fontesList.length}`,
+        margin + 4,
+        y + 17.5
+      );
+
+      y += 25.5;
+
+      // 4 KPI Cards objetivos
+      const kpiGap = 3;
+      const kpiW = (contentWidth - kpiGap * 3) / 4;
+      const kpiH = 16.5;
+      const kpis = [
+        {
+          label: selectedMes === 'all' ? 'TOTAL PAGO (ACUMULADO)' : 'PAGO NO PERÍODO',
+          value: formatBRL(supplier.pagoNoMes),
+          bg: [236, 253, 245] as [number, number, number],
+          border: [167, 243, 208] as [number, number, number],
+          text: [6, 95, 70] as [number, number, number],
+        },
+        {
+          label: 'TOTAL GERAL ACUMULADO',
+          value: formatBRL(supplier.totalGeral),
+          bg: [248, 250, 252] as [number, number, number],
+          border: [226, 232, 240] as [number, number, number],
+          text: [15, 23, 42] as [number, number, number],
+        },
+        {
+          label: 'ORDENS BANCÁRIAS',
+          value: `${supplier.qtdOrdens} ${supplier.qtdOrdens === 1 ? 'ordem' : 'ordens'}`,
+          bg: [239, 246, 255] as [number, number, number],
+          border: [191, 219, 254] as [number, number, number],
+          text: [30, 64, 175] as [number, number, number],
+        },
+        {
+          label: 'FONTES UTILIZADAS',
+          value: `${fontesList.length} ${fontesList.length === 1 ? 'fonte' : 'fontes'}`,
+          bg: [240, 253, 250] as [number, number, number],
+          border: [153, 246, 228] as [number, number, number],
+          text: [17, 94, 89] as [number, number, number],
+        },
+      ];
+
+      kpis.forEach((k, idx) => {
+        const kx = margin + idx * (kpiW + kpiGap);
+        doc.setFillColor(...k.bg);
+        doc.setDrawColor(...k.border);
+        doc.roundedRect(kx, y, kpiW, kpiH, 1.8, 1.8, 'FD');
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(6.2);
+        doc.setTextColor(100, 116, 139);
+        doc.text(k.label, kx + 3, y + 5.2);
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(9.5);
+        doc.setTextColor(...k.text);
+        doc.text(k.value, kx + 3, y + 12.2);
+      });
+
+      y += kpiH + 6;
+
+      // SEÇÃO 1: Divisão por Fonte de Recursos (todos os números completos)
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(9.5);
+      doc.setTextColor(6, 78, 59);
+      doc.text('1. DIVISÃO DE PAGAMENTOS POR FONTE DE RECURSOS', margin, y);
+      y += 2.5;
+
+      const fonteCountMap = new Map<string, number>();
+      supplier.despesas.forEach((d) => {
+        const fk = d.fonteRecurso || 'Fonte Não Identificada';
+        fonteCountMap.set(fk, (fonteCountMap.get(fk) || 0) + 1);
+      });
+
+      const fonteEntries = Object.entries(supplier.fontesValues).sort((a, b) => b[1] - a[1]);
+      const fonteTableBody = fonteEntries.map(([fonte, val], idx) => {
+        const pct = supplier.pagoNoMes > 0 ? ((val / supplier.pagoNoMes) * 100).toFixed(1).replace('.', ',') : '0,0';
+        return [
+          String(idx + 1),
+          fonte,
+          String(fonteCountMap.get(fonte) || 0),
+          `${pct}%`,
+          formatBRL(val),
+        ];
+      });
+
+      autoTable(doc, {
+        startY: y,
+        margin: { left: margin, right: margin },
+        head: [['#', 'Número da Fonte de Recursos', 'Qtd. OBs', 'Participação', 'Valor Pago (R$)']],
+        body: fonteTableBody,
+        foot: [['', 'SUBTOTAL POR FONTES', String(supplier.qtdOrdens), '100,0%', formatBRL(supplier.pagoNoMes)]],
+        theme: 'grid',
+        styles: { font: 'helvetica', fontSize: 8, cellPadding: 2.3, textColor: [30, 41, 59] },
+        headStyles: { fillColor: [6, 78, 59], textColor: 255, fontStyle: 'bold', fontSize: 7.5 },
+        footStyles: { fillColor: [236, 253, 245], textColor: [6, 78, 59], fontStyle: 'bold', fontSize: 8 },
+        columnStyles: {
+          0: { halign: 'center', cellWidth: 10 },
+          1: { fontStyle: 'bold' },
+          2: { halign: 'center', cellWidth: 22 },
+          3: { halign: 'right', cellWidth: 26 },
+          4: { halign: 'right', fontStyle: 'bold', cellWidth: 36 },
+        },
+      });
+
+      y = (doc as any).lastAutoTable.finalY + 7;
+
+      // SEÇÃO 2: Resumo Mensal de Pagamentos
+      const monthMap = new Map<string, { key: string; label: string; qtd: number; valor: number }>();
+      supplier.despesas.forEach((d) => {
+        const mKey = d.mesAnoKey || 'sem-data';
+        const mLabel = d.mesAnoLabel || 'Sem Data';
+        const cur = monthMap.get(mKey) || { key: mKey, label: mLabel, qtd: 0, valor: 0 };
+        cur.qtd += 1;
+        cur.valor += d.valor;
+        monthMap.set(mKey, cur);
+      });
+      const monthlyRows = Array.from(monthMap.values()).sort((a, b) => a.key.localeCompare(b.key));
+
+      if (monthlyRows.length > 0) {
+        if (y > 245) {
+          doc.addPage();
+          drawHeader(false);
+          y = 35;
+        }
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(9.5);
+        doc.setTextColor(6, 78, 59);
+        doc.text('2. RESUMO MENSAL DE PAGAMENTOS', margin, y);
+        y += 2.5;
+
+        autoTable(doc, {
+          startY: y,
+          margin: { left: margin, right: margin },
+          head: [['Mês / Referência', 'Qtd. OBs', 'Participação', 'Valor Pago (R$)']],
+          body: monthlyRows.map((m) => {
+            const pct = supplier.pagoNoMes > 0 ? ((m.valor / supplier.pagoNoMes) * 100).toFixed(1).replace('.', ',') : '0,0';
+            return [m.label, String(m.qtd), `${pct}%`, formatBRL(m.valor)];
+          }),
+          foot: [['TOTAL NO PERÍODO', String(supplier.qtdOrdens), '100,0%', formatBRL(supplier.pagoNoMes)]],
+          theme: 'grid',
+          styles: { font: 'helvetica', fontSize: 8, cellPadding: 2.2, textColor: [30, 41, 59] },
+          headStyles: { fillColor: [15, 118, 110], textColor: 255, fontStyle: 'bold', fontSize: 7.5 },
+          footStyles: { fillColor: [240, 253, 250], textColor: [17, 94, 89], fontStyle: 'bold', fontSize: 8 },
+          columnStyles: {
+            1: { halign: 'center', cellWidth: 24 },
+            2: { halign: 'right', cellWidth: 28 },
+            3: { halign: 'right', fontStyle: 'bold', cellWidth: 38 },
+          },
+        });
+
+        y = (doc as any).lastAutoTable.finalY + 7;
+      }
+
+      // SEÇÃO 3: Relação Detalhada de Ordens Bancárias (Situação estritamente em sigla SIGEF)
+      if (y > 240) {
+        doc.addPage();
+        drawHeader(false);
+        y = 35;
+      }
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(9.5);
+      doc.setTextColor(6, 78, 59);
+      doc.text(`3. RELAÇÃO DETALHADA DE ORDENS BANCÁRIAS (${supplier.despesas.length})`, margin, y);
+      y += 2.5;
+
+      const sortedDespesas = [...supplier.despesas].sort((a, b) =>
+        (a.dataIso || a.dataReferencia || '').localeCompare(b.dataIso || b.dataReferencia || '')
+      );
+
+      autoTable(doc, {
+        startY: y,
+        margin: { left: margin, right: margin },
+        head: [['#', 'Data', 'Ordem Bancária (OB)', 'PP', 'Fonte de Recursos', 'Situação', 'Valor (R$)']],
+        body: sortedDespesas.map((d, dIdx) => [
+          String(dIdx + 1),
+          d.dataReferencia || '-',
+          d.ob || '-',
+          d.pp || '-',
+          d.fonteRecurso || '-',
+          extractSigefSituacaoSigla(d.situacao),
+          formatBRL(d.valor),
+        ]),
+        foot: [['', '', `TOTAL (${sortedDespesas.length} OBs)`, '', '', '', formatBRL(supplier.pagoNoMes)]],
+        theme: 'striped',
+        styles: { font: 'helvetica', fontSize: 7.4, cellPadding: 2, textColor: [30, 41, 59] },
+        headStyles: { fillColor: [30, 41, 59], textColor: 255, fontStyle: 'bold', fontSize: 7.2 },
+        footStyles: { fillColor: [241, 245, 249], textColor: [15, 23, 42], fontStyle: 'bold', fontSize: 7.8 },
+        columnStyles: {
+          0: { halign: 'center', cellWidth: 8 },
+          1: { halign: 'center', cellWidth: 20 },
+          2: { fontStyle: 'bold', cellWidth: 30 },
+          3: { cellWidth: 28 },
+          4: { fontStyle: 'bold' },
+          5: { halign: 'center', fontStyle: 'bold', cellWidth: 16 },
+          6: { halign: 'right', fontStyle: 'bold', cellWidth: 28 },
+        },
+      });
+    });
+
+    // Rodapé institucional com paginação em todas as páginas
+    const totalPagesCount = doc.getNumberOfPages();
+    for (let p = 1; p <= totalPagesCount; p++) {
+      doc.setPage(p);
+      const pageHeight = doc.internal.pageSize.getHeight();
+      doc.setDrawColor(226, 232, 240);
+      doc.line(margin, pageHeight - 11, pageWidth - margin, pageHeight - 11);
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(7.2);
+      doc.setTextColor(100, 116, 139);
+      doc.text('Painel Financeiro FES/SESAP-RN — Relatório de Pagamentos por Fonte de Recursos', margin, pageHeight - 6.5);
+      doc.text(`Página ${p} de ${totalPagesCount}`, pageWidth - margin, pageHeight - 6.5, { align: 'right' });
+    }
+
+    const safeName =
+      targetList.length === 1
+        ? targetList[0].name
+            .normalize('NFD')
+            .replace(/[\u0300-\u036f]/g, '')
+            .replace(/[^a-zA-Z0-9]+/g, '_')
+            .replace(/^_+|_+$/g, '')
+            .slice(0, 40)
+        : 'Pesquisa_Fornecedores';
+
+    doc.save(`Pagamentos_Por_Fonte_${safeName}_${new Date().toISOString().slice(0, 10)}.pdf`);
   };
 
   // Empty State: No data loaded
@@ -668,19 +981,28 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
 
         {/* Action Buttons */}
         <div className="flex flex-wrap items-center gap-3">
-          {isAdmin() && (
-            <label className="inline-flex items-center gap-2 px-4 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold transition shadow-lg shadow-emerald-950/20 cursor-pointer active:scale-98">
-              <Upload className="w-4 h-4" />
-              <span>{isUploading ? 'Processando...' : 'Atualizar Planilha'}</span>
-              <input
-                type="file"
-                accept=".xlsx, .xls, .csv"
-                onChange={handleFileUpload}
-                disabled={isUploading}
-                className="hidden"
-              />
-            </label>
-          )}
+          <button
+            type="button"
+            onClick={() => handleExportSupplierPdf()}
+            disabled={!searchTerm.trim() || filteredSuppliers.length === 0}
+            className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold transition shadow-lg shadow-emerald-950/20 ${
+              searchTerm.trim() && filteredSuppliers.length > 0
+                ? 'bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer active:scale-98'
+                : 'bg-emerald-950/60 text-emerald-300/60 border border-emerald-800/50 cursor-not-allowed'
+            }`}
+            title={
+              searchTerm.trim() && filteredSuppliers.length > 0
+                ? `Extrair relatório em PDF para ${filteredSuppliers.length} fornecedor(es) pesquisado(s)`
+                : 'Pesquise um fornecedor abaixo para habilitar a extração do relatório em PDF'
+            }
+          >
+            <FileText className="w-4 h-4" />
+            <span>
+              {searchTerm.trim() && filteredSuppliers.length > 0
+                ? `Relatório PDF (${filteredSuppliers.length})`
+                : 'Relatório PDF do Fornecedor'}
+            </span>
+          </button>
 
           <button
             type="button"
@@ -818,6 +1140,59 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Todas as Fontes de Recursos identificadas nas importações (sem omissão) */}
+      {columnTotals.fonteBreakdown.length > 0 && (
+        <div className="bg-white rounded-2xl p-4 sm:p-5 border border-slate-200/80 shadow-sm space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Layers className="w-4 h-4 text-emerald-700" />
+              <h3 className="text-xs font-black uppercase tracking-wider text-slate-800">
+                Todas as Fontes de Recursos no Período ({columnTotals.fonteBreakdown.length})
+              </h3>
+            </div>
+            <span className="text-[11px] text-slate-500 font-medium">
+              Numeração completa importada do SIGEF
+            </span>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-2.5">
+            {columnTotals.fonteBreakdown.map((fb) => {
+              const fStyle = getFonteColorStyle(fb.fonte);
+              const pct =
+                columnTotals.totalPagoNoMes > 0
+                  ? ((fb.total / columnTotals.totalPagoNoMes) * 100).toLocaleString('pt-BR', {
+                      minimumFractionDigits: 1,
+                      maximumFractionDigits: 1,
+                    })
+                  : '0,0';
+              return (
+                <div
+                  key={fb.fonte}
+                  className={`flex flex-col justify-between gap-1 px-3.5 py-2.5 rounded-xl border ${fStyle.badgeBg} ${fStyle.badgeBorder} ${fStyle.badgeText}`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 font-mono font-bold text-xs break-all">
+                      <span className={`w-2 h-2 rounded-full ${fStyle.dot} shrink-0`} />
+                      <span>Fonte {fb.fonte}</span>
+                    </span>
+                    <span className="text-[10px] font-bold opacity-80 shrink-0 tabular-nums">
+                      {pct}%
+                    </span>
+                  </div>
+                  <div className="flex items-baseline justify-between gap-2 pt-0.5">
+                    <span className="text-[11px] opacity-80 tabular-nums">
+                      {fb.qtdOrdens} {fb.qtdOrdens === 1 ? 'OB' : 'OBs'}
+                    </span>
+                    <span className="font-mono font-black text-xs tabular-nums">
+                      {formatBRL(fb.total)}
+                    </span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* Control Bar: Search Input, Month Selector & View Controls */}
       <div className="bg-white rounded-2xl p-4 border border-slate-200/80 shadow-sm space-y-4">
@@ -1040,26 +1415,38 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
                           </span>
                         </td>
 
-                        {/* Botão Detalhar Fontes */}
-                        <td className="py-3 px-4 text-center whitespace-nowrap">
-                          <button
-                            type="button"
-                            onClick={() => toggleSupplierExpand(supplier.key)}
-                            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer active:scale-98 ${
-                              isExpanded
-                                ? 'bg-emerald-600 text-white shadow-sm'
-                                : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
-                            }`}
-                            title={isExpanded ? 'Ocultar divisão de fontes' : 'Ver divisão de valores por fonte'}
-                          >
-                            <Layers className="w-3.5 h-3.5" />
-                            <span>Detalhar Fontes</span>
-                            {isExpanded ? (
-                              <ChevronDown className="w-3.5 h-3.5" />
-                            ) : (
-                              <ChevronRight className="w-3.5 h-3.5" />
-                            )}
-                          </button>
+                        {/* Botão Detalhar Fontes + Números completos das Fontes */}
+                        <td className="py-3 px-4 text-center">
+                          <div className="flex flex-col items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => toggleSupplierExpand(supplier.key)}
+                              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer active:scale-98 whitespace-nowrap ${
+                                isExpanded
+                                  ? 'bg-emerald-600 text-white shadow-sm'
+                                  : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+                              }`}
+                              title={isExpanded ? 'Ocultar divisão de fontes' : 'Ver divisão de valores por fonte'}
+                            >
+                              <Layers className="w-3.5 h-3.5" />
+                              <span>Detalhar Fontes ({Object.keys(supplier.fontesValues).length})</span>
+                              {isExpanded ? (
+                                <ChevronDown className="w-3.5 h-3.5" />
+                              ) : (
+                                <ChevronRight className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                            <div className="flex flex-wrap justify-center gap-1 max-w-[260px]">
+                              {Object.keys(supplier.fontesValues).map((fCode) => (
+                                <span
+                                  key={fCode}
+                                  className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 font-mono text-[10px] font-bold text-slate-700"
+                                >
+                                  {fCode}
+                                </span>
+                              ))}
+                            </div>
+                          </div>
                         </td>
                       </tr>
 
@@ -1073,7 +1460,7 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
                             <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm space-y-4">
                               {/* Header do Detalhamento */}
                               <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 border-b border-slate-100 pb-3">
-                                <div className="flex items-center gap-2">
+                                <div className="flex items-center gap-2 flex-wrap">
                                   <Layers className="w-4 h-4 text-emerald-600" />
                                   <h4 className="text-xs font-black text-slate-900">
                                     Divisão de Pagamentos por Fonte de Recursos
@@ -1082,11 +1469,22 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
                                     ({supplier.name} — {supplier.cnpj})
                                   </span>
                                 </div>
-                                <div className="text-xs tabular-nums font-bold text-slate-700">
-                                  <span>Total Pago: </span>
-                                  <span className="text-emerald-900 font-black font-mono text-sm">
-                                    {formatBRL(supplier.pagoNoMes)}
-                                  </span>
+                                <div className="flex items-center gap-3">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleExportSupplierPdf([supplier])}
+                                    className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-[11px] font-bold transition cursor-pointer active:scale-98"
+                                    title="Extrair relatório em PDF exclusivamente deste fornecedor"
+                                  >
+                                    <FileText className="w-3.5 h-3.5" />
+                                    <span>Extrair PDF</span>
+                                  </button>
+                                  <div className="text-xs tabular-nums font-bold text-slate-700">
+                                    <span>Total Pago: </span>
+                                    <span className="text-emerald-900 font-black font-mono text-sm">
+                                      {formatBRL(supplier.pagoNoMes)}
+                                    </span>
+                                  </div>
                                 </div>
                               </div>
 

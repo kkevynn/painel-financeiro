@@ -26,6 +26,7 @@ import {
   isSituacaoNaoPaga,
 } from './toastAlertService';
 import { SITUACAO_SIGLAS } from './liberacaoParser';
+import { extractSigefSituacaoSigla } from './sigefUtils';
 
 export type ObStatusCategoria = 'confirmada' | 'pendente' | 'rejeitada';
 
@@ -651,7 +652,7 @@ export function exportAttendedSuppliersOBsToExcel(
         'PP': item.pp || '-',
         'Data': item.data || '-',
         'Fonte': item.fonteRecurso || '-',
-        'Situação': item.situacaoSigla || 'AO',
+        'Situação': extractSigefSituacaoSigla(item.situacaoSigla || 'AO'),
         'Valor (R$)': item.valor,
         'Mês Ref. Atendimento': monthLabel,
       });
@@ -706,7 +707,7 @@ export function exportAttendedSuppliersOBsToExcel(
     { wch: 20 },
     { wch: 16 },
     { wch: 12 },
-    { wch: 14 },
+    { wch: 22 },
     { wch: 12 },
     { wch: 18 },
     { wch: 20 },
@@ -889,7 +890,7 @@ export function exportAttendedSuppliersOBsToPdf(
           item.data || '-',
           item.fonteRecurso || '-',
           {
-            content: item.situacaoSigla || 'AO',
+            content: extractSigefSituacaoSigla(item.situacaoSigla || 'AO'),
             styles: { textColor: [180, 83, 9], fontStyle: 'bold', halign: 'center' },
           },
           formatBRL(item.valor),
@@ -932,8 +933,8 @@ export function exportAttendedSuppliersOBsToPdf(
       1: { cellWidth: 52, halign: 'left', fontStyle: 'bold' },
       2: { cellWidth: 46, halign: 'center' },
       3: { cellWidth: 32, halign: 'center' },
-      4: { cellWidth: 34, halign: 'center' },
-      5: { cellWidth: 38, halign: 'center' },
+      4: { cellWidth: 44, halign: 'center' },
+      5: { cellWidth: 28, halign: 'center' },
       6: { cellWidth: 55, halign: 'right', fontStyle: 'bold' },
     },
     margin: { left: marginX, right: marginX, bottom: 14 },

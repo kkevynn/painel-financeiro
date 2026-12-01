@@ -28,6 +28,7 @@ import {
   isValidFonteRecursoCode,
   findFonteRecursoInRow,
 } from './ordemBancariaParser';
+import { extractSigefSituacaoSigla, extractFullFonteRecurso } from './sigefUtils';
 import {
   extractRealNlFromRow,
   isValidNL,
@@ -614,10 +615,10 @@ export function buildCompanyAuditSummary(
         (valLookupKey && obFonteBySupplierVal.get(valLookupKey)) ||
         '';
       const resolvedFonte =
-        (isValidFonteRecursoCode(matchedObFonte) ? matchedObFonte : '') ||
-        (isValidFonteRecursoCode(fonteRecurso) ? fonteRecurso.trim().toUpperCase() : '') ||
-        fonteRecurso ||
-        '0.6.00';
+        (isValidFonteRecursoCode(matchedObFonte) ? extractFullFonteRecurso(matchedObFonte) || matchedObFonte : '') ||
+        (isValidFonteRecursoCode(fonteRecurso) ? extractFullFonteRecurso(fonteRecurso) || fonteRecurso.trim().toUpperCase() : '') ||
+        extractFullFonteRecurso(fonteRecurso) ||
+        '';
 
       allRows.push({
         id: `aud_${file.id}_${rowIndex}`,
@@ -665,7 +666,7 @@ export function buildCompanyAuditSummary(
           documentNumber: doc,
           value: qo.valorOB,
           status: 'AO - Quebra de Ordem',
-          fonteRecurso: qo.fonteRecurso || '0.6.00',
+          fonteRecurso: extractFullFonteRecurso(qo.fonteRecurso) || qo.fonteRecurso || '',
           details: qo.liquidacaoCorrespondente
             ? `Liq. vinculada: ${formatBRL(qo.liquidacaoCorrespondente.valorLiquidacao)} (Diferença Impostos: ${formatBRL(qo.liquidacaoCorrespondente.diferencaImpostos)})`
             : 'Com OB Associada dois Ordenadores',
@@ -732,8 +733,8 @@ export function buildCompanyAuditSummary(
         'OB Bancária';
 
       const validObFonte = isValidFonteRecursoCode(obItem.fonteRecurso)
-        ? obItem.fonteRecurso.trim().toUpperCase()
-        : (obItem.fonteRecurso || '0.6.00');
+        ? (extractFullFonteRecurso(obItem.fonteRecurso) || obItem.fonteRecurso.trim().toUpperCase())
+        : (extractFullFonteRecurso(obItem.fonteRecurso) || '');
 
       allRows.push({
         id: `aud_ob_${obItem.id || obIdx}`,
@@ -793,7 +794,7 @@ export function buildCompanyAuditSummary(
           documentNumber: doc,
           value: rec.valor || 0,
           status: `${siglaUpper} - ${traduzida}`,
-          fonteRecurso: '0.6.00',
+          fonteRecurso: extractFullFonteRecurso((rec as any).fonteRecurso) || '',
           details: rec.notaEmpenho ? `NE: ${rec.notaEmpenho}` : undefined,
           rawData: rec as any,
         });
@@ -1112,7 +1113,7 @@ export function computeMonthlyPaymentsBreakdown(summary: CompanyAuditSummary): C
       rawData.data ||
       rawData.dataPagamento ||
       '-';
-    const rowFonte = r.fonteRecurso || rawData.fonteRecurso || '0.6.00';
+    const rowFonte = r.fonteRecurso || rawData.fonteRecurso || '';
 
     if (isConfirmed && r.value > 0) {
       const normOb = normalizeObKey(obNum || r.documentNumber);
@@ -1124,7 +1125,7 @@ export function computeMonthlyPaymentsBreakdown(summary: CompanyAuditSummary): C
         pp: ppNum || '-',
         data: rowDate,
         valor: r.value,
-        situacao: r.status || 'Confirmada no Banco',
+        situacao: r.status || 'CB',
         fonteRecurso: rowFonte,
       };
 
@@ -1144,7 +1145,7 @@ export function computeMonthlyPaymentsBreakdown(summary: CompanyAuditSummary): C
         const mergedPp =
           existing.pp && existing.pp !== '-' ? existing.pp : candidate.pp;
         const mergedFonte =
-          existing.fonteRecurso && existing.fonteRecurso !== '0.6.00'
+          existing.fonteRecurso && existing.fonteRecurso !== '-'
             ? existing.fonteRecurso
             : candidate.fonteRecurso;
         confirmedByObKey.set(dedupeKey, {
@@ -1255,29 +1256,29 @@ export function exportCompanyAuditToExcel(summary: CompanyAuditSummary) {
     metaSheetData.push(['Nenhum pagamento bancário registrado com data', 0, 0]);
   }
 
-  // Confirmed Bank Orders sheet data
+  // Confirmed Bank Orders sheet data (Situação estritamente em sigla SIGEF)
   const obsConfirmadasRows = confirmedBankOrders.map((ob, i) => ({
     'ITEM': i + 1,
     'DATA': ob.data,
     'ORDEM BANCÁRIA (OB)': ob.ob,
     'PREPARAÇÃO (PP)': ob.pp,
     'VALOR PAGO (R$)': ob.valor,
-    'SITUAÇÃO': ob.situacao,
-    'FONTE DE RECURSO': ob.fonteRecurso,
+    'SITUAÇÃO': extractSigefSituacaoSigla(ob.situacao),
+    'FONTE DE RECURSO': ob.fonteRecurso || '-',
   }));
 
-  // Pending AO Bank Orders sheet data
+  // Pending AO Bank Orders sheet data (Situação estritamente em sigla SIGEF)
   const obsAORows = pendingAoBankOrders.map((ob, i) => ({
     'ITEM': i + 1,
     'DATA': ob.data,
     'ORDEM BANCÁRIA / DOC': ob.ob,
     'PREPARAÇÃO (PP)': ob.pp,
     'VALOR PENDENTE (R$)': ob.valor,
-    'SITUAÇÃO': ob.situacao,
-    'FONTE DE RECURSO': ob.fonteRecurso,
+    'SITUAÇÃO': extractSigefSituacaoSigla(ob.situacao || 'AO'),
+    'FONTE DE RECURSO': ob.fonteRecurso || '-',
   }));
 
-  // Liquidations sheet data
+  // Liquidations sheet data (Situação estritamente em sigla SIGEF)
   const liquidacoesRows = summary.allRows
     .filter((r) => r.sourceType === 'obedece' || r.sourceType === 'nao_obedece')
     .map((r, i) => ({
@@ -1285,19 +1286,19 @@ export function exportCompanyAuditToExcel(summary: CompanyAuditSummary) {
       'FILA / LIQUIDAÇÃO': r.sourceLabel,
       'NÚMERO DA LIQUIDAÇÃO (NL)': formatCleanNL(r.documentNumber),
       'VALOR BRUTO (R$)': r.value,
-      'SITUAÇÃO': r.status || 'Liquidado',
-      'FONTE DE RECURSO': r.fonteRecurso || '0.6.00',
+      'SITUAÇÃO': extractSigefSituacaoSigla(r.status || 'LI'),
+      'FONTE DE RECURSO': r.fonteRecurso || '-',
       'ARQUIVO DE ORIGEM': r.sourceFileName,
     }));
 
-  // All records sheet data
+  // All records sheet data (Situação estritamente em sigla SIGEF)
   const rowsData = summary.allRows.map((r, i) => ({
     'ITEM': i + 1,
     'ORIGEM / LIQUIDAÇÃO': r.sourceLabel,
     'NÚMERO DO DOCUMENTO / NL': formatCleanNL(r.documentNumber),
     'DATA': r.date || '-',
     'VALOR (R$)': r.value,
-    'SITUAÇÃO / STATUS': r.status || '-',
+    'SITUAÇÃO': extractSigefSituacaoSigla(r.status),
     'FONTE DE RECURSO': r.fonteRecurso || '-',
     'ARQUIVO DE ORIGEM': r.sourceFileName,
   }));
@@ -1539,8 +1540,8 @@ export function exportCompanyAuditToPdf(
     ob.ob || 'OB Confirmada',
     ob.pp || '-',
     formatBRL(ob.valor),
-    ob.situacao || 'Confirmada no Banco',
-    ob.fonteRecurso || '0.6.00',
+    extractSigefSituacaoSigla(ob.situacao || 'CB'),
+    ob.fonteRecurso || '-',
   ]);
 
   if (confirmedBody.length === 0) {
@@ -1574,12 +1575,12 @@ export function exportCompanyAuditToPdf(
     },
     columnStyles: {
       0: { cellWidth: 8, halign: 'center' },
-      1: { cellWidth: 22, halign: 'center' },
-      2: { cellWidth: 38, halign: 'left', fontStyle: 'bold' },
+      1: { cellWidth: 20, halign: 'center' },
+      2: { cellWidth: 36, halign: 'left', fontStyle: 'bold' },
       3: { cellWidth: 34, halign: 'left' },
       4: { cellWidth: 34, halign: 'right', fontStyle: 'bold' },
-      5: { cellWidth: 26, halign: 'center' },
-      6: { cellWidth: 20, halign: 'center' },
+      5: { cellWidth: 18, halign: 'center', fontStyle: 'bold' },
+      6: { cellWidth: 32, halign: 'center' },
     },
     margin: { left: marginX, right: marginX },
   });
@@ -1600,8 +1601,8 @@ export function exportCompanyAuditToPdf(
     ob.ob || '-',
     ob.pp || '-',
     formatBRL(ob.valor),
-    ob.situacao || 'AO - Associada Ordenadores',
-    ob.fonteRecurso || '0.6.00',
+    extractSigefSituacaoSigla(ob.situacao || 'AO'),
+    ob.fonteRecurso || '-',
   ]);
 
   if (pendingBody.length === 0) {
@@ -1635,12 +1636,12 @@ export function exportCompanyAuditToPdf(
     },
     columnStyles: {
       0: { cellWidth: 8, halign: 'center' },
-      1: { cellWidth: 22, halign: 'center' },
-      2: { cellWidth: 38, halign: 'left', fontStyle: 'bold' },
+      1: { cellWidth: 20, halign: 'center' },
+      2: { cellWidth: 36, halign: 'left', fontStyle: 'bold' },
       3: { cellWidth: 34, halign: 'left' },
       4: { cellWidth: 34, halign: 'right', fontStyle: 'bold' },
-      5: { cellWidth: 26, halign: 'center' },
-      6: { cellWidth: 20, halign: 'center' },
+      5: { cellWidth: 18, halign: 'center', fontStyle: 'bold' },
+      6: { cellWidth: 32, halign: 'center' },
     },
     margin: { left: marginX, right: marginX },
   });
@@ -1719,8 +1720,8 @@ export function exportCompanyAuditToPdf(
     r.sourceLabel,
     formatCleanNL(r.documentNumber),
     formatBRL(r.value),
-    r.status || 'Liquidado',
-    r.fonteRecurso || '0.6.00',
+    extractSigefSituacaoSigla(r.status || 'LI'),
+    r.fonteRecurso || '-',
   ]);
 
   if (liqTableBody.length === 0) {
@@ -1754,11 +1755,11 @@ export function exportCompanyAuditToPdf(
     },
     columnStyles: {
       0: { cellWidth: 8, halign: 'center' },
-      1: { cellWidth: 42, halign: 'left' },
-      2: { cellWidth: 46, halign: 'left', fontStyle: 'bold' },
+      1: { cellWidth: 38, halign: 'left' },
+      2: { cellWidth: 44, halign: 'left', fontStyle: 'bold' },
       3: { cellWidth: 36, halign: 'right', fontStyle: 'bold' },
-      4: { cellWidth: 26, halign: 'center' },
-      5: { cellWidth: 24, halign: 'center' },
+      4: { cellWidth: 20, halign: 'center', fontStyle: 'bold' },
+      5: { cellWidth: 36, halign: 'center' },
     },
     margin: { left: marginX, right: marginX },
   });

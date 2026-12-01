@@ -1,8 +1,3 @@
-/**
- * Authentication and Role-Based Access Control (RBAC) Service
- * Manages user sessions, roles (admin vs viewer), and permissions for Painel Financeiro - FES/SESAP
- */
-
 export type UserRole = 'admin' | 'viewer';
 
 export interface AuthSession {
@@ -10,80 +5,148 @@ export interface AuthSession {
   displayName: string;
   role: UserRole;
   loginAt: string;
+  lastActivityAt: number;
 }
 
-const AUTH_STORAGE_KEY = 'painel_fes_auth_session_v1';
+const SESSION_STORAGE_KEY = 'painel_fes_auth_session_v1';
+
+// Tempo limite de sessão oculto: 30 minutos (aplicado igualmente para admin e consulta)
+export const SESSION_TIMEOUT_MS = 30 * 60 * 1000;
+
+interface CredentialEntry {
+  username: string;
+  password: string;
+  displayName: string;
+  role: UserRole;
+}
+
+const VALID_CREDENTIALS: CredentialEntry[] = [
+  {
+    username: 'adm',
+    password: 'fes@2026',
+    displayName: 'Administrador',
+    role: 'admin',
+  },
+  {
+    username: 'consulta',
+    password: 'fes@2026',
+    displayName: 'Consulta',
+    role: 'viewer',
+  },
+];
+
+export function isSessionExpired(session: AuthSession | null): boolean {
+  if (!session) return true;
+  const lastActivity =
+    typeof session.lastActivityAt === 'number' && Number.isFinite(session.lastActivityAt)
+      ? session.lastActivityAt
+      : Date.parse(session.loginAt || '');
+  if (!Number.isFinite(lastActivity)) return true;
+  return Date.now() - lastActivity >= SESSION_TIMEOUT_MS;
+}
+
+export function getCurrentSession(): AuthSession | null {
+  try {
+    const raw = localStorage.getItem(SESSION_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as AuthSession;
+    if (
+      parsed &&
+      typeof parsed.username === 'string' &&
+      (parsed.role === 'admin' || parsed.role === 'viewer')
+    ) {
+      if (typeof parsed.lastActivityAt !== 'number' || !Number.isFinite(parsed.lastActivityAt)) {
+        const loginMs = Date.parse(parsed.loginAt || '');
+        parsed.lastActivityAt = Number.isFinite(loginMs) ? loginMs : Date.now();
+      }
+      if (isSessionExpired(parsed)) {
+        localStorage.removeItem(SESSION_STORAGE_KEY);
+        return null;
+      }
+      return parsed;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function touchSessionActivity(): boolean {
+  try {
+    const raw = localStorage.getItem(SESSION_STORAGE_KEY);
+    if (!raw) return false;
+    const parsed = JSON.parse(raw) as AuthSession;
+    if (!parsed || (parsed.role !== 'admin' && parsed.role !== 'viewer')) {
+      return false;
+    }
+    if (isSessionExpired(parsed)) {
+      localStorage.removeItem(SESSION_STORAGE_KEY);
+      return false;
+    }
+    parsed.lastActivityAt = Date.now();
+    localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(parsed));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function login(
+  usernameInput: string,
+  passwordInput: string
+): { success: boolean; session?: AuthSession; error?: string } {
+  const normalizedUser = usernameInput.trim().toLowerCase();
+  const password = passwordInput.trim();
+
+  if (!normalizedUser || !password) {
+    return { success: false, error: 'Informe o usuário e a senha para acessar.' };
+  }
+
+  const match = VALID_CREDENTIALS.find(
+    (c) => c.username === normalizedUser && c.password === password
+  );
+
+  if (!match) {
+    return { success: false, error: 'Usuário ou senha inválidos. Verifique suas credenciais.' };
+  }
+
+  const now = Date.now();
+  const session: AuthSession = {
+    username: match.username,
+    displayName: match.displayName,
+    role: match.role,
+    loginAt: new Date(now).toISOString(),
+    lastActivityAt: now,
+  };
+
+  try {
+    localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(session));
+  } catch {
+    // fallback if storage is blocked
+  }
+
+  return { success: true, session };
+}
+
+export function logout(): void {
+  try {
+    localStorage.removeItem(SESSION_STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+export function isAdmin(session?: AuthSession | null): boolean {
+  const effective = session === undefined ? getCurrentSession() : session;
+  return effective?.role === 'admin';
+}
 
 export const authService = {
-  getCurrentSession(): AuthSession | null {
-    try {
-      const stored = localStorage.getItem(AUTH_STORAGE_KEY);
-      if (!stored) return null;
-      const parsed = JSON.parse(stored) as AuthSession;
-      if (parsed && (parsed.role === 'admin' || parsed.role === 'viewer')) {
-        return parsed;
-      }
-      return null;
-    } catch {
-      return null;
-    }
-  },
-
-  login(usernameInput: string, passwordInput: string): { success: boolean; session?: AuthSession; error?: string } {
-    const username = (usernameInput || '').trim();
-    const password = (passwordInput || '').trim();
-
-    // Administrador: "kevyn" | "Casa134*"
-    if (username.toLowerCase() === 'kevyn') {
-      if (password === 'Casa134*') {
-        const session: AuthSession = {
-          username: 'kevyn',
-          displayName: 'Administrador',
-          role: 'admin',
-          loginAt: new Date().toISOString(),
-        };
-        localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(session));
-        return { success: true, session };
-      }
-      return { success: false, error: 'Senha incorreta para o perfil Administrador.' };
-    }
-
-    // Consulta: "Usuário" ou "usuario" | "fes2026@"
-    if (
-      username.toLowerCase() === 'usuário' ||
-      username.toLowerCase() === 'usuario' ||
-      username.toLowerCase() === 'consulta'
-    ) {
-      if (password === 'fes2026@') {
-        const session: AuthSession = {
-          username: 'Usuário',
-          displayName: 'Consulta',
-          role: 'viewer',
-          loginAt: new Date().toISOString(),
-        };
-        localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(session));
-        return { success: true, session };
-      }
-      return { success: false, error: 'Senha incorreta para o perfil Consulta.' };
-    }
-
-    return { success: false, error: 'Usuário não encontrado. Verifique suas credenciais.' };
-  },
-
-  logout(): void {
-    try {
-      localStorage.removeItem(AUTH_STORAGE_KEY);
-    } catch (e) {
-      console.warn('Erro ao limpar sessão:', e);
-    }
-  },
-
-  isAdmin(): boolean {
-    const session = this.getCurrentSession();
-    return session?.role === 'admin';
-  },
+  SESSION_TIMEOUT_MS,
+  getCurrentSession,
+  isSessionExpired,
+  touchSessionActivity,
+  login,
+  logout,
+  isAdmin,
 };
-
-export const getCurrentSession = () => authService.getCurrentSession();
-export const isAdmin = () => authService.isAdmin();
-export const logout = () => authService.logout();

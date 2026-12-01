@@ -59,4 +59,19 @@
   .cls-table-wrap {
     contain: layout style;
   }
+
+  .app-loading-bar {
+    animation: app-loading-slide 1.5s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+    will-change: transform;
+  }
 }
+
+@keyframes app-loading-slide {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(260%);
+  }
+}
+
