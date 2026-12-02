@@ -14,7 +14,8 @@ const SESSION_STORAGE_KEY = 'painel_fes_auth_session_v1';
 export const SESSION_TIMEOUT_MS = 30 * 60 * 1000;
 
 interface CredentialEntry {
-  username: string;
+  usernames: string[];
+  canonicalUsername: string;
   password: string;
   displayName: string;
   role: UserRole;
@@ -22,18 +23,28 @@ interface CredentialEntry {
 
 const VALID_CREDENTIALS: CredentialEntry[] = [
   {
-    username: 'adm',
-    password: 'fes@2026',
-    displayName: 'Administrador',
+    usernames: ['kevyn'],
+    canonicalUsername: 'Kevyn',
+    password: 'Casa134*',
+    displayName: 'Kevyn',
     role: 'admin',
   },
   {
-    username: 'consulta',
-    password: 'fes@2026',
+    usernames: ['usuario', 'consulta'],
+    canonicalUsername: 'Usuário',
+    password: 'fes2026@',
     displayName: 'Consulta',
     role: 'viewer',
   },
 ];
+
+function normalizeUsernameInput(input: string): string {
+  return String(input || '')
+    .trim()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+}
 
 export function isSessionExpired(session: AuthSession | null): boolean {
   if (!session) return true;
@@ -95,7 +106,7 @@ export function login(
   usernameInput: string,
   passwordInput: string
 ): { success: boolean; session?: AuthSession; error?: string } {
-  const normalizedUser = usernameInput.trim().toLowerCase();
+  const normalizedUser = normalizeUsernameInput(usernameInput);
   const password = passwordInput.trim();
 
   if (!normalizedUser || !password) {
@@ -103,7 +114,7 @@ export function login(
   }
 
   const match = VALID_CREDENTIALS.find(
-    (c) => c.username === normalizedUser && c.password === password
+    (c) => c.usernames.includes(normalizedUser) && c.password === password
   );
 
   if (!match) {
@@ -112,7 +123,7 @@ export function login(
 
   const now = Date.now();
   const session: AuthSession = {
-    username: match.username,
+    username: match.canonicalUsername,
     displayName: match.displayName,
     role: match.role,
     loginAt: new Date(now).toISOString(),
