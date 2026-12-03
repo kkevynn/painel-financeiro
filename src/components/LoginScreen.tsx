@@ -14,7 +14,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
   const [isLoading, setIsLoading] = useState(false);
   const [isSuccess, setIsSuccess] = useState(false);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isLoading || isSuccess) return;
     setErrorMessage(null);
@@ -29,8 +29,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
     }
 
     setIsLoading(true);
-    setTimeout(() => {
-      const result = authService.login(username, password);
+    try {
+      const result = await authService.login(username, password);
 
       if (result.success && result.session) {
         setIsLoading(false);
@@ -41,9 +41,12 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
         }, 650);
       } else {
         setIsLoading(false);
-        setErrorMessage(result.error || 'Credenciais inválidas.');
+        setErrorMessage(result.error || 'Usuário ou senha inválidos. Verifique suas credenciais.');
       }
-    }, 150);
+    } catch {
+      setIsLoading(false);
+      setErrorMessage('Erro ao conectar com o serviço de autenticação. Tente novamente.');
+    }
   };
 
   return (

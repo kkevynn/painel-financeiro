@@ -1,14 +1,32 @@
 {
   "entities": {
+    "UsuarioPerfil": {
+      "title": "UsuarioPerfil",
+      "description": "Server-managed user role profile created and maintained exclusively in the Firebase Console",
+      "type": "object",
+      "properties": {
+        "role": {
+          "type": "string",
+          "enum": ["admin", "viewer"],
+          "description": "Access role assigned to the authenticated user"
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Optional display name shown in the interface header"
+        }
+      },
+      "required": ["role"]
+    },
     "WorkspaceMeta": {
       "title": "WorkspaceMeta",
       "description": "General synchronization metadata for cross-device state (Tablet, PC, Mobile)",
       "type": "object",
       "properties": {
-        "lastSyncAt": { "type": "string" },
-        "lastUpdatedBy": { "type": "string" },
-        "userEmail": { "type": "string" },
-        "deviceType": { "type": "string" },
+        "lastSyncAt": { "type": "string", "maxLength": 64 },
+        "lastUpdatedBy": { "type": "string", "maxLength": 128 },
+        "userEmail": { "type": "string", "maxLength": 160 },
+        "deviceType": { "type": "string", "maxLength": 64 },
         "totalFiles": { "type": "number" },
         "version": { "type": "number" }
       },
@@ -19,19 +37,19 @@
       "description": "Spreadsheet file imported and synchronized across all user devices",
       "type": "object",
       "properties": {
-        "id": { "type": "string" },
-        "fileName": { "type": "string" },
-        "stage": { "type": "string" },
-        "uploadDate": { "type": "string" },
-        "detectedFavorecidoCol": { "type": "string" },
-        "detectedValorCol": { "type": "string" },
-        "detectedNumeroCol": { "type": "string" },
-        "detectedPpCol": { "type": "string" },
+        "id": { "type": "string", "maxLength": 128 },
+        "fileName": { "type": "string", "maxLength": 256 },
+        "stage": { "type": "string", "maxLength": 64 },
+        "uploadDate": { "type": "string", "maxLength": 64 },
+        "detectedFavorecidoCol": { "type": "string", "maxLength": 128 },
+        "detectedValorCol": { "type": "string", "maxLength": 128 },
+        "detectedNumeroCol": { "type": "string", "maxLength": 128 },
+        "detectedPpCol": { "type": "string", "maxLength": 128 },
         "rowCount": { "type": "number" },
-        "rowsJson": { "type": "string" },
+        "rowsJson": { "type": "string", "maxLength": 950000 },
         "totalChunks": { "type": "number" },
         "chunkSize": { "type": "number" },
-        "updatedAt": { "type": "string" }
+        "updatedAt": { "type": "string", "maxLength": 64 }
       },
       "required": ["id", "fileName", "stage"]
     },
@@ -40,11 +58,11 @@
       "description": "Chunk of up to 1000 rows for imported spreadsheet document",
       "type": "object",
       "properties": {
-        "chunkId": { "type": "string" },
+        "chunkId": { "type": "string", "maxLength": 128 },
         "chunkIndex": { "type": "number" },
         "rowCount": { "type": "number" },
-        "rowsJson": { "type": "string" },
-        "updatedAt": { "type": "string" }
+        "rowsJson": { "type": "string", "maxLength": 950000 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
       },
       "required": ["chunkId", "chunkIndex", "rowsJson"]
     },
@@ -53,12 +71,12 @@
       "description": "Synchronized bank orders dataset chunk from OBs - sigef - Principal",
       "type": "object",
       "properties": {
-        "chunkId": { "type": "string" },
+        "chunkId": { "type": "string", "maxLength": 128 },
         "chunkIndex": { "type": "number" },
-        "fileName": { "type": "string" },
+        "fileName": { "type": "string", "maxLength": 256 },
         "totalItems": { "type": "number" },
-        "itemsJson": { "type": "string" },
-        "updatedAt": { "type": "string" }
+        "itemsJson": { "type": "string", "maxLength": 950000 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
       },
       "required": ["chunkId", "chunkIndex", "itemsJson"]
     },
@@ -67,14 +85,14 @@
       "description": "Liquidations marked for publication synchronized across devices",
       "type": "object",
       "properties": {
-        "documentNumber": { "type": "string" },
-        "supplierName": { "type": "string" },
-        "cnpj": { "type": "string" },
+        "documentNumber": { "type": "string", "maxLength": 128 },
+        "supplierName": { "type": "string", "maxLength": 256 },
+        "cnpj": { "type": "string", "maxLength": 32 },
         "value": { "type": "number" },
-        "fonteRecurso": { "type": "string" },
-        "status": { "type": "string" },
-        "selectedAt": { "type": "string" },
-        "updatedAt": { "type": "string" }
+        "fonteRecurso": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "maxLength": 64 },
+        "selectedAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
       },
       "required": ["documentNumber", "supplierName", "cnpj", "value"]
     },
@@ -83,27 +101,19 @@
       "description": "Manual and reconciliation links between NL and PP/OB",
       "type": "object",
       "properties": {
-        "nl": { "type": "string" },
-        "pp": { "type": "string" },
-        "ob": { "type": "string" },
+        "nl": { "type": "string", "maxLength": 128 },
+        "pp": { "type": "string", "maxLength": 128 },
+        "ob": { "type": "string", "maxLength": 128 },
         "manual": { "type": "boolean" },
-        "updatedAt": { "type": "string" }
+        "updatedAt": { "type": "string", "maxLength": 64 }
       },
       "required": ["nl"]
-    },
-    "TestDoc": {
-      "title": "TestDoc",
-      "description": "Firestore connectivity test document",
-      "type": "object",
-      "properties": {
-        "status": { "type": "string" }
-      }
     }
   },
   "firestore": {
-    "/test/{docId}": {
-      "schema": "TestDoc",
-      "description": "Connectivity test document for verifying Firestore client-server reachability"
+    "/usuarios/{uid}": {
+      "schema": "UsuarioPerfil",
+      "description": "Server-side user role documents (admin/viewer), readable only by the owning user and never writable by clients"
     },
     "/workspaces/{workspaceId}": {
       "schema": "WorkspaceMeta",

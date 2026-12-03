@@ -53,8 +53,12 @@ import {
 } from './utils/cloudSyncService';
 import { indexAppKnowledge } from './utils/appKnowledgeDirectory';
 import { paraPublicarService } from './utils/paraPublicarService';
-import { auth } from './firebase';
-import { authService, getCurrentSession, AuthSession } from './utils/authService';
+import {
+  authService,
+  getCurrentSession,
+  AuthSession,
+  LAST_ACTIVITY_STORAGE_KEY,
+} from './utils/authService';
 import { LoginScreen } from './components/LoginScreen';
 import { AppLoadingScreen } from './components/AppLoadingScreen';
 import {
@@ -81,14 +85,22 @@ export function App() {
   const [lastProcessedAt, setLastProcessedAt] = useState<Date | null>(null);
 
   const [session, setSession] = useState<AuthSession | null>(() => getCurrentSession());
+  const [isAuthReady, setIsAuthReady] = useState<boolean>(() => authService.isAuthReady());
   const sessionRef = useRef<AuthSession | null>(session);
   useEffect(() => {
     sessionRef.current = session;
   }, [session]);
 
+  useEffect(() => {
+    return authService.subscribeAuthSession((nextSession, ready) => {
+      setSession(nextSession);
+      setIsAuthReady(ready);
+    });
+  }, []);
+
   const handleLogout = useCallback(() => {
-    authService.logout();
     setSession(null);
+    void authService.logout();
   }, []);
 
   // Timer oculto de 30 minutos para logout automático (admin e consulta)
@@ -123,8 +135,8 @@ export function App() {
     };
 
     const handleStorageChange = (e: StorageEvent) => {
-      if (e.key === 'painel_fes_auth_session_v1' && !e.newValue) {
-        setSession(null);
+      if (e.key === LAST_ACTIVITY_STORAGE_KEY && !e.newValue) {
+        handleLogout();
       }
     };
 
@@ -1035,15 +1047,10 @@ export function App() {
 
   const handleDisconnectDrive = async () => {
     googleDriveService.disconnectGoogleDrive();
-    try {
-      await cloudSyncService.logout();
-    } catch {
-      // ignore
-    }
     toastAlertService.addToast({
       tipo: 'info',
       titulo: 'Conta Google Desconectada',
-      mensagem: 'A sincronização com o Google Drive e a nuvem foi encerrada.',
+      mensagem: 'A sincronização com o Google Drive foi desconectada.',
     });
   };
 
@@ -1407,6 +1414,11 @@ export function App() {
   };
 
   const activeMappingFile = files.find((f) => f.id === activeMappingFileId) || null;
+
+  // Aguarda verificação inicial da autenticação Firebase e do papel no servidor
+  if (!isAuthReady) {
+    return <AppLoadingScreen message="Verificando autenticação de acesso..." />;
+  }
 
   // Se não houver sessão ativa, renderiza tela institucional de login
   if (!session) {

@@ -2,7 +2,7 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // Default deny all unknown collections
+    // Bloqueio padrão para qualquer coleção ou documento não declarado
     match /{document=**} {
       allow read, write: if false;
     }
@@ -15,38 +15,124 @@ service cloud.firestore {
       return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
-    // Connection test document
-    match /test/{docId} {
-      allow get: if true;
+    function isValidDocKey(id) {
+      return id is string && id.size() > 0 && id.size() <= 200;
     }
 
-    // Workspaces collection for cross-device synchronization (Tablet, PC, Phone)
+    function isAdmin() {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/usuarios/$(request.auth.uid))
+        && get(/databases/$(database)/documents/usuarios/$(request.auth.uid)).data.role == 'admin';
+    }
+
+    function isValidWorkspaceMeta(data) {
+      return data is map
+        && data.lastSyncAt is string && data.lastSyncAt.size() > 0 && data.lastSyncAt.size() <= 64
+        && data.version is number
+        && (!('lastUpdatedBy' in data) || (data.lastUpdatedBy is string && data.lastUpdatedBy.size() <= 128))
+        && (!('userEmail' in data) || (data.userEmail is string && data.userEmail.size() <= 160))
+        && (!('deviceType' in data) || (data.deviceType is string && data.deviceType.size() <= 64))
+        && (!('totalFiles' in data) || data.totalFiles is number);
+    }
+
+    function isValidImportedFile(data) {
+      return data is map
+        && data.id is string && data.id.size() > 0 && data.id.size() <= 128
+        && data.fileName is string && data.fileName.size() > 0 && data.fileName.size() <= 256
+        && data.stage is string && data.stage.size() > 0 && data.stage.size() <= 64
+        && (!('rowsJson' in data) || (data.rowsJson is string && data.rowsJson.size() <= 950000))
+        && (!('rowCount' in data) || data.rowCount is number)
+        && (!('totalChunks' in data) || data.totalChunks is number)
+        && (!('chunkSize' in data) || data.chunkSize is number);
+    }
+
+    function isValidFileChunk(data) {
+      return data is map
+        && data.chunkId is string && data.chunkId.size() > 0 && data.chunkId.size() <= 128
+        && data.chunkIndex is number
+        && data.rowsJson is string && data.rowsJson.size() <= 950000
+        && (!('rowCount' in data) || data.rowCount is number);
+    }
+
+    function isValidOrdensBancariasChunk(data) {
+      return data is map
+        && data.chunkId is string && data.chunkId.size() > 0 && data.chunkId.size() <= 128
+        && data.chunkIndex is number
+        && data.itemsJson is string && data.itemsJson.size() <= 950000
+        && (!('fileName' in data) || (data.fileName is string && data.fileName.size() <= 256))
+        && (!('totalItems' in data) || data.totalItems is number);
+    }
+
+    function isValidParaPublicarDoc(data) {
+      return data is map
+        && data.documentNumber is string && data.documentNumber.size() > 0 && data.documentNumber.size() <= 128
+        && data.supplierName is string && data.supplierName.size() <= 256
+        && data.cnpj is string && data.cnpj.size() <= 32
+        && data.value is number
+        && (!('fonteRecurso' in data) || (data.fonteRecurso is string && data.fonteRecurso.size() <= 128))
+        && (!('status' in data) || (data.status is string && data.status.size() <= 64));
+    }
+
+    function isValidVinculoConciliacaoDoc(data) {
+      return data is map
+        && data.nl is string && data.nl.size() > 0 && data.nl.size() <= 128
+        && (!('pp' in data) || (data.pp is string && data.pp.size() <= 128))
+        && (!('ob' in data) || (data.ob is string && data.ob.size() <= 128))
+        && (!('manual' in data) || data.manual is bool);
+    }
+
+    // Perfis e papéis de acesso: somente leitura do próprio documento; escrita bloqueada para clientes
+    match /usuarios/{uid} {
+      allow get: if isSignedIn() && request.auth.uid == uid;
+      allow list: if false;
+      allow create, update, delete: if false;
+    }
+
+    // Coleção de workspaces e subcoleções financeiras
     match /workspaces/{workspaceId} {
-      allow read, write: if isValidId(workspaceId);
+      allow get: if isSignedIn() && isValidId(workspaceId);
+      allow list: if isSignedIn();
+      allow create, update: if isSignedIn() && isValidId(workspaceId) && isValidWorkspaceMeta(request.resource.data) && isAdmin();
+      allow delete: if isSignedIn() && isValidId(workspaceId) && isAdmin();
 
-      // Imported spreadsheet datasets
+      // Planilhas importadas
       match /imported_files/{fileId} {
-        allow read, write, delete: if isValidId(workspaceId) && isValidId(fileId);
+        allow get: if isSignedIn() && isValidId(workspaceId) && isValidId(fileId);
+        allow list: if isSignedIn() && isValidId(workspaceId);
+        allow create, update: if isSignedIn() && isValidId(workspaceId) && isValidId(fileId) && isValidImportedFile(request.resource.data) && isAdmin();
+        allow delete: if isSignedIn() && isValidId(workspaceId) && isValidId(fileId) && isAdmin();
 
-        // Chunks subcollection for large spreadsheets (1000 rows max per doc)
+        // Chunks de planilhas extensas
         match /chunks/{chunkId} {
-          allow read, write, delete: if isValidId(workspaceId) && isValidId(fileId) && isValidId(chunkId);
+          allow get: if isSignedIn() && isValidId(workspaceId) && isValidId(fileId) && isValidId(chunkId);
+          allow list: if isSignedIn() && isValidId(workspaceId) && isValidId(fileId);
+          allow create, update: if isSignedIn() && isValidId(workspaceId) && isValidId(fileId) && isValidId(chunkId) && isValidFileChunk(request.resource.data) && isAdmin();
+          allow delete: if isSignedIn() && isValidId(workspaceId) && isValidId(fileId) && isValidId(chunkId) && isAdmin();
         }
       }
 
-      // Bank Orders & PPs dataset
+      // Base de Ordens Bancárias e PPs
       match /ordens_bancarias_store/{chunkId} {
-        allow read, write, delete: if isValidId(workspaceId) && isValidId(chunkId);
+        allow get: if isSignedIn() && isValidId(workspaceId) && isValidId(chunkId);
+        allow list: if isSignedIn() && isValidId(workspaceId);
+        allow create, update: if isSignedIn() && isValidId(workspaceId) && isValidId(chunkId) && isValidOrdensBancariasChunk(request.resource.data) && isAdmin();
+        allow delete: if isSignedIn() && isValidId(workspaceId) && isValidId(chunkId) && isAdmin();
       }
 
-      // Liquidations marked for publication
+      // Fila de liquidações para publicação
       match /para_publicar/{itemId} {
-        allow read, write, delete: if isValidId(workspaceId);
+        allow get: if isSignedIn() && isValidId(workspaceId) && isValidDocKey(itemId);
+        allow list: if isSignedIn() && isValidId(workspaceId);
+        allow create, update: if isSignedIn() && isValidId(workspaceId) && isValidDocKey(itemId) && isValidParaPublicarDoc(request.resource.data) && isAdmin();
+        allow delete: if isSignedIn() && isValidId(workspaceId) && isValidDocKey(itemId) && isAdmin();
       }
 
-      // Reconciliation links (NL -> PP/OB)
+      // Vínculos de conciliação NL -> PP/OB
       match /vinculos_conciliacao/{vinculoId} {
-        allow read, write, delete: if isValidId(workspaceId);
+        allow get: if isSignedIn() && isValidId(workspaceId) && isValidDocKey(vinculoId);
+        allow list: if isSignedIn() && isValidId(workspaceId);
+        allow create, update: if isSignedIn() && isValidId(workspaceId) && isValidDocKey(vinculoId) && isValidVinculoConciliacaoDoc(request.resource.data) && isAdmin();
+        allow delete: if isSignedIn() && isValidId(workspaceId) && isValidDocKey(vinculoId) && isAdmin();
       }
     }
   }
