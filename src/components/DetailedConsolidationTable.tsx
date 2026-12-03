@@ -592,26 +592,15 @@ export const DetailedConsolidationTable: React.FC<DetailedConsolidationTableProp
                               {supplier.name}
                             </span>
                           </button>
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            {catTheme && (
-                              <span
-                                className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[10px] font-extrabold border shadow-2xs whitespace-nowrap ${catTheme.badgeText}`}
-                                title={`Categoria: ${cat.name}`}
-                              >
-                                <span className={`w-1.5 h-1.5 rounded-full ${catTheme.badge} shrink-0`} />
-                                <span>{cat.name}</span>
-                              </span>
-                            )}
-                            {getSupplierFullFontes(supplier).map((fCode) => (
-                              <span
-                                key={fCode}
-                                className="inline-flex items-center px-1.5 py-0.5 rounded bg-teal-50 text-teal-900 border border-teal-200/80 font-mono text-[10px] font-bold whitespace-nowrap"
-                                title={`Fonte de Recursos: ${fCode}`}
-                              >
-                                Fonte {fCode}
-                              </span>
-                            ))}
-                          </div>
+                          {catTheme && (
+                            <span
+                              className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[10px] font-extrabold border shadow-2xs whitespace-nowrap ${catTheme.badgeText}`}
+                              title={`Categoria: ${cat.name}`}
+                            >
+                              <span className={`w-1.5 h-1.5 rounded-full ${catTheme.badge} shrink-0`} />
+                              <span>{cat.name}</span>
+                            </span>
+                          )}
                         </div>
                       </td>
 
