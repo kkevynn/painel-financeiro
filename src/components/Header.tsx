@@ -55,6 +55,10 @@ const TAB_TITLES: Record<string, { title: string; subtitle: string }> = {
     title: 'Painel Geral',
     subtitle: 'Relatórios de Liquidação e Ordens de Pagamento',
   },
+  historico_metas: {
+    title: 'Histórico 6 Meses & Metas',
+    subtitle: 'Evolução de pagamentos nos últimos 6 meses e acompanhamento de metas mensais por grupo gerencial',
+  },
   pagamentos_fonte: {
     title: 'Pagamentos por Fonte de Recursos',
     subtitle: 'Divisão, detalhamento e consolidação das Ordens Bancárias por Fonte e Credor',

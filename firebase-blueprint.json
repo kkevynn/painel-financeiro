@@ -117,7 +117,7 @@
     },
     "/workspaces/{workspaceId}": {
       "schema": "WorkspaceMeta",
-      "description": "Metadata for the active synchronization workspace"
+      "description": "Metadata for the active synchronization workspace; readable only by authenticated users with a registered profile in usuarios/{uid} and writable only by admins"
     },
     "/workspaces/{workspaceId}/imported_files/{fileId}": {
       "schema": "ImportedFile",

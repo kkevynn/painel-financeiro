@@ -11,6 +11,15 @@ import {
   formatCleanNL,
   isValidNL,
 } from './appKnowledgeDirectory';
+import {
+  normalizeCompetencia,
+  formatCompetenciaLabel,
+  parseNfList,
+  normalizeProcessoSei,
+  normalizeIdJustificativa,
+  normalizeCnpj14,
+  normalizeSupplierNameForMatching,
+} from './documentNormalization';
 
 const RESOLVED_CACHE_STORAGE_KEY = 'sesap_resolved_publicacao_nls_v2';
 
@@ -495,17 +504,79 @@ export function analyzePublicacaoRecords(
     });
   }
 
+  // 3c. Mapa auxiliar de nome normalizado -> CNPJ (a partir de Liquidações e Pagamentos/OBs) para vincular Interessado sem CNPJ
+  const nameToCnpjMap = new Map<string, string>();
+  const registerNameCnpj = (rawName: string, rawCnpj: string) => {
+    const normName = normalizeSupplierNameForMatching(rawName);
+    const normCnpj = normalizeCnpj14(rawCnpj);
+    if (normName.length >= 3 && normCnpj && !nameToCnpjMap.has(normName)) {
+      nameToCnpjMap.set(normName, normCnpj);
+    }
+  };
+  files.forEach((f) => {
+    if (f.stage === 'publicacao') return;
+    const fc = f.detectedFavorecidoCol;
+    const cc = f.detectedCnpjCol;
+    if (!fc) return;
+    f.rows.forEach((r) => {
+      const parsed = parseFavorecidoField(r[fc]);
+      const cnpjCandidate = (cc && r[cc] ? String(r[cc]) : '') || parsed.cnpj;
+      registerNameCnpj(parsed.name, cnpjCandidate);
+    });
+  });
+  if (ordensBancariasList && ordensBancariasList.length > 0) {
+    ordensBancariasList.forEach((ob) => {
+      registerNameCnpj(ob.favorecidoName || '', ob.favorecidoCnpj || '');
+    });
+  }
+
   // 4. Process all rows in Publicacao files
   const results: PublicacaoItem[] = [];
   const processedDocKeys = new Set<string>();
   let hasNewResolutions = false;
 
+  const findHeaderFallback = (headers: string[], predicate: (norm: string) => boolean): string | undefined => {
+    for (const h of headers) {
+      const norm = String(h || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .replace(/[^a-z0-9]/g, ' ')
+        .trim();
+      if (predicate(norm)) return h;
+    }
+    return undefined;
+  };
+
   publicacaoFiles.forEach((file) => {
+    const headers =
+      file.headers && file.headers.length > 0
+        ? file.headers
+        : Object.keys(file.rows[0] || {});
     const numCol = file.detectedNumeroCol || file.detectedPpCol;
-    const favCol = file.detectedFavorecidoCol;
+    const favCol =
+      file.detectedFavorecidoCol ||
+      findHeaderFallback(headers, (n) => n === 'interessado' || n.includes('interessado') || n.includes('favorecido'));
     const valCol = file.detectedValorCol;
-    const procCol = file.detectedProcessoCol;
+    const procCol =
+      file.detectedProcessoCol ||
+      findHeaderFallback(headers, (n) => n.includes('processo sei') || n === 'sei' || n.includes('processo'));
     const dataCol = file.detectedDataCol;
+    const compCol =
+      file.detectedCompetenciaCol ||
+      findHeaderFallback(headers, (n) => n.includes('competenc') || n === 'compet' || n === 'comp');
+    const idJustCol =
+      file.detectedIdJustificativaCol ||
+      findHeaderFallback(headers, (n) => n.includes('justificativa'));
+    const nfCol =
+      file.detectedNfCol ||
+      findHeaderFallback(
+        headers,
+        (n) =>
+          !n.includes('cnpj') &&
+          !n.includes('cpf') &&
+          (n === 'nf' || n === 'nfs' || n.includes('nota fiscal') || n.includes('notas fiscais'))
+      );
 
     const fileDia = extractDiaPublicacao(file.fileName);
 
@@ -532,7 +603,7 @@ export function analyzePublicacaoRecords(
       if (!rawDoc) {
         for (const [k, v] of Object.entries(row)) {
           const lk = k.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-          if (lk.includes('empenho') || lk.includes(' ne ')) continue;
+          if (lk.includes('empenho') || lk.includes(' ne ') || lk.includes('justificativa') || lk.includes('processo') || lk === 'nf' || lk === 'nfs') continue;
           if (
             (lk.includes('documento') ||
               lk.includes('nl') ||
@@ -562,34 +633,61 @@ export function analyzePublicacaoRecords(
       }
 
       const cleanDoc = cleanDocNum(rawDoc);
+      const semNl = !cleanDoc || cleanDoc === '-' || cleanDoc === 'SN';
       const val = valCol ? parseCurrencyValue(row[valCol]) : 0;
       const rawFav = favCol ? row[favCol] : '';
       const { name, cnpj: parsedCnpj } = parseFavorecidoField(rawFav);
 
-      // Auto-resolve missing CNPJ, Supplier Name and Fonte from global app knowledge base
-      const effectiveCnpj = resolveCnpj(name, rawDoc, parsedCnpj !== 'N/I' ? parsedCnpj : undefined);
+      const hasOriginalCnpj = Boolean(parsedCnpj && parsedCnpj !== 'N/I' && normalizeCnpj14(parsedCnpj));
+      let effectiveCnpj = resolveCnpj(name, rawDoc, hasOriginalCnpj ? parsedCnpj : undefined);
+      let vinculoPorNome = false;
+
+      if (!hasOriginalCnpj) {
+        const normName = normalizeSupplierNameForMatching(name);
+        if (!normalizeCnpj14(effectiveCnpj) && normName && nameToCnpjMap.has(normName)) {
+          effectiveCnpj = nameToCnpjMap.get(normName)!;
+          vinculoPorNome = true;
+        } else if (normalizeCnpj14(effectiveCnpj) && semNl) {
+          // Sem CNPJ na linha e sem NL: vínculo foi obtido por nome
+          vinculoPorNome = true;
+        } else if (!normalizeCnpj14(effectiveCnpj)) {
+          // Sem CNPJ resolvido ainda, será vinculado por nome
+          vinculoPorNome = true;
+        }
+      }
+
       const effectiveName = resolveSupplierName(effectiveCnpj, rawDoc, name);
       const effectiveFonte = resolveFonteRecurso(rawDoc, effectiveName);
       const cnpjDigits = (effectiveCnpj || '').replace(/\D/g, '');
       const rawProc = procCol ? String(row[procCol] || '').trim() : '';
+      const processoSei = normalizeProcessoSei(rawProc) || undefined;
       const rawData = dataCol ? String(row[dataCol] || '').trim() : '';
+
+      const rawComp = compCol ? row[compCol] : undefined;
+      const competencia = normalizeCompetencia(rawComp) || undefined;
+      const competenciaLabel = formatCompetenciaLabel(competencia, rawComp) || undefined;
+
+      const idJustificativa = normalizeIdJustificativa(idJustCol ? row[idJustCol] : undefined) || undefined;
+      const nfs = parseNfList(nfCol ? row[nfCol] : undefined);
 
       const diaPublicacao = fileDia || extractDiaPublicacao(undefined, rawData) || 'Geral';
 
-      if (val <= 0 && (!cleanDoc || cleanDoc === '-')) {
+      if (val <= 0 && semNl && !processoSei && !idJustificativa && nfs.length === 0) {
         return;
       }
 
-      const dedupeKey = `${cleanDoc || 'DOC'}_${cnpjDigits || cleanDocNum(name)}_${Math.round(val * 100)}_${diaPublicacao}`;
+      const dedupeKey = semNl
+        ? `SEMNL_${cnpjDigits || cleanDocNum(name)}_${Math.round(val * 100)}_${processoSei || idJustificativa || nfs.join(',') || rowIdx}_${diaPublicacao}`
+        : `${cleanDoc}_${cnpjDigits || cleanDocNum(name)}_${Math.round(val * 100)}_${diaPublicacao}`;
       if (processedDocKeys.has(dedupeKey)) return;
       processedDocKeys.add(dedupeKey);
 
       // Check rule 1: Did the NL disappear from Obedece?
       // Multi-layer deep inspection so an NL that is still in Obedece is NEVER reported as having left!
-      const nlKeys = getNlMatchKeys(rawDoc);
+      const nlKeys = semNl ? [] : getNlMatchKeys(rawDoc);
       let isStillInObedece = false;
 
-      if (obedeceFiles.length > 0) {
+      if (!semNl && obedeceFiles.length > 0) {
         if (cleanDoc && activeObedeceNls.has(cleanDoc)) {
           isStillInObedece = true;
         } else if (nlKeys.some((k) => activeObedeceNls.has(k))) {
@@ -606,11 +704,11 @@ export function analyzePublicacaoRecords(
         }
       }
 
-      const sumiuObedece = obedeceFiles.length > 0 ? !isStillInObedece : false;
+      const sumiuObedece = !semNl && obedeceFiles.length > 0 ? !isStillInObedece : false;
 
       // RULE: "se uma nl ja foi resolvida, nao é necessario processar ela novamente"
-      const cacheKey = cleanDoc || dedupeKey;
-      if (resolvedNlsMemoryCache.has(cacheKey)) {
+      const cacheKey = !semNl ? cleanDoc : '';
+      if (cacheKey && resolvedNlsMemoryCache.has(cacheKey)) {
         const cached = resolvedNlsMemoryCache.get(cacheKey)!;
         results.push({
           id: `pub_${file.id}_${rowIdx}_${cleanDoc || 'item'}`,
@@ -621,6 +719,14 @@ export function analyzePublicacaoRecords(
           valorPublicacao: val,
           fonteRecurso: cached.fonteRecurso || effectiveFonte,
           processo: rawProc,
+          processoSei,
+          competencia,
+          competenciaLabel,
+          idJustificativa,
+          nfs: nfs.length > 0 ? nfs : undefined,
+          vinculoPorNome,
+          semNl,
+          rawData: { ...row },
           dataNL: rawData,
           diaPublicacao,
           status: 'concluido',
@@ -640,18 +746,20 @@ export function analyzePublicacaoRecords(
 
       // Check rule 2: Find equivalent PP and OB verified strictly from General PP spreadsheet
       let matchedPayment: PaymentMatch | null = null;
-      for (const k of nlKeys) {
-        if (paymentByNlKey.has(k)) {
-          matchedPayment = paymentByNlKey.get(k)!;
-          break;
-        }
-      }
-
-      if (!matchedPayment && cleanDoc && cleanDoc.length >= 4) {
-        for (const [k, pm] of paymentByNlKey.entries()) {
-          if (k.includes(cleanDoc) || cleanDoc.includes(k)) {
-            matchedPayment = pm;
+      if (!semNl) {
+        for (const k of nlKeys) {
+          if (paymentByNlKey.has(k)) {
+            matchedPayment = paymentByNlKey.get(k)!;
             break;
+          }
+        }
+
+        if (!matchedPayment && cleanDoc && cleanDoc.length >= 4) {
+          for (const [k, pm] of paymentByNlKey.entries()) {
+            if (k.includes(cleanDoc) || cleanDoc.includes(k)) {
+              matchedPayment = pm;
+              break;
+            }
           }
         }
       }
@@ -689,12 +797,16 @@ export function analyzePublicacaoRecords(
           statusDetalhe,
         };
 
-        resolvedNlsMemoryCache.set(cacheKey, resolutionData);
-        if (cleanDoc) resolvedNlsMemoryCache.set(cleanDoc, resolutionData);
-        hasNewResolutions = true;
+        if (cacheKey) {
+          resolvedNlsMemoryCache.set(cacheKey, resolutionData);
+          if (cleanDoc) resolvedNlsMemoryCache.set(cleanDoc, resolutionData);
+          hasNewResolutions = true;
+        }
       } else {
         status = 'pendente';
-        if (isStillInObedece) {
+        if (semNl) {
+          statusDetalhe = 'Pendente (sem NL): Registro de publicação sem número de Nota de Lançamento informado.';
+        } else if (isStillInObedece) {
           statusDetalhe = 'Pendente: A NL permanece listada na fila de Obedece. Necessário realizar a liberação no SIGEF para emissão de PP/OB em AO.';
         } else {
           statusDetalhe = 'Pendente: A NL não consta mais na fila de Obedece, aguardando registro da emissão de PP/OB em situação AO no SIGEF.';
@@ -705,13 +817,21 @@ export function analyzePublicacaoRecords(
       const pendenteEmObedece = status === 'pendente' && isStillInObedece;
 
       results.push({
-        id: `pub_${file.id}_${rowIdx}_${cleanDoc || 'item'}`,
-        nlNumero: rawDoc || 'S/N',
+        id: `pub_${file.id}_${rowIdx}_${cleanDoc || 'semnl'}`,
+        nlNumero: semNl ? '' : rawDoc,
         fornecedor: effectiveName,
         cnpj: effectiveCnpj,
         fonteRecurso: effectiveFonte,
         valorNL: val,
         processo: rawProc,
+        processoSei,
+        competencia,
+        competenciaLabel,
+        idJustificativa,
+        nfs: nfs.length > 0 ? nfs : undefined,
+        vinculoPorNome,
+        semNl,
+        rawData: { ...row },
         dataNL: rawData,
         diaPublicacao,
         status,

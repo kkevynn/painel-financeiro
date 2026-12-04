@@ -30,8 +30,8 @@ const INTERNAL_AUTH_DOMAIN = 'painel-fes.app';
 const LEGACY_SESSION_STORAGE_KEY = 'painel_fes_auth_session_v1';
 export const LAST_ACTIVITY_STORAGE_KEY = 'painel_fes_last_activity_v1';
 
-// Tempo limite de inatividade oculto: 30 minutos (aplicado igualmente para admin e consulta)
-export const SESSION_TIMEOUT_MS = 30 * 60 * 1000;
+// Tempo limite de inatividade oculto: 4 horas (aplicado igualmente para admin e consulta)
+export const SESSION_TIMEOUT_MS = 4 * 60 * 60 * 1000;
 
 // Mapeamento de aliases digitados no campo "Usuário" para o identificador interno de autenticação
 const USERNAME_ALIAS_MAP: Record<string, string> = {
@@ -236,7 +236,7 @@ function ensureAuthListener(): void {
       return;
     }
 
-    // Verifica timeout de inatividade de 30 minutos ao restaurar sessão existente
+    // Verifica timeout de inatividade de 4 horas ao restaurar sessão existente
     const storedLastActivity = readStoredLastActivity();
     const now = Date.now();
     if (storedLastActivity !== null && now - storedLastActivity >= SESSION_TIMEOUT_MS) {

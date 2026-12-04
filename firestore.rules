@@ -19,6 +19,11 @@ service cloud.firestore {
       return id is string && id.size() > 0 && id.size() <= 200;
     }
 
+    function hasProfile() {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/usuarios/$(request.auth.uid));
+    }
+
     function isAdmin() {
       return isSignedIn()
         && exists(/databases/$(database)/documents/usuarios/$(request.auth.uid))
@@ -90,22 +95,22 @@ service cloud.firestore {
 
     // Coleção de workspaces e subcoleções financeiras
     match /workspaces/{workspaceId} {
-      allow get: if isSignedIn() && isValidId(workspaceId);
-      allow list: if isSignedIn();
+      allow get: if hasProfile() && isValidId(workspaceId);
+      allow list: if hasProfile();
       allow create, update: if isSignedIn() && isValidId(workspaceId) && isValidWorkspaceMeta(request.resource.data) && isAdmin();
       allow delete: if isSignedIn() && isValidId(workspaceId) && isAdmin();
 
       // Planilhas importadas
       match /imported_files/{fileId} {
-        allow get: if isSignedIn() && isValidId(workspaceId) && isValidId(fileId);
-        allow list: if isSignedIn() && isValidId(workspaceId);
+        allow get: if hasProfile() && isValidId(workspaceId) && isValidId(fileId);
+        allow list: if hasProfile() && isValidId(workspaceId);
         allow create, update: if isSignedIn() && isValidId(workspaceId) && isValidId(fileId) && isValidImportedFile(request.resource.data) && isAdmin();
         allow delete: if isSignedIn() && isValidId(workspaceId) && isValidId(fileId) && isAdmin();
 
         // Chunks de planilhas extensas
         match /chunks/{chunkId} {
-          allow get: if isSignedIn() && isValidId(workspaceId) && isValidId(fileId) && isValidId(chunkId);
-          allow list: if isSignedIn() && isValidId(workspaceId) && isValidId(fileId);
+          allow get: if hasProfile() && isValidId(workspaceId) && isValidId(fileId) && isValidId(chunkId);
+          allow list: if hasProfile() && isValidId(workspaceId) && isValidId(fileId);
           allow create, update: if isSignedIn() && isValidId(workspaceId) && isValidId(fileId) && isValidId(chunkId) && isValidFileChunk(request.resource.data) && isAdmin();
           allow delete: if isSignedIn() && isValidId(workspaceId) && isValidId(fileId) && isValidId(chunkId) && isAdmin();
         }
@@ -113,24 +118,24 @@ service cloud.firestore {
 
       // Base de Ordens Bancárias e PPs
       match /ordens_bancarias_store/{chunkId} {
-        allow get: if isSignedIn() && isValidId(workspaceId) && isValidId(chunkId);
-        allow list: if isSignedIn() && isValidId(workspaceId);
+        allow get: if hasProfile() && isValidId(workspaceId) && isValidId(chunkId);
+        allow list: if hasProfile() && isValidId(workspaceId);
         allow create, update: if isSignedIn() && isValidId(workspaceId) && isValidId(chunkId) && isValidOrdensBancariasChunk(request.resource.data) && isAdmin();
         allow delete: if isSignedIn() && isValidId(workspaceId) && isValidId(chunkId) && isAdmin();
       }
 
       // Fila de liquidações para publicação
       match /para_publicar/{itemId} {
-        allow get: if isSignedIn() && isValidId(workspaceId) && isValidDocKey(itemId);
-        allow list: if isSignedIn() && isValidId(workspaceId);
+        allow get: if hasProfile() && isValidId(workspaceId) && isValidDocKey(itemId);
+        allow list: if hasProfile() && isValidId(workspaceId);
         allow create, update: if isSignedIn() && isValidId(workspaceId) && isValidDocKey(itemId) && isValidParaPublicarDoc(request.resource.data) && isAdmin();
         allow delete: if isSignedIn() && isValidId(workspaceId) && isValidDocKey(itemId) && isAdmin();
       }
 
       // Vínculos de conciliação NL -> PP/OB
       match /vinculos_conciliacao/{vinculoId} {
-        allow get: if isSignedIn() && isValidId(workspaceId) && isValidDocKey(vinculoId);
-        allow list: if isSignedIn() && isValidId(workspaceId);
+        allow get: if hasProfile() && isValidId(workspaceId) && isValidDocKey(vinculoId);
+        allow list: if hasProfile() && isValidId(workspaceId);
         allow create, update: if isSignedIn() && isValidId(workspaceId) && isValidDocKey(vinculoId) && isValidVinculoConciliacaoDoc(request.resource.data) && isAdmin();
         allow delete: if isSignedIn() && isValidId(workspaceId) && isValidDocKey(vinculoId) && isAdmin();
       }

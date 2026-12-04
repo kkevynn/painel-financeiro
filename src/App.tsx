@@ -7,6 +7,7 @@ import {
   processUploadedFiles,
   generateSampleFiles,
   detectStageFromFileName,
+  hydrateDetectedColumnsOnFiles,
 } from './utils/excelParser';
 import { downloadStandaloneHtmlFile } from './utils/standaloneExporter';
 import { loadAppState, saveAppState, clearAppState } from './utils/storageService';
@@ -25,6 +26,7 @@ import { FornecedoresMesView } from './components/views/FornecedoresMesView';
 import { PagamentosPorFonteView } from './components/views/PagamentosPorFonteView';
 import { PublicacaoView } from './components/views/PublicacaoView';
 import { ParaPublicarView } from './components/views/ParaPublicarView';
+import { HistoricoMetasView } from './components/views/HistoricoMetasView';
 import { ExtratoAuditoriaEmpresaModal } from './components/ExtratoAuditoriaEmpresaModal';
 import { ToastAlertContainer } from './components/ToastAlertContainer';
 import { ModalConciliacaoNlPp } from './components/ModalConciliacaoNlPp';
@@ -103,7 +105,7 @@ export function App() {
     void authService.logout();
   }, []);
 
-  // Timer oculto de 30 minutos para logout automático (admin e consulta)
+  // Timer oculto de 4 horas para logout automático (admin e consulta)
   useEffect(() => {
     if (!session) return;
 
@@ -120,6 +122,8 @@ export function App() {
     };
 
     const handleUserActivity = () => {
+      // Verifica antes se o computador ficou suspenso ou inativo além de 4 horas
+      if (verifySessionExpiration()) return;
       const now = Date.now();
       if (now - lastTouchTs < TOUCH_THROTTLE_MS) return;
       lastTouchTs = now;
@@ -134,13 +138,18 @@ export function App() {
       }
     };
 
+    const handleWindowFocus = () => {
+      verifySessionExpiration();
+    };
+
     const handleStorageChange = (e: StorageEvent) => {
       if (e.key === LAST_ACTIVITY_STORAGE_KEY && !e.newValue) {
         handleLogout();
       }
     };
 
-    // Garante registro inicial da atividade ao montar sessão
+    // Verifica validade da sessão antes de registrar atividade inicial
+    if (verifySessionExpiration()) return;
     authService.touchSessionActivity();
 
     const activityEvents: (keyof WindowEventMap)[] = [
@@ -155,6 +164,7 @@ export function App() {
       window.addEventListener(evt, handleUserActivity, { passive: true });
     });
     document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('focus', handleWindowFocus);
     window.addEventListener('storage', handleStorageChange);
 
     const cancelInterval = scheduleBackgroundInterval(() => {
@@ -166,6 +176,7 @@ export function App() {
         window.removeEventListener(evt, handleUserActivity);
       });
       document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('focus', handleWindowFocus);
       window.removeEventListener('storage', handleStorageChange);
       cancelInterval();
     };
@@ -455,7 +466,8 @@ export function App() {
           }
         );
 
-        const { cleanFiles: realFiles, corruptedCount: localCorruptedCount } = filterCleanFiles(rawRealFiles);
+        const { cleanFiles: rawCleanFiles, corruptedCount: localCorruptedCount } = filterCleanFiles(rawRealFiles);
+        const realFiles = hydrateDetectedColumnsOnFiles(rawCleanFiles);
         let hadCorruptedCache = localCorruptedCount > 0;
         if (localCorruptedCount > 0) {
           console.warn(
@@ -894,8 +906,9 @@ export function App() {
       }
 
       if (reloadedFiles && reloadedFiles.length > 0) {
-        filesRef.current = reloadedFiles;
-        setFiles(reloadedFiles);
+        const hydratedReloaded = hydrateDetectedColumnsOnFiles(reloadedFiles);
+        filesRef.current = hydratedReloaded;
+        setFiles(hydratedReloaded);
 
         if (reloadedOBs && reloadedOBs.length > 0) {
           ordensBancariasListRef.current = reloadedOBs;
@@ -908,7 +921,7 @@ export function App() {
           setLastProcessedAt(syncDate);
         }
         try {
-          indexAppKnowledge(reloadedFiles, reloadedOBs || ordensBancariasListRef.current);
+          indexAppKnowledge(hydratedReloaded, reloadedOBs || ordensBancariasListRef.current);
         } catch (_) {}
 
         // Se reloadedMetrics vier da nuvem, aplica DIRETAMENTE sem recalcular
@@ -916,7 +929,7 @@ export function App() {
           setMetrics(reloadedMetrics);
         } else {
           try {
-            const processed = processUploadedFiles(reloadedFiles);
+            const processed = processUploadedFiles(hydratedReloaded);
             const enriched = applyEnrichment(processed, reloadedOBs || ordensBancariasListRef.current);
             setMetrics(enriched);
           } catch (e) {
@@ -1002,6 +1015,7 @@ export function App() {
     paraPublicarService.registerCloudSyncCallback(scheduleAdminPreferencesPush);
     const prefEvents = [
       'finance_atendimento_mensal_changed',
+      'finance_metas_mensais_changed',
       'sigecon_categories_changed',
       'sigecon_category_sync_event',
       'finance_recurring_changed',
@@ -1376,6 +1390,13 @@ export function App() {
           detectedFonteCol: mapping.fonteCol || undefined,
           detectedNaturezaCol: mapping.naturezaCol || undefined,
           detectedDataCol: mapping.dataCol || undefined,
+          detectedCompetenciaCol: mapping.competenciaCol || undefined,
+          detectedCeCol: mapping.ceCol || undefined,
+          detectedCategorizacaoCol: mapping.categorizacaoCol || undefined,
+          detectedDataAceiteCol: mapping.dataAceiteCol || undefined,
+          detectedDataVencimentoCol: mapping.dataVencimentoCol || undefined,
+          detectedIdJustificativaCol: mapping.idJustificativaCol || undefined,
+          detectedNfCol: mapping.nfCol || undefined,
         };
         targetUpdatedFile = up;
         return up;
@@ -1555,6 +1576,18 @@ export function App() {
                       />
                     </>
                   )}
+                </div>
+              )}
+
+              {activeTab === 'historico_metas' && (
+                <div className="space-y-8 animate-in fade-in-50 duration-150">
+                  <HistoricoMetasView
+                    metrics={metrics}
+                    files={files}
+                    ordensBancariasList={ordensBancariasList}
+                    onOpenCompanyAudit={(s) => setAuditedSupplier(s)}
+                    onNavigateToTab={handleTabChange}
+                  />
                 </div>
               )}
 

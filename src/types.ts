@@ -115,6 +115,13 @@ export interface PublicacaoItem {
   fonteRecurso?: string;
   observacao?: string;
   processo?: string;
+  processoSei?: string;
+  competencia?: string; // Formato interno "YYYY-MM" (ex: "2026-09")
+  competenciaLabel?: string; // Exibição (ex: "set./26")
+  idJustificativa?: string;
+  nfs?: string[];
+  vinculoPorNome?: boolean;
+  semNl?: boolean;
   dataNL?: string;
   diaPublicacao?: string;
   status: PublicacaoStatus;
@@ -128,6 +135,7 @@ export interface PublicacaoItem {
   diferencaValor?: number;
   percentualRetencao?: number;
   fileName?: string;
+  rawData?: Record<string, any>;
 }
 
 export interface FileData {
@@ -149,6 +157,13 @@ export interface FileData {
   detectedFonteCol?: string;
   detectedNaturezaCol?: string;
   detectedDataCol?: string;
+  detectedCompetenciaCol?: string;
+  detectedCeCol?: string;
+  detectedCategorizacaoCol?: string;
+  detectedDataAceiteCol?: string;
+  detectedDataVencimentoCol?: string;
+  detectedIdJustificativaCol?: string;
+  detectedNfCol?: string;
   stage?: StageKey;
   totalCount?: number;
   rowCount?: number;
@@ -170,6 +185,13 @@ export interface ColumnMappingConfig {
   fonteCol?: string;
   naturezaCol?: string;
   dataCol?: string;
+  competenciaCol?: string;
+  ceCol?: string;
+  categorizacaoCol?: string;
+  dataAceiteCol?: string;
+  dataVencimentoCol?: string;
+  idJustificativaCol?: string;
+  nfCol?: string;
 }
 
 export interface ConsolidatedSupplier {
@@ -434,6 +456,15 @@ export interface AuditRowItem {
   ob?: string;
   notaEmpenho?: string;
   favorecidoNE?: string;
+  competencia?: string;
+  competenciaLabel?: string;
+  despesaCertificada?: string;
+  categorizacao?: string;
+  dataAceite?: string;
+  dataVencimento?: string;
+  processoSei?: string;
+  idJustificativa?: string;
+  nfs?: string[];
   rawData: Record<string, any>;
 }
 

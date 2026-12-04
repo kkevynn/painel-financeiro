@@ -158,6 +158,24 @@ export function parseDateToMonthInfo(rawDate: any): {
     return { mesAnoKey: '', mesAnoLabel: 'Sem Data' };
   }
 
+  // Handle native Date objects (preserving UTC midnight so UTC-3 Brazil never shifts back 1 day/month)
+  if (rawDate instanceof Date && !isNaN(rawDate.getTime())) {
+    const isUtcMidnight =
+      rawDate.getUTCHours() === 0 &&
+      rawDate.getUTCMinutes() === 0 &&
+      rawDate.getUTCSeconds() === 0;
+    const year = isUtcMidnight ? rawDate.getUTCFullYear() : rawDate.getFullYear();
+    const month = isUtcMidnight ? rawDate.getUTCMonth() + 1 : rawDate.getMonth() + 1;
+    const day = isUtcMidnight ? rawDate.getUTCDate() : rawDate.getDate();
+    if (year >= 2000 && year <= 2100 && month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      const monthStr = String(month).padStart(2, '0');
+      const dayStr = String(day).padStart(2, '0');
+      const key = `${year}-${monthStr}`;
+      const label = `${MONTH_NAMES_PT[month - 1]}/${year}`;
+      return { mesAnoKey: key, mesAnoLabel: label, dateIso: `${year}-${monthStr}-${dayStr}` };
+    }
+  }
+
   // Handle Excel numeric serial dates (e.g. 46043 -> 2026-01-21)
   const numSerial =
     typeof rawDate === 'number'
@@ -168,7 +186,7 @@ export function parseDateToMonthInfo(rawDate: any): {
 
   if (!isNaN(numSerial) && numSerial > 30000 && numSerial < 70000) {
     try {
-      const utcDays = Math.floor(numSerial - 25569);
+      const utcDays = Math.floor(numSerial - 25569 + 1e-6);
       const utcValue = utcDays * 86400 * 1000;
       const dateObj = new Date(utcValue);
       const year = dateObj.getUTCFullYear();
@@ -192,7 +210,7 @@ export function parseDateToMonthInfo(rawDate: any): {
     const year = parseInt(isoMatch[1], 10);
     const month = parseInt(isoMatch[2], 10);
     const day = parseInt(isoMatch[3], 10);
-    if (month >= 1 && month <= 12 && year >= 2000 && year <= 2100) {
+    if (month >= 1 && month <= 12 && day >= 1 && day <= 31 && year >= 2000 && year <= 2100) {
       const monthStr = String(month).padStart(2, '0');
       const dayStr = String(day).padStart(2, '0');
       const key = `${year}-${monthStr}`;
@@ -201,16 +219,21 @@ export function parseDateToMonthInfo(rawDate: any): {
     }
   }
 
-  // Pattern DD/MM/YYYY or DD-MM-YYYY or DD/MM/YY
-  const brMatch = str.match(/(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})/);
+  // Pattern DD/MM/YYYY, DD-MM-YYYY, DD.MM.YYYY or DD/MM/YY
+  const brMatch = str.match(/(\d{1,2})[\/\-\.](\d{1,2})[\/\-\.](\d{2,4})/);
   if (brMatch) {
-    const day = parseInt(brMatch[1], 10);
-    const month = parseInt(brMatch[2], 10);
+    let day = parseInt(brMatch[1], 10);
+    let month = parseInt(brMatch[2], 10);
     let year = parseInt(brMatch[3], 10);
     if (year < 100) {
       year = year >= 50 ? 1900 + year : 2000 + year;
     }
-    if (month >= 1 && month <= 12 && year >= 2000 && year <= 2100) {
+    if (month > 12 && day >= 1 && day <= 12 && month <= 31) {
+      const tmp = day;
+      day = month;
+      month = tmp;
+    }
+    if (month >= 1 && month <= 12 && day >= 1 && day <= 31 && year >= 2000 && year <= 2100) {
       const monthStr = String(month).padStart(2, '0');
       const dayStr = String(day).padStart(2, '0');
       const key = `${year}-${monthStr}`;

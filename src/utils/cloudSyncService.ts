@@ -5,12 +5,10 @@
  * eliminating Firestore quota and 1MB document limits.
  */
 import {
-  signInWithPopup,
-  signOut,
   onAuthStateChanged,
   User,
 } from 'firebase/auth';
-import { auth, googleAuthProvider } from '../firebase';
+import { auth } from '../firebase';
 import { FileData, DashboardMetrics, ConsolidatedSupplier } from '../types';
 import { saveAppState, loadAppState, clearAppState } from './storageService';
 import {
@@ -29,6 +27,7 @@ import { isAdmin } from './authService';
 import { googleDriveService } from './googleDriveService';
 import { getAllAtendimentos, mergeAtendimentosFromCloud } from './atendimentoMensalService';
 import { getManualRecurringSuppliers, mergeRecurringFromCloud } from './recorrenciaService';
+import { getMetasStore, mergeMetasFromCloud } from './metasMensaisService';
 import {
   scheduleBackgroundInterval,
   scheduleBackgroundTimeout,
@@ -120,7 +119,7 @@ export function filterCleanFiles(files: FileData[]): { cleanFiles: FileData[]; c
 }
 
 const ESSENTIAL_COL_HINT_REGEX =
-  /favorec|credor|fornec|cnpj|cpf|valor|data|fonte|natureza|empenho|processo|situa|status|observ|historic|descr|motivo|liquida|\bnl\b|\bpp\b|\bob\b|ordem|banco|sigef|tipo|unidade|gest/i;
+  /favorec|credor|fornec|interessado|cnpj|cpf|valor|data|fonte|natureza|empenho|processo|sei|situa|status|observ|historic|descr|motivo|liquida|\bnl\b|\bpp\b|\bob\b|ordem|banco|sigef|tipo|unidade|gest|competenc|certificad|\bce\b|categoriz|aceite|vencimento|justificativa|\bnf\b|nota\s*fiscal/i;
 
 function extractRelatorioRankForCloud(fileName: string): number {
   const m = (fileName || '').match(/relatorio[_\s-]*(\d{2})(\d{2})(\d{4})(\d{2})(\d{2})(\d{2})/i);
@@ -199,6 +198,13 @@ export function encodeFilesForCloud(
         f.detectedFonteCol,
         f.detectedNaturezaCol,
         f.detectedDataCol,
+        f.detectedCompetenciaCol,
+        f.detectedCeCol,
+        f.detectedCategorizacaoCol,
+        f.detectedDataAceiteCol,
+        f.detectedDataVencimentoCol,
+        f.detectedIdJustificativaCol,
+        f.detectedNfCol,
       ].filter((c): c is string => Boolean(c))
     );
 
@@ -267,6 +273,13 @@ export function encodeFilesForCloud(
       detectedFonteCol: f.detectedFonteCol || '',
       detectedNaturezaCol: f.detectedNaturezaCol || '',
       detectedDataCol: f.detectedDataCol || '',
+      detectedCompetenciaCol: f.detectedCompetenciaCol || '',
+      detectedCeCol: f.detectedCeCol || '',
+      detectedCategorizacaoCol: f.detectedCategorizacaoCol || '',
+      detectedDataAceiteCol: f.detectedDataAceiteCol || '',
+      detectedDataVencimentoCol: f.detectedDataVencimentoCol || '',
+      detectedIdJustificativaCol: f.detectedIdJustificativaCol || '',
+      detectedNfCol: f.detectedNfCol || '',
       rowCount: allRows.length,
       totalCount: f.totalCount || allRows.length,
       isSummaryOnly: isRawObLarge || effectiveLimit < allRows.length,
@@ -510,45 +523,6 @@ class CloudSyncService {
   private updateState(partial: Partial<CloudSyncState>) {
     this.state = { ...this.state, ...partial };
     this.listeners.forEach((l) => l(this.getState()));
-  }
-
-  public async loginWithGoogle(): Promise<boolean> {
-    try {
-      this.updateState({ isSyncing: true, syncStatus: 'syncing', errorMessage: null });
-      const result = await signInWithPopup(auth, googleAuthProvider);
-      if (result.user) {
-        this.updateState({
-          isAuthenticated: true,
-          user: result.user,
-          isSyncing: false,
-          syncStatus: 'synced',
-        });
-        await this.checkAndAutoSync();
-        return true;
-      }
-      return false;
-    } catch (err: any) {
-      console.warn('Tentativa de login com Google:', err?.message || err);
-      const isPopupBlocked =
-        err?.code === 'auth/popup-blocked' || String(err?.message || '').includes('popup-blocked');
-      this.updateState({
-        isSyncing: false,
-        syncStatus: 'idle',
-        errorMessage: isPopupBlocked
-          ? 'Pop-up bloqueado pelo navegador. O painel continuará sincronizando via Google Drive normalmente.'
-          : err.message || 'Falha na autenticação Google.',
-      });
-      await this.checkAndAutoSync();
-      return false;
-    }
-  }
-
-  public async logout(): Promise<void> {
-    try {
-      await signOut(auth);
-    } catch (err) {
-      console.warn('Erro ao sair:', err);
-    }
   }
 
   private getDeviceName(): string {
@@ -859,6 +833,7 @@ class CloudSyncService {
         localPreferences: {
           recurring: JSON.stringify(getManualRecurringSuppliers()),
           atendimentos: JSON.stringify(getAllAtendimentos()),
+          metasMensais: JSON.stringify(getMetasStore()),
           categories:
             localStorage.getItem('sigecon_categories_config') ||
             localStorage.getItem('sigecon_categories_v1'),
@@ -1222,6 +1197,12 @@ class CloudSyncService {
                 localPrefsHadNewer = true;
               }
             }
+            if (typeof prefs.metasMensais === 'string') {
+              const metasMerge = mergeMetasFromCloud(prefs.metasMensais);
+              if (metasMerge.localHadNewer) {
+                localPrefsHadNewer = true;
+              }
+            }
             if (typeof prefs.categories === 'string') {
               localStorage.setItem('sigecon_categories_config', prefs.categories);
               localStorage.setItem('sigecon_categories_v1', prefs.categories);
@@ -1231,6 +1212,7 @@ class CloudSyncService {
             }
             if (typeof window !== 'undefined') {
               window.dispatchEvent(new Event('finance_atendimento_mensal_changed'));
+              window.dispatchEvent(new Event('finance_metas_mensais_changed'));
               window.dispatchEvent(new Event('sigecon_categories_changed'));
               window.dispatchEvent(new Event('sigecon_category_sync_event'));
               window.dispatchEvent(new Event('finance_recurring_changed'));

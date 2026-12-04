@@ -95,14 +95,22 @@ function normalizeObKey(raw?: string): string {
 function formatDateCell(raw: any): string {
   if (raw === null || raw === undefined || raw === '') return '';
   if (raw instanceof Date && !isNaN(raw.getTime())) {
-    const dd = String(raw.getDate()).padStart(2, '0');
-    const mm = String(raw.getMonth() + 1).padStart(2, '0');
-    const yyyy = raw.getFullYear();
+    const isUtcMidnight =
+      raw.getUTCHours() === 0 && raw.getUTCMinutes() === 0 && raw.getUTCSeconds() === 0;
+    const dd = String(isUtcMidnight ? raw.getUTCDate() : raw.getDate()).padStart(2, '0');
+    const mm = String((isUtcMidnight ? raw.getUTCMonth() : raw.getMonth()) + 1).padStart(2, '0');
+    const yyyy = isUtcMidnight ? raw.getUTCFullYear() : raw.getFullYear();
     return `${dd}/${mm}/${yyyy}`;
   }
-  if (typeof raw === 'number' && raw > 30000 && raw < 70000) {
+  const numSerial =
+    typeof raw === 'number'
+      ? raw
+      : typeof raw === 'string' && /^\d{5}(\.\d+)?$/.test(raw.trim())
+      ? parseFloat(raw.trim())
+      : NaN;
+  if (!isNaN(numSerial) && numSerial > 30000 && numSerial < 70000) {
     // Excel serial date
-    const utcDays = Math.floor(raw - 25569);
+    const utcDays = Math.floor(numSerial - 25569 + 1e-6);
     const dt = new Date(utcDays * 86400 * 1000);
     if (!isNaN(dt.getTime())) {
       const dd = String(dt.getUTCDate()).padStart(2, '0');
@@ -119,13 +127,21 @@ function formatDateCell(raw: any): string {
   }
   const brMatch = str.match(/(\d{1,2})[\/\-\.](\d{1,2})(?:[\/\-\.](\d{2,4}))?/);
   if (brMatch) {
-    const dd = brMatch[1].padStart(2, '0');
-    const mm = brMatch[2].padStart(2, '0');
+    let dd = parseInt(brMatch[1], 10);
+    let mm = parseInt(brMatch[2], 10);
     if (brMatch[3]) {
-      const yr = brMatch[3].length === 2 ? `20${brMatch[3]}` : brMatch[3];
-      return `${dd}/${mm}/${yr}`;
+      if (mm > 12 && dd >= 1 && dd <= 12 && mm <= 31) {
+        const tmp = dd;
+        dd = mm;
+        mm = tmp;
+      }
+      if (mm >= 1 && mm <= 12 && dd >= 1 && dd <= 31) {
+        const yr = brMatch[3].length === 2 ? `20${brMatch[3]}` : brMatch[3];
+        return `${String(dd).padStart(2, '0')}/${String(mm).padStart(2, '0')}/${yr}`;
+      }
+    } else if (mm >= 1 && mm <= 12 && dd >= 1 && dd <= 31) {
+      return `${String(dd).padStart(2, '0')}/${String(mm).padStart(2, '0')}`;
     }
-    return `${dd}/${mm}`;
   }
   return str;
 }
@@ -883,6 +899,11 @@ export function getAuditRowPeriodInfo(row: AuditRowItem): {
     rawData.dataPagamento,
   ].filter(Boolean);
 
+  // Ano de referência a partir dos identificadores do documento (ex: 2025OB..., 2026NL..., nome do arquivo)
+  const docPool = [row.ob, row.pp, row.documentNumber, row.sourceFileName].filter(Boolean).join(' ');
+  const docYearMatch = docPool.match(/\b(202\d)(?:NL|PP|OB|NE)\d+/i) || docPool.match(/\b(202\d)\b/);
+  const inferredDocYear = docYearMatch ? docYearMatch[1] : '';
+
   for (const cand of candidates) {
     const info = parseDateToMonthInfo(cand);
     if (info.mesAnoKey) {
@@ -893,10 +914,12 @@ export function getAuditRowPeriodInfo(row: AuditRowItem): {
       };
     }
     const str = String(cand).trim();
-    const dmOnly = str.match(/^(\d{2})\/(\d{2})$/);
+    const dmOnly = str.match(/^(\d{1,2})[\/\-\.](\d{1,2})$/);
     if (dmOnly) {
-      const yr = String(new Date().getFullYear());
-      const infoWithYear = parseDateToMonthInfo(`${dmOnly[1]}/${dmOnly[2]}/${yr}`);
+      const yr = inferredDocYear || String(new Date().getFullYear());
+      const infoWithYear = parseDateToMonthInfo(
+        `${dmOnly[1].padStart(2, '0')}/${dmOnly[2].padStart(2, '0')}/${yr}`
+      );
       if (infoWithYear.mesAnoKey) {
         return {
           year: yr,
@@ -907,12 +930,9 @@ export function getAuditRowPeriodInfo(row: AuditRowItem): {
     }
   }
 
-  // Fallback year from document identifiers (e.g. 2026NL..., 2026PP..., 2026OB...)
-  const docPool = [row.documentNumber, row.ob, row.pp, row.sourceFileName].filter(Boolean).join(' ');
-  const docYearMatch = docPool.match(/\b(202\d)(?:NL|PP|OB|NE)\d+/i) || docPool.match(/\b(202\d)\b/);
-  if (docYearMatch) {
+  if (inferredDocYear) {
     return {
-      year: docYearMatch[1],
+      year: inferredDocYear,
       mesAnoKey: '',
       mesAnoLabel: '',
     };

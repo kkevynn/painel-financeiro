@@ -1,7 +1,12 @@
 import * as XLSX from 'xlsx';
+import * as cptable from 'xlsx/dist/cpexcel.full.mjs';
 import { FileData, ConsolidatedSupplier, DashboardMetrics, StageKey } from '../types';
 import { toastAlertService } from './toastAlertService';
 import { backgroundDelay } from './backgroundScheduler';
+
+if (typeof XLSX.set_cptable === 'function') {
+  XLSX.set_cptable(cptable);
+}
 
 export function detectStageFromFileName(fileName: string): StageKey {
   if (!fileName) return 'outros';
@@ -1444,6 +1449,13 @@ export function analyzeColumnsForStage(
   fonteCol?: string;
   naturezaCol?: string;
   dataCol?: string;
+  competenciaCol?: string;
+  ceCol?: string;
+  categorizacaoCol?: string;
+  dataAceiteCol?: string;
+  dataVencimentoCol?: string;
+  idJustificativaCol?: string;
+  nfCol?: string;
 } {
   // First run the general baseline auto-detection
   const base = autoDetectColumns(headers, rows);
@@ -1464,6 +1476,13 @@ export function analyzeColumnsForStage(
   } = base;
 
   let dataCol: string | undefined = undefined;
+  let competenciaCol: string | undefined = undefined;
+  let ceCol: string | undefined = undefined;
+  let categorizacaoCol: string | undefined = undefined;
+  let dataAceiteCol: string | undefined = undefined;
+  let dataVencimentoCol: string | undefined = undefined;
+  let idJustificativaCol: string | undefined = undefined;
+  let nfCol: string | undefined = undefined;
 
   const normalize = (s: string) =>
     String(s || '')
@@ -1865,6 +1884,129 @@ export function analyzeColumnsForStage(
     }
   }
 
+  // Detecção tolerante das colunas adicionais (Competência, CE, Categorização, Data Aceite, Data Vencimento, id. Justificativa, NF e Processo SEI)
+  for (const h of headers) {
+    const norm = normalize(h);
+    if (!processoCol && (norm.includes('processo sei') || norm === 'sei' || norm.includes('processo'))) {
+      processoCol = h;
+    }
+    if (
+      !competenciaCol &&
+      (norm.includes('competenc') ||
+        norm === 'compet' ||
+        norm === 'comp' ||
+        norm === 'mes referencia' ||
+        norm === 'mes ref' ||
+        norm === 'periodo')
+    ) {
+      competenciaCol = h;
+    }
+    if (
+      !ceCol &&
+      (norm.includes('despesa certificada') ||
+        norm.includes('certificad') ||
+        norm === 'ce' ||
+        norm === 'n ce' ||
+        norm === 'num ce' ||
+        norm === 'numero ce')
+    ) {
+      ceCol = h;
+    }
+    if (
+      !categorizacaoCol &&
+      (norm.includes('categoriz') || norm === 'categoria' || norm.includes('classificac'))
+    ) {
+      categorizacaoCol = h;
+    }
+    if (
+      !dataAceiteCol &&
+      (norm.includes('data aceite') || norm.includes('data de aceite') || norm.includes('dt aceite') || norm === 'aceite')
+    ) {
+      dataAceiteCol = h;
+    }
+    if (
+      !dataVencimentoCol &&
+      (norm.includes('data vencimento') ||
+        norm.includes('data de vencimento') ||
+        norm.includes('dt vencimento') ||
+        norm.includes('vencimento') ||
+        norm.includes('vencto'))
+    ) {
+      dataVencimentoCol = h;
+    }
+    if (
+      !idJustificativaCol &&
+      (norm.includes('id justificativa') ||
+        norm.includes('justificativa') ||
+        norm.includes('cod justificativa'))
+    ) {
+      idJustificativaCol = h;
+    }
+    if (
+      !nfCol &&
+      !norm.includes('cnpj') &&
+      !norm.includes('cpf') &&
+      (norm === 'nf' ||
+        norm === 'nfs' ||
+        norm === 'n f' ||
+        norm.includes('nota fiscal') ||
+        norm.includes('notas fiscais') ||
+        norm === 'num nf' ||
+        norm === 'numero nf' ||
+        norm === 'n nf' ||
+        norm.includes('doc fiscal') ||
+        norm.includes('documento fiscal'))
+    ) {
+      nfCol = h;
+    }
+  }
+
+  // Fallback por amostra de conteúdo quando cabeçalho variar
+  if (sample.length > 0) {
+    if (!ceCol) {
+      for (const h of headers) {
+        if (sample.some((r) => /\b\d{4}CE\d+\b/i.test(String(r[h] || '')))) {
+          ceCol = h;
+          break;
+        }
+      }
+    }
+    if (!processoCol) {
+      for (const h of headers) {
+        if (sample.some((r) => /\b\d{6,10}\.\d{4,7}\/\d{4}-\d{2}\b/.test(String(r[h] || '')))) {
+          processoCol = h;
+          break;
+        }
+      }
+    }
+    if (!competenciaCol) {
+      for (const h of headers) {
+        if (h === dataCol || h === dataAceiteCol || h === dataVencimentoCol) continue;
+        if (
+          sample.some((r) =>
+            /^(jan|fev|mar|abr|mai|jun|jul|ago|set|out|nov|dez)\.?\s*\/\s*\d{2,4}$/i.test(
+              String(r[h] || '').trim()
+            )
+          )
+        ) {
+          competenciaCol = h;
+          break;
+        }
+      }
+    }
+  }
+
+  // Em planilhas de Publicação, priorizar "Interessado" se favorecidoCol estiver genérico
+  if (stage === 'publicacao') {
+    const interessadoHeader = headers.find((h) => {
+      const n = normalize(h);
+      return n === 'interessado' || n.includes('interessado');
+    });
+    if (interessadoHeader) {
+      favorecidoCol = interessadoHeader;
+    }
+  }
+
   return {
     favorecidoCol: favorecidoCol || headers[0] || '',
     valorCol: valorCol || headers[1] || headers[0] || '',
@@ -1880,6 +2022,13 @@ export function analyzeColumnsForStage(
     fonteCol: fonteCol || undefined,
     naturezaCol: naturezaCol || undefined,
     dataCol: dataCol || undefined,
+    competenciaCol: competenciaCol || undefined,
+    ceCol: ceCol || undefined,
+    categorizacaoCol: categorizacaoCol || undefined,
+    dataAceiteCol: dataAceiteCol || undefined,
+    dataVencimentoCol: dataVencimentoCol || undefined,
+    idJustificativaCol: idJustificativaCol || undefined,
+    nfCol: nfCol || undefined,
   };
 }
 
@@ -3203,6 +3352,13 @@ export function parseMatrixToFileData(
     fonteCol,
     naturezaCol,
     dataCol,
+    competenciaCol,
+    ceCol,
+    categorizacaoCol,
+    dataAceiteCol,
+    dataVencimentoCol,
+    idJustificativaCol,
+    nfCol,
   } = analyzeColumnsForStage(headers, jsonRows, autoStage);
 
   // Filtro estrito de subtotais ocultos do SIGEF EXCLUSIVAMENTE para Base de PPs / PPs Prontas.
@@ -3258,9 +3414,61 @@ export function parseMatrixToFileData(
     detectedFonteCol: fonteCol,
     detectedNaturezaCol: naturezaCol,
     detectedDataCol: dataCol,
+    detectedCompetenciaCol: competenciaCol,
+    detectedCeCol: ceCol,
+    detectedCategorizacaoCol: categorizacaoCol,
+    detectedDataAceiteCol: dataAceiteCol,
+    detectedDataVencimentoCol: dataVencimentoCol,
+    detectedIdJustificativaCol: idJustificativaCol,
+    detectedNfCol: nfCol,
     stage: autoStage,
     totalCount: finalRows.length,
   };
+}
+
+/**
+ * Reprocessa silenciosamente os metadados de colunas detectadas em arquivos já importados,
+ * preenchendo os novos campos (Competência, CE, Categorização, Data Aceite/Vencimento, id. Justificativa, NF e Processo SEI)
+ * a partir das linhas já armazenadas no IndexedDB/Drive, sem exigir reimportação manual.
+ */
+export function hydrateDetectedColumnsOnFiles(files: FileData[]): FileData[] {
+  if (!Array.isArray(files) || files.length === 0) return files;
+  return files.map((file) => {
+    const rows = Array.isArray(file.rows) ? file.rows : [];
+    const headers =
+      Array.isArray(file.headers) && file.headers.length > 0
+        ? file.headers
+        : rows.length > 0
+        ? Object.keys(rows[0] || {})
+        : [];
+    if (headers.length === 0) return file;
+
+    const needsHydration =
+      !file.detectedCompetenciaCol ||
+      !file.detectedCeCol ||
+      !file.detectedCategorizacaoCol ||
+      !file.detectedDataAceiteCol ||
+      !file.detectedDataVencimentoCol ||
+      !file.detectedIdJustificativaCol ||
+      !file.detectedNfCol ||
+      !file.detectedProcessoCol;
+
+    if (!needsHydration) return file;
+
+    const detected = analyzeColumnsForStage(headers, rows, file.stage);
+    return {
+      ...file,
+      headers,
+      detectedProcessoCol: file.detectedProcessoCol || detected.processoCol,
+      detectedCompetenciaCol: file.detectedCompetenciaCol || detected.competenciaCol,
+      detectedCeCol: file.detectedCeCol || detected.ceCol,
+      detectedCategorizacaoCol: file.detectedCategorizacaoCol || detected.categorizacaoCol,
+      detectedDataAceiteCol: file.detectedDataAceiteCol || detected.dataAceiteCol,
+      detectedDataVencimentoCol: file.detectedDataVencimentoCol || detected.dataVencimentoCol,
+      detectedIdJustificativaCol: file.detectedIdJustificativaCol || detected.idJustificativaCol,
+      detectedNfCol: file.detectedNfCol || detected.nfCol,
+    };
+  });
 }
 
 // Parses workbook, extracting distinct pages with their individual stages (e.g. "Obedece - DD/MM" and "Não Obedece - DD/MM" from "Processamento de dados")

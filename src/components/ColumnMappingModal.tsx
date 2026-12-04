@@ -100,6 +100,30 @@ export const ColumnMappingModal: React.FC<ColumnMappingModalProps> = ({
     });
     return found || '';
   });
+  const [selectedProcesso, setSelectedProcesso] = useState<string>(
+    fileData?.detectedProcessoCol || ''
+  );
+  const [selectedCompetencia, setSelectedCompetencia] = useState<string>(
+    fileData?.detectedCompetenciaCol || ''
+  );
+  const [selectedCe, setSelectedCe] = useState<string>(
+    fileData?.detectedCeCol || ''
+  );
+  const [selectedCategorizacao, setSelectedCategorizacao] = useState<string>(
+    fileData?.detectedCategorizacaoCol || ''
+  );
+  const [selectedDataAceite, setSelectedDataAceite] = useState<string>(
+    fileData?.detectedDataAceiteCol || ''
+  );
+  const [selectedDataVencimento, setSelectedDataVencimento] = useState<string>(
+    fileData?.detectedDataVencimentoCol || ''
+  );
+  const [selectedIdJustificativa, setSelectedIdJustificativa] = useState<string>(
+    fileData?.detectedIdJustificativaCol || ''
+  );
+  const [selectedNf, setSelectedNf] = useState<string>(
+    fileData?.detectedNfCol || ''
+  );
 
   const previewRow = useMemo(() => {
     if (!fileData?.rows || fileData.rows.length === 0) return null;
@@ -154,6 +178,14 @@ export const ColumnMappingModal: React.FC<ColumnMappingModalProps> = ({
     if (analyzed.naturezaCol !== undefined) setSelectedNatureza(analyzed.naturezaCol);
     if (analyzed.fonteCol !== undefined) setSelectedFonte(analyzed.fonteCol);
     if (analyzed.dataCol !== undefined) setSelectedData(analyzed.dataCol);
+    if (analyzed.processoCol !== undefined) setSelectedProcesso(analyzed.processoCol);
+    if (analyzed.competenciaCol !== undefined) setSelectedCompetencia(analyzed.competenciaCol);
+    if (analyzed.ceCol !== undefined) setSelectedCe(analyzed.ceCol);
+    if (analyzed.categorizacaoCol !== undefined) setSelectedCategorizacao(analyzed.categorizacaoCol);
+    if (analyzed.dataAceiteCol !== undefined) setSelectedDataAceite(analyzed.dataAceiteCol);
+    if (analyzed.dataVencimentoCol !== undefined) setSelectedDataVencimento(analyzed.dataVencimentoCol);
+    if (analyzed.idJustificativaCol !== undefined) setSelectedIdJustificativa(analyzed.idJustificativaCol);
+    if (analyzed.nfCol !== undefined) setSelectedNf(analyzed.nfCol);
   };
 
   const handleSave = () => {
@@ -171,6 +203,14 @@ export const ColumnMappingModal: React.FC<ColumnMappingModalProps> = ({
       naturezaCol: selectedNatureza || undefined,
       fonteCol: selectedFonte || undefined,
       dataCol: selectedData || undefined,
+      processoCol: selectedProcesso || undefined,
+      competenciaCol: selectedCompetencia || undefined,
+      ceCol: selectedCe || undefined,
+      categorizacaoCol: selectedCategorizacao || undefined,
+      dataAceiteCol: selectedDataAceite || undefined,
+      dataVencimentoCol: selectedDataVencimento || undefined,
+      idJustificativaCol: selectedIdJustificativa || undefined,
+      nfCol: selectedNf || undefined,
     });
     onClose();
   };
@@ -534,6 +574,166 @@ export const ColumnMappingModal: React.FC<ColumnMappingModalProps> = ({
                 <select
                   value={selectedData}
                   onChange={(e) => setSelectedData(e.target.value)}
+                  className="w-full p-2 bg-slate-50 border border-slate-300 rounded-xl font-medium text-xs text-slate-900 focus:bg-white focus:outline-hidden focus:border-emerald-500"
+                >
+                  <option value="">Não mapeada</option>
+                  {fileData.headers.map((h) => (
+                    <option key={h} value={h}>
+                      {h}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {/* Processo SEI */}
+              <div className="space-y-1">
+                <label className="block font-semibold text-slate-700 text-[11px] flex items-center gap-1.5">
+                  <FileText className="w-3 h-3 text-slate-400" />
+                  Processo SEI
+                </label>
+                <select
+                  value={selectedProcesso}
+                  onChange={(e) => setSelectedProcesso(e.target.value)}
+                  className="w-full p-2 bg-slate-50 border border-slate-300 rounded-xl font-medium text-xs text-slate-900 focus:bg-white focus:outline-hidden focus:border-emerald-500"
+                >
+                  <option value="">Não mapeada</option>
+                  {fileData.headers.map((h) => (
+                    <option key={h} value={h}>
+                      {h}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {/* Competência */}
+              <div className="space-y-1">
+                <label className="block font-semibold text-slate-700 text-[11px] flex items-center gap-1.5">
+                  <Calendar className="w-3 h-3 text-slate-400" />
+                  Competência
+                </label>
+                <select
+                  value={selectedCompetencia}
+                  onChange={(e) => setSelectedCompetencia(e.target.value)}
+                  className="w-full p-2 bg-slate-50 border border-slate-300 rounded-xl font-medium text-xs text-slate-900 focus:bg-white focus:outline-hidden focus:border-emerald-500"
+                >
+                  <option value="">Não mapeada</option>
+                  {fileData.headers.map((h) => (
+                    <option key={h} value={h}>
+                      {h}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {/* Despesa Certificada (CE) */}
+              <div className="space-y-1">
+                <label className="block font-semibold text-slate-700 text-[11px] flex items-center gap-1.5">
+                  <Hash className="w-3 h-3 text-slate-400" />
+                  Despesa Certificada (CE)
+                </label>
+                <select
+                  value={selectedCe}
+                  onChange={(e) => setSelectedCe(e.target.value)}
+                  className="w-full p-2 bg-slate-50 border border-slate-300 rounded-xl font-medium text-xs text-slate-900 focus:bg-white focus:outline-hidden focus:border-emerald-500"
+                >
+                  <option value="">Não mapeada</option>
+                  {fileData.headers.map((h) => (
+                    <option key={h} value={h}>
+                      {h}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {/* Categorização */}
+              <div className="space-y-1">
+                <label className="block font-semibold text-slate-700 text-[11px] flex items-center gap-1.5">
+                  <Layers className="w-3 h-3 text-slate-400" />
+                  Categorização
+                </label>
+                <select
+                  value={selectedCategorizacao}
+                  onChange={(e) => setSelectedCategorizacao(e.target.value)}
+                  className="w-full p-2 bg-slate-50 border border-slate-300 rounded-xl font-medium text-xs text-slate-900 focus:bg-white focus:outline-hidden focus:border-emerald-500"
+                >
+                  <option value="">Não mapeada</option>
+                  {fileData.headers.map((h) => (
+                    <option key={h} value={h}>
+                      {h}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {/* Data Aceite */}
+              <div className="space-y-1">
+                <label className="block font-semibold text-slate-700 text-[11px] flex items-center gap-1.5">
+                  <Calendar className="w-3 h-3 text-slate-400" />
+                  Data Aceite
+                </label>
+                <select
+                  value={selectedDataAceite}
+                  onChange={(e) => setSelectedDataAceite(e.target.value)}
+                  className="w-full p-2 bg-slate-50 border border-slate-300 rounded-xl font-medium text-xs text-slate-900 focus:bg-white focus:outline-hidden focus:border-emerald-500"
+                >
+                  <option value="">Não mapeada</option>
+                  {fileData.headers.map((h) => (
+                    <option key={h} value={h}>
+                      {h}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {/* Data Vencimento */}
+              <div className="space-y-1">
+                <label className="block font-semibold text-slate-700 text-[11px] flex items-center gap-1.5">
+                  <Calendar className="w-3 h-3 text-slate-400" />
+                  Data Vencimento
+                </label>
+                <select
+                  value={selectedDataVencimento}
+                  onChange={(e) => setSelectedDataVencimento(e.target.value)}
+                  className="w-full p-2 bg-slate-50 border border-slate-300 rounded-xl font-medium text-xs text-slate-900 focus:bg-white focus:outline-hidden focus:border-emerald-500"
+                >
+                  <option value="">Não mapeada</option>
+                  {fileData.headers.map((h) => (
+                    <option key={h} value={h}>
+                      {h}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {/* id. Justificativa */}
+              <div className="space-y-1">
+                <label className="block font-semibold text-slate-700 text-[11px] flex items-center gap-1.5">
+                  <Hash className="w-3 h-3 text-slate-400" />
+                  id. Justificativa
+                </label>
+                <select
+                  value={selectedIdJustificativa}
+                  onChange={(e) => setSelectedIdJustificativa(e.target.value)}
+                  className="w-full p-2 bg-slate-50 border border-slate-300 rounded-xl font-medium text-xs text-slate-900 focus:bg-white focus:outline-hidden focus:border-emerald-500"
+                >
+                  <option value="">Não mapeada</option>
+                  {fileData.headers.map((h) => (
+                    <option key={h} value={h}>
+                      {h}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {/* Nota Fiscal (NF) */}
+              <div className="space-y-1">
+                <label className="block font-semibold text-slate-700 text-[11px] flex items-center gap-1.5">
+                  <FileText className="w-3 h-3 text-slate-400" />
+                  NF / Notas Fiscais
+                </label>
+                <select
+                  value={selectedNf}
+                  onChange={(e) => setSelectedNf(e.target.value)}
                   className="w-full p-2 bg-slate-50 border border-slate-300 rounded-xl font-medium text-xs text-slate-900 focus:bg-white focus:outline-hidden focus:border-emerald-500"
                 >
                   <option value="">Não mapeada</option>

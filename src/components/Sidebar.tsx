@@ -30,6 +30,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   const menuItems = [
     { id: 'painel', label: 'Painel' },
+    { id: 'historico_metas', label: 'Histórico 6 Meses & Metas' },
     { id: 'pagamentos_fonte', label: 'Pagamentos por Fonte' },
     { id: 'publicacao', label: 'Publicação' },
     { id: 'para_publicar', label: 'Para publicar' },

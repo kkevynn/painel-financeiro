@@ -23,7 +23,7 @@ export function generateStandaloneHtml(): string {
   </script>
   
   <!-- SheetJS CDN -->
-  <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+  <script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js"></script>
 
   <style>
     body { font-family: Arial, Helvetica, sans-serif; background-color: #f8fafc; }
@@ -191,19 +191,35 @@ export function generateStandaloneHtml(): string {
 
     function renderTable(list) {
       const tbody = document.getElementById('tableBody');
-      tbody.innerHTML = '';
+      tbody.replaceChildren();
       let sum = 0;
 
       list.forEach((s, idx) => {
-        sum += s.total;
+        const value = Number(s && s.total) || 0;
+        sum += value;
         const tr = document.createElement('tr');
         tr.className = 'hover:bg-slate-50 transition';
-        tr.innerHTML = \`
-          <td class="py-3 px-4 text-center font-mono text-slate-400 border-r border-slate-100">\${idx + 1}</td>
-          <td class="py-3 px-4 font-bold text-slate-900 border-r border-slate-100">\${s.name}</td>
-          <td class="py-3 px-4 font-mono text-slate-700 border-r border-slate-100"><span class="bg-slate-100 px-2 py-0.5 rounded border text-[11px] font-bold">\${s.cnpj}</span></td>
-          <td class="py-3 px-6 text-right font-mono font-black text-slate-900 bg-emerald-50/20">\${formatBRL(s.total)}</td>
-        \`;
+
+        const tdIdx = document.createElement('td');
+        tdIdx.className = 'py-3 px-4 text-center font-mono text-slate-400 border-r border-slate-100';
+        tdIdx.textContent = String(idx + 1);
+
+        const tdName = document.createElement('td');
+        tdName.className = 'py-3 px-4 font-bold text-slate-900 border-r border-slate-100';
+        tdName.textContent = s && s.name != null ? String(s.name) : '';
+
+        const tdCnpj = document.createElement('td');
+        tdCnpj.className = 'py-3 px-4 font-mono text-slate-700 border-r border-slate-100';
+        const cnpjBadge = document.createElement('span');
+        cnpjBadge.className = 'bg-slate-100 px-2 py-0.5 rounded border text-[11px] font-bold';
+        cnpjBadge.textContent = s && s.cnpj != null ? String(s.cnpj) : '';
+        tdCnpj.appendChild(cnpjBadge);
+
+        const tdTotal = document.createElement('td');
+        tdTotal.className = 'py-3 px-6 text-right font-mono font-black text-slate-900 bg-emerald-50/20';
+        tdTotal.textContent = formatBRL(value);
+
+        tr.append(tdIdx, tdName, tdCnpj, tdTotal);
         tbody.appendChild(tr);
       });
 

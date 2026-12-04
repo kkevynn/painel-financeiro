@@ -10,9 +10,16 @@ import {
   ChevronLeft,
   ChevronRight,
   Calendar,
+  Target,
+  FolderOpen,
+  Layers,
+  Code2,
+  Edit3,
+  Check,
+  Info,
 } from 'lucide-react';
 import { FileData, QuebraOrdemItem } from '../types';
-import { formatBRL } from '../utils/excelParser';
+import { formatBRL, parseCurrencyValue } from '../utils/excelParser';
 import {
   buildCompanyAuditSummary,
   computeMonthlyPaymentsBreakdown,
@@ -28,6 +35,23 @@ import {
 import { OrdemBancariaItem } from '../utils/ordemBancariaParser';
 import { paraPublicarService } from '../utils/paraPublicarService';
 import { resolveCnpj } from '../utils/appKnowledgeDirectory';
+import { isAdmin } from '../utils/authService';
+import {
+  GRUPOS_GERENCIAIS,
+  ORIGENS_VALOR_OPCOES,
+  MetasMensaisStore,
+  getMetasStore,
+  upsertManualMetaForSupplier,
+} from '../utils/metasMensaisService';
+import {
+  PaymentBasis,
+  DateBasis,
+  SupplierDossierItem,
+  buildSupplierCompleteDossier,
+  buildSupplierSixMonthHistory,
+  groupDossierItems,
+  exportDossierToExcel,
+} from '../utils/supplierDossierService';
 
 interface ExtratoAuditoriaEmpresaModalProps {
   supplier: { name: string; cnpj: string } | null;
@@ -48,6 +72,7 @@ export const ExtratoAuditoriaEmpresaModal: React.FC<ExtratoAuditoriaEmpresaModal
   ordensBancariasList,
   isRecurring,
 }) => {
+  const [activeModalTab, setActiveModalTab] = useState<'extrato' | 'historico' | 'ficha'>('extrato');
   const [activeFilterStage, setActiveFilterStage] = useState<string>('all');
   const [searchTerm, setSearchTerm] = useState('');
   const [periodMode, setPeriodMode] = useState<AuditPeriodMode>('completo');
@@ -56,6 +81,26 @@ export const ExtratoAuditoriaEmpresaModal: React.FC<ExtratoAuditoriaEmpresaModal
   const [currentPage, setCurrentPage] = useState(1);
   const [pageSize] = useState(50);
   const [, setPublicarTick] = useState(0);
+
+  // Estados — Aba "Histórico 6 meses e meta"
+  const userIsAdmin = isAdmin();
+  const [metasStore, setMetasStore] = useState<MetasMensaisStore>(() => getMetasStore());
+  const [historyPaymentBasis, setHistoryPaymentBasis] = useState<PaymentBasis>('pago_confirmado');
+  const [historyDateBasis, setHistoryDateBasis] = useState<DateBasis>('pagamento');
+  const [isEditingMetaInline, setIsEditingMetaInline] = useState(false);
+  const [editMetaVal, setEditMetaVal] = useState('');
+  const [editMetaSemMeta, setEditMetaSemMeta] = useState(false);
+  const [editMetaGrupo, setEditMetaGrupo] = useState<string>(GRUPOS_GERENCIAIS[0]);
+  const [editMetaOrigem, setEditMetaOrigem] = useState<string>('Média gerencial (editada)');
+
+  // Estados — Aba "Ficha completa"
+  const [dossierSearch, setDossierSearch] = useState('');
+  const [dossierFilterComp, setDossierFilterComp] = useState<string>('all');
+  const [dossierFilterProc, setDossierFilterProc] = useState<string>('all');
+  const [dossierFilterCe, setDossierFilterCe] = useState<string>('all');
+  const [dossierFilterStatus, setDossierFilterStatus] = useState<string>('all');
+  const [dossierGroupBy, setDossierGroupBy] = useState<'none' | 'ce' | 'processo'>('none');
+  const [rawInspectionItem, setRawInspectionItem] = useState<SupplierDossierItem | null>(null);
 
   // Prevent background scrolling when modal is open
   useEffect(() => {
@@ -66,22 +111,33 @@ export const ExtratoAuditoriaEmpresaModal: React.FC<ExtratoAuditoriaEmpresaModal
     };
   }, []);
 
-  // Subscribe to changes in paraPublicarService
+  // Subscribe to changes in paraPublicarService & metasMensais
   useEffect(() => {
     const unsub = paraPublicarService.subscribe(() => {
       setPublicarTick((t) => t + 1);
     });
-    return () => unsub();
+    const onMetasChange = () => setMetasStore(getMetasStore());
+    window.addEventListener('finance_metas_mensais_changed', onMetasChange);
+    return () => {
+      unsub();
+      window.removeEventListener('finance_metas_mensais_changed', onMetasChange);
+    };
   }, []);
 
-  // Close on Escape key
+  // Close on Escape key (first close raw data drawer if open)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') {
+        if (rawInspectionItem) {
+          setRawInspectionItem(null);
+        } else {
+          onClose();
+        }
+      }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [onClose]);
+  }, [onClose, rawInspectionItem]);
 
   // Compute the full audit summary
   const baseSummary = useMemo(() => {
@@ -222,6 +278,120 @@ export const ExtratoAuditoriaEmpresaModal: React.FC<ExtratoAuditoriaEmpresaModal
     const start = (currentPage - 1) * pageSize;
     return filteredRows.slice(start, start + pageSize);
   }, [filteredRows, currentPage, pageSize]);
+
+  // Histórico 6 meses e meta para este fornecedor
+  const sixMonthHistory = useMemo(() => {
+    if (!supplier) return null;
+    return buildSupplierSixMonthHistory({
+      supplierName: supplier.name,
+      supplierCnpj: supplier.cnpj,
+      files,
+      ordensBancariasList,
+      paymentBasis: historyPaymentBasis,
+      dateBasis: historyDateBasis,
+      metasStore,
+    });
+  }, [supplier, files, ordensBancariasList, historyPaymentBasis, historyDateBasis, metasStore]);
+
+  // Ficha completa (dossiê unificado) para este fornecedor
+  const dossier = useMemo(() => {
+    if (!supplier) return null;
+    return buildSupplierCompleteDossier({
+      supplierName: supplier.name,
+      supplierCnpj: supplier.cnpj,
+      files,
+      ordensBancariasList,
+      metasStore,
+    });
+  }, [supplier, files, ordensBancariasList, metasStore]);
+
+  const dossierFilterOptions = useMemo(() => {
+    if (!dossier) {
+      return {
+        competencias: [] as string[],
+        processos: [] as string[],
+        ces: [] as string[],
+        statuses: [] as string[],
+      };
+    }
+    const compSet = new Set<string>();
+    const procSet = new Set<string>();
+    const ceSet = new Set<string>();
+    const statusSet = new Set<string>();
+    dossier.items.forEach((it) => {
+      if (it.competenciaLabel) compSet.add(it.competenciaLabel);
+      if (it.processoSei) procSet.add(it.processoSei);
+      if (it.despesaCertificada) ceSet.add(it.despesaCertificada);
+      if (it.status) statusSet.add(it.status);
+    });
+    return {
+      competencias: Array.from(compSet),
+      processos: Array.from(procSet).sort(),
+      ces: Array.from(ceSet).sort(),
+      statuses: Array.from(statusSet).sort(),
+    };
+  }, [dossier]);
+
+  // Ocultar automaticamente colunas que estiverem 100% vazias nas linhas deste fornecedor
+  const visibleDossierCols = useMemo(() => {
+    const items = dossier?.items || [];
+    return {
+      dataAceite: items.some((i) => Boolean(i.dataAceite)),
+      dataVencimento: items.some((i) => Boolean(i.dataVencimento)),
+      dataPagamento: items.some((i) => Boolean(i.dataPagamento)),
+      competencia: items.some((i) => Boolean(i.competenciaLabel || i.competencia)),
+      processoSei: items.some((i) => Boolean(i.processoSei)),
+      idJustificativa: items.some((i) => Boolean(i.idJustificativa)),
+      ce: items.some((i) => Boolean(i.despesaCertificada)),
+      nf: items.some((i) => i.nfs.length > 0),
+      notaEmpenho: items.some((i) => Boolean(i.notaEmpenho)),
+      fonteRecurso: items.some((i) => Boolean(i.fonteRecurso)),
+      categorizacao: items.some((i) => Boolean(i.categorizacao)),
+    };
+  }, [dossier]);
+
+  const filteredDossierItems = useMemo(() => {
+    if (!dossier) return [];
+    const q = dossierSearch
+      .trim()
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '');
+
+    return dossier.items.filter((it) => {
+      if (dossierFilterComp !== 'all' && it.competenciaLabel !== dossierFilterComp) return false;
+      if (dossierFilterProc !== 'all' && it.processoSei !== dossierFilterProc) return false;
+      if (dossierFilterCe !== 'all' && it.despesaCertificada !== dossierFilterCe) return false;
+      if (dossierFilterStatus !== 'all' && it.status !== dossierFilterStatus) return false;
+      if (!q) return true;
+      const haystack = [
+        it.documentoPrincipal,
+        it.nlNumero,
+        it.ppNumero,
+        it.obNumero,
+        it.processoSei,
+        it.idJustificativa,
+        it.despesaCertificada,
+        it.nfs.join(' '),
+        it.notaEmpenho,
+        it.fonteRecurso,
+        it.categorizacao,
+        it.status,
+        it.competenciaLabel,
+        it.origens.join(' '),
+      ]
+        .join(' ')
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '');
+      return haystack.includes(q);
+    });
+  }, [dossier, dossierSearch, dossierFilterComp, dossierFilterProc, dossierFilterCe, dossierFilterStatus]);
+
+  const groupedDossier = useMemo(() => {
+    if (dossierGroupBy === 'none') return null;
+    return groupDossierItems(filteredDossierItems, dossierGroupBy);
+  }, [filteredDossierItems, dossierGroupBy]);
 
   if (!supplier || !summary || !baseSummary || !paymentsBreakdown) return null;
 
@@ -407,8 +577,52 @@ export const ExtratoAuditoriaEmpresaModal: React.FC<ExtratoAuditoriaEmpresaModal
           </div>
         </div>
 
+        {/* Modal Navigation Tabs */}
+        <div className="bg-slate-900 px-6 border-b border-slate-800 flex items-center gap-2 overflow-x-auto shrink-0">
+          <button
+            type="button"
+            onClick={() => setActiveModalTab('extrato')}
+            className={`px-4 py-3 text-xs font-bold border-b-2 transition flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
+              activeModalTab === 'extrato'
+                ? 'border-emerald-400 text-white'
+                : 'border-transparent text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <FileText className="w-3.5 h-3.5" />
+            <span>Extrato Geral ({summary.allRows.length})</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveModalTab('historico')}
+            className={`px-4 py-3 text-xs font-bold border-b-2 transition flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
+              activeModalTab === 'historico'
+                ? 'border-emerald-400 text-white'
+                : 'border-transparent text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <Target className="w-3.5 h-3.5" />
+            <span>Histórico 6 meses e meta</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveModalTab('ficha')}
+            className={`px-4 py-3 text-xs font-bold border-b-2 transition flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
+              activeModalTab === 'ficha'
+                ? 'border-emerald-400 text-white'
+                : 'border-transparent text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <FolderOpen className="w-3.5 h-3.5" />
+            <span>Ficha completa ({dossier?.totalRegistros || 0})</span>
+          </button>
+        </div>
+
         {/* Modal Scrollable Body */}
         <div className="overflow-y-auto flex-1 p-6 space-y-5">
+          {activeModalTab === 'extrato' && (
+            <>
           {/* Period Selector Bar */}
           <div className="bg-slate-50 border border-slate-200 rounded-2xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="flex items-center gap-2 text-xs font-bold text-slate-700">
@@ -810,12 +1024,803 @@ export const ExtratoAuditoriaEmpresaModal: React.FC<ExtratoAuditoriaEmpresaModal
               </div>
             </div>
           )}
+            </>
+          )}
+
+          {/* ABA 2: HISTÓRICO 6 MESES E META */}
+          {activeModalTab === 'historico' && sixMonthHistory && (
+            <div className="space-y-5">
+              {/* Seletores de Base */}
+              <div className="bg-slate-50 border border-slate-200 rounded-2xl p-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-bold text-slate-600">Base:</span>
+                  <div className="inline-flex bg-white border border-slate-200 rounded-xl p-0.5 gap-0.5">
+                    <button
+                      type="button"
+                      onClick={() => setHistoryPaymentBasis('pago_confirmado')}
+                      className={`px-2.5 py-1 rounded-lg font-bold transition cursor-pointer ${
+                        historyPaymentBasis === 'pago_confirmado'
+                          ? 'bg-emerald-700 text-white'
+                          : 'text-slate-600 hover:bg-slate-100'
+                      }`}
+                    >
+                      OBs Confirmadas (PPs + OBs)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setHistoryPaymentBasis('enviado')}
+                      className={`px-2.5 py-1 rounded-lg font-bold transition cursor-pointer ${
+                        historyPaymentBasis === 'enviado'
+                          ? 'bg-emerald-700 text-white'
+                          : 'text-slate-600 hover:bg-slate-100'
+                      }`}
+                    >
+                      Todas Emitidas (Conf. + AO)
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-bold text-slate-600">Data:</span>
+                  <div className="inline-flex bg-white border border-slate-200 rounded-xl p-0.5 gap-0.5">
+                    <button
+                      type="button"
+                      onClick={() => setHistoryDateBasis('pagamento')}
+                      className={`px-2.5 py-1 rounded-lg font-bold transition cursor-pointer ${
+                        historyDateBasis === 'pagamento'
+                          ? 'bg-slate-900 text-white'
+                          : 'text-slate-600 hover:bg-slate-100'
+                      }`}
+                    >
+                      Mês de Pagamento
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setHistoryDateBasis('competencia')}
+                      className={`px-2.5 py-1 rounded-lg font-bold transition cursor-pointer ${
+                        historyDateBasis === 'competencia'
+                          ? 'bg-slate-900 text-white'
+                          : 'text-slate-600 hover:bg-slate-100'
+                      }`}
+                    >
+                      Competência
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {historyDateBasis === 'competencia' && sixMonthHistory.row.unmappedCompetenciaCount > 0 && (
+                <div className="p-3 bg-blue-50 border border-blue-200 rounded-xl text-xs text-blue-900 flex items-center gap-2">
+                  <Info className="w-4 h-4 text-blue-600 shrink-0" />
+                  <span>
+                    {sixMonthHistory.row.unmappedCompetenciaCount} ordem(ns) bancária(s) ({formatBRL(sixMonthHistory.row.unmappedCompetenciaValue)}) sem competência vinculada não foram alocadas em mês específico.
+                  </span>
+                </div>
+              )}
+
+              {/* Cards de Meta e Resumo */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                <div className="bg-white border border-slate-200 rounded-2xl p-4 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10px] font-bold uppercase text-slate-500">Meta Mensal</span>
+                    {userIsAdmin && !isEditingMetaInline && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const r = sixMonthHistory.row;
+                          setEditMetaSemMeta(r.metaMensal === null || r.metaMensal <= 0);
+                          setEditMetaVal(r.metaMensal ? r.metaMensal.toFixed(2).replace('.', ',') : '');
+                          setEditMetaGrupo(
+                            r.grupoGerencial !== 'Sem grupo definido'
+                              ? r.grupoGerencial
+                              : 'Outros fornecedores'
+                          );
+                          setEditMetaOrigem(
+                            r.origemValor && r.origemValor !== 'Sem meta'
+                              ? r.origemValor
+                              : 'Média gerencial (editada)'
+                          );
+                          setIsEditingMetaInline(true);
+                        }}
+                        className="text-[11px] font-bold text-emerald-700 hover:text-emerald-900 inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <Edit3 className="w-3 h-3" /> Editar
+                      </button>
+                    )}
+                  </div>
+                  <div className="text-lg font-black text-slate-900">
+                    {sixMonthHistory.row.metaMensal !== null && sixMonthHistory.row.metaMensal > 0
+                      ? formatBRL(sixMonthHistory.row.metaMensal)
+                      : 'Sem meta'}
+                  </div>
+                  <div className="text-[11px] text-slate-500">
+                    Origem: <strong className="text-slate-700">{sixMonthHistory.row.origemValor}</strong>
+                  </div>
+                  <div className="text-[11px] text-slate-500 truncate" title={sixMonthHistory.row.grupoGerencial}>
+                    Grupo: <strong className="text-slate-700">{sixMonthHistory.row.grupoGerencial}</strong>
+                  </div>
+                  <div className="flex flex-wrap gap-1 pt-0.5">
+                    {sixMonthHistory.row.isAutoCalculatedMeta && (
+                      <span className="px-1.5 py-0.5 bg-emerald-100 text-emerald-800 text-[10px] font-bold rounded">
+                        calculada (OBs confirmadas)
+                      </span>
+                    )}
+                    {sixMonthHistory.row.vinculoPorNome && (
+                      <span className="px-1.5 py-0.5 bg-blue-100 text-blue-800 text-[10px] font-bold rounded">
+                        vínculo por nome
+                      </span>
+                    )}
+                    {sixMonthHistory.row.isManualOverride && (
+                      <span className="px-1.5 py-0.5 bg-indigo-100 text-indigo-800 text-[10px] font-bold rounded">
+                        editada manualmente
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="bg-emerald-50/70 border border-emerald-200 rounded-2xl p-4 space-y-1">
+                  <span className="text-[10px] font-bold uppercase text-emerald-800">
+                    Mês Atual ({sixMonthHistory.months[5]?.shortLabel})
+                  </span>
+                  <div className="text-lg font-black text-emerald-950">
+                    {formatBRL(sixMonthHistory.row.valorMesAtual)}
+                  </div>
+                  <div className="text-[11px] text-emerald-700">
+                    {historyPaymentBasis === 'pago_confirmado'
+                      ? 'OBs confirmadas (PPs + OBs)'
+                      : 'Todas as OBs emitidas (Conf. + AO)'}
+                  </div>
+                </div>
+
+                <div className="bg-amber-50/70 border border-amber-200 rounded-2xl p-4 space-y-1.5">
+                  <span className="text-[10px] font-bold uppercase text-amber-800">
+                    Falta para a Meta ({sixMonthHistory.months[5]?.shortLabel})
+                  </span>
+                  <div className="text-lg font-black text-amber-950">
+                    {sixMonthHistory.row.faltaMeta !== null
+                      ? sixMonthHistory.row.faltaMeta === 0
+                        ? 'Meta Atingida!'
+                        : formatBRL(sixMonthHistory.row.faltaMeta)
+                      : 'Sem meta'}
+                  </div>
+                  {sixMonthHistory.row.percentualAtingido !== null && (
+                    <div className="space-y-1">
+                      <div className="w-full h-2 bg-slate-200 rounded-full overflow-hidden">
+                        <div
+                          className={`h-full rounded-full ${
+                            sixMonthHistory.row.statusMeta === 'green'
+                              ? 'bg-emerald-500'
+                              : sixMonthHistory.row.statusMeta === 'yellow'
+                              ? 'bg-amber-500'
+                              : 'bg-rose-500'
+                          }`}
+                          style={{ width: `${Math.min(100, Math.max(0, sixMonthHistory.row.percentualAtingido))}%` }}
+                        />
+                      </div>
+                      <span className="text-[11px] font-bold text-slate-700 block">
+                        {sixMonthHistory.row.percentualAtingido.toFixed(1).replace('.', ',')}% atingido
+                      </span>
+                    </div>
+                  )}
+                </div>
+
+                <div className="bg-slate-50 border border-slate-200 rounded-2xl p-4 space-y-1">
+                  <span className="text-[10px] font-bold uppercase text-slate-500">
+                    Média Mensal ({sixMonthHistory.row.mediaBaseMesesCount || 0}m)
+                  </span>
+                  <div className="text-lg font-black text-slate-900">
+                    {formatBRL(sixMonthHistory.row.media6Meses)}
+                  </div>
+                  <div className="text-[11px] text-slate-500">
+                    Total 6m: <strong className="text-slate-700">{formatBRL(sixMonthHistory.row.total6Meses)}</strong>
+                  </div>
+                </div>
+              </div>
+
+              {/* Edição rápida de meta (Admin) */}
+              {isEditingMetaInline && userIsAdmin && (
+                <div className="bg-emerald-50/60 border-2 border-emerald-300 rounded-2xl p-4 space-y-3 text-xs">
+                  <div className="font-black text-slate-900">Editar Meta Mensal deste Fornecedor</div>
+                  <label className="flex items-center gap-2 font-semibold text-slate-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={editMetaSemMeta}
+                      onChange={(e) => setEditMetaSemMeta(e.target.checked)}
+                      className="rounded border-slate-300 text-emerald-600"
+                    />
+                    <span>Marcar como &ldquo;Sem meta&rdquo;</span>
+                  </label>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    {!editMetaSemMeta && (
+                      <div>
+                        <label className="block font-bold text-slate-700 mb-1">Meta Mensal (R$)</label>
+                        <input
+                          type="text"
+                          value={editMetaVal}
+                          onChange={(e) => setEditMetaVal(e.target.value)}
+                          placeholder="Ex.: 120000,00"
+                          className="w-full px-3 py-1.5 bg-white border border-slate-300 rounded-xl font-bold text-slate-900"
+                        />
+                      </div>
+                    )}
+                    <div>
+                      <label className="block font-bold text-slate-700 mb-1">Grupo Gerencial</label>
+                      <select
+                        value={editMetaGrupo}
+                        onChange={(e) => setEditMetaGrupo(e.target.value)}
+                        className="w-full px-3 py-1.5 bg-white border border-slate-300 rounded-xl font-medium text-slate-900"
+                      >
+                        {GRUPOS_GERENCIAIS.map((g) => (
+                          <option key={g} value={g}>
+                            {g}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    {!editMetaSemMeta && (
+                      <div>
+                        <label className="block font-bold text-slate-700 mb-1">Origem do Valor</label>
+                        <select
+                          value={editMetaOrigem}
+                          onChange={(e) => setEditMetaOrigem(e.target.value)}
+                          className="w-full px-3 py-1.5 bg-white border border-slate-300 rounded-xl font-medium text-slate-900"
+                        >
+                          {ORIGENS_VALOR_OPCOES.map((o) => (
+                            <option key={o} value={o}>
+                              {o}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+                  </div>
+                  <div className="flex justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setIsEditingMetaInline(false)}
+                      className="px-3 py-1.5 bg-white border border-slate-300 text-slate-700 font-bold rounded-xl cursor-pointer"
+                    >
+                      Cancelar
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const parsed = editMetaSemMeta ? null : parseCurrencyValue(editMetaVal);
+                        const saved = upsertManualMetaForSupplier({
+                          empresa: supplier.name,
+                          cnpj: supplier.cnpj,
+                          metaMensal: parsed && parsed > 0 ? parsed : null,
+                          grupoGerencial: editMetaGrupo,
+                          origemValor: editMetaSemMeta ? 'Sem referência mensal' : editMetaOrigem,
+                        });
+                        setMetasStore(saved);
+                        setIsEditingMetaInline(false);
+                      }}
+                      className="px-4 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white font-bold rounded-xl inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <Check className="w-3.5 h-3.5" /> Salvar
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Tabela dos Últimos 6 Meses */}
+              <div className="border border-slate-200 rounded-2xl overflow-hidden">
+                <table className="w-full text-left text-xs border-collapse">
+                  <thead className="bg-slate-100 text-slate-700 font-extrabold uppercase text-[10px] border-b border-slate-200">
+                    <tr>
+                      <th className="py-3 px-4">Mês de Referência</th>
+                      <th className="py-3 px-4 text-right">
+                        {historyPaymentBasis === 'enviado' ? 'Valor Enviado (OBs)' : 'Valor Pago (Banco)'}
+                      </th>
+                      <th className="py-3 px-4 text-right">Meta Mensal</th>
+                      <th className="py-3 px-4 text-right">Falta p/ Meta</th>
+                      <th className="py-3 px-4 min-w-[160px]">Atingimento</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {sixMonthHistory.months.map((m) => {
+                      const val = sixMonthHistory.row.valoresPorMes[m.key] ?? 0;
+                      const meta = sixMonthHistory.row.metaMensal;
+                      const falta = meta && meta > 0 ? Math.max(0, meta - val) : null;
+                      const pct = meta && meta > 0 ? (val / meta) * 100 : null;
+                      const barCls =
+                        pct === null
+                          ? 'bg-slate-300'
+                          : pct >= 100
+                          ? 'bg-emerald-500'
+                          : pct >= 50
+                          ? 'bg-amber-500'
+                          : 'bg-rose-500';
+                      return (
+                        <tr
+                          key={m.key}
+                          className={m.isCurrentMonth ? 'bg-emerald-50/50 font-semibold' : 'hover:bg-slate-50'}
+                        >
+                          <td className="py-3 px-4 text-slate-900">
+                            <span className="font-bold">{m.fullLabel}</span>
+                            {m.isCurrentMonth && (
+                              <span className="ml-2 px-1.5 py-0.5 text-[10px] font-bold bg-emerald-100 text-emerald-800 rounded">
+                                Mês atual
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-3 px-4 text-right font-mono font-bold text-slate-900">
+                            {formatBRL(val)}
+                          </td>
+                          <td className="py-3 px-4 text-right font-mono text-slate-600">
+                            {meta && meta > 0 ? formatBRL(meta) : 'Sem meta'}
+                          </td>
+                          <td className="py-3 px-4 text-right font-mono font-bold text-slate-800">
+                            {falta !== null ? (falta === 0 ? 'Atingida' : formatBRL(falta)) : '—'}
+                          </td>
+                          <td className="py-3 px-4">
+                            {pct !== null ? (
+                              <div className="flex items-center gap-2">
+                                <div className="flex-1 h-2 bg-slate-200 rounded-full overflow-hidden">
+                                  <div
+                                    className={`h-full rounded-full ${barCls}`}
+                                    style={{ width: `${Math.min(100, Math.max(0, pct))}%` }}
+                                  />
+                                </div>
+                                <span className="font-mono font-bold text-[11px] text-slate-700 w-12 text-right">
+                                  {pct.toFixed(0)}%
+                                </span>
+                              </div>
+                            ) : (
+                              <span className="text-slate-400">Sem meta</span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                  <tfoot>
+                    <tr className="bg-slate-100 border-t-2 border-slate-300 font-black text-slate-900">
+                      <td className="py-3 px-4">Total / Média nos 6 Meses</td>
+                      <td className="py-3 px-4 text-right font-mono">
+                        {formatBRL(sixMonthHistory.row.total6Meses)}
+                      </td>
+                      <td colSpan={3} className="py-3 px-4 text-right text-slate-700">
+                        Média mensal (6m): <span className="font-mono text-emerald-900">{formatBRL(sixMonthHistory.row.media6Meses)}</span>
+                      </td>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {/* ABA 3: FICHA COMPLETA (DOSSIÊ UNIFICADO DO FORNECEDOR) */}
+          {activeModalTab === 'ficha' && dossier && (
+            <div className="space-y-4">
+              {/* Resumo no Topo */}
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 text-xs">
+                <div className="bg-slate-900 text-white rounded-xl p-3">
+                  <div className="text-[10px] font-bold uppercase text-slate-400">Despesas Unificadas</div>
+                  <div className="text-base font-black text-emerald-400">{dossier.totalRegistros}</div>
+                  <div className="text-[10px] text-slate-300 font-mono">{formatBRL(dossier.valorTotal)}</div>
+                </div>
+                <div className="bg-indigo-50 border border-indigo-200 rounded-xl p-3">
+                  <div className="text-[10px] font-bold uppercase text-indigo-800">Processos SEI</div>
+                  <div className="text-base font-black text-indigo-950">{dossier.processosDistintosCount}</div>
+                  <div className="text-[10px] text-indigo-700">distinto(s)</div>
+                </div>
+                <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-3">
+                  <div className="text-[10px] font-bold uppercase text-emerald-800">Competências</div>
+                  <div className="text-base font-black text-emerald-950">{dossier.competenciasEnvolvidas.length}</div>
+                  <div className="text-[10px] text-emerald-700 truncate" title={dossier.competenciasEnvolvidas.join(', ')}>
+                    {dossier.competenciasEnvolvidas.slice(0, 3).join(', ') || 'Não informadas'}
+                  </div>
+                </div>
+                <div className="bg-blue-50 border border-blue-200 rounded-xl p-3">
+                  <div className="text-[10px] font-bold uppercase text-blue-800">Com CE / Sem CE</div>
+                  <div className="text-base font-black text-blue-950">
+                    {dossier.comCeCount} <span className="text-xs font-semibold text-blue-600">/ {dossier.semCeCount}</span>
+                  </div>
+                  <div className="text-[10px] text-blue-700">Despesa Certificada</div>
+                </div>
+                <div className="bg-amber-50 border border-amber-200 rounded-xl p-3">
+                  <div className="text-[10px] font-bold uppercase text-amber-800">Sem NL</div>
+                  <div className="text-base font-black text-amber-950">{dossier.semNlCount}</div>
+                  <div className="text-[10px] text-amber-700">registro(s) sem NL</div>
+                </div>
+                <div className="bg-sky-50 border border-sky-200 rounded-xl p-3">
+                  <div className="text-[10px] font-bold uppercase text-sky-800">Vínculo por Nome</div>
+                  <div className="text-base font-black text-sky-950">{dossier.vinculoPorNomeCount}</div>
+                  <div className="text-[10px] text-sky-700">sem CNPJ na origem</div>
+                </div>
+              </div>
+
+              {/* Barra de Filtros, Agrupamento e Exportação */}
+              <div className="bg-slate-50 border border-slate-200 rounded-2xl p-3.5 space-y-3 text-xs">
+                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
+                  <div className="relative flex-1 max-w-md">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={dossierSearch}
+                      onChange={(e) => setDossierSearch(e.target.value)}
+                      placeholder="Buscar NL, PP, OB, Processo SEI, CE, NF, Empenho..."
+                      className="w-full pl-8 pr-3 py-1.5 bg-white border border-slate-300 rounded-xl text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                    />
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="inline-flex items-center bg-white border border-slate-300 rounded-xl p-0.5 gap-0.5">
+                      <span className="px-2 text-[10px] font-bold uppercase text-slate-500 flex items-center gap-1">
+                        <Layers className="w-3 h-3" /> Agrupar:
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setDossierGroupBy('none')}
+                        className={`px-2.5 py-1 rounded-lg font-bold transition cursor-pointer ${
+                          dossierGroupBy === 'none'
+                            ? 'bg-slate-900 text-white'
+                            : 'text-slate-600 hover:bg-slate-100'
+                        }`}
+                      >
+                        Nenhum
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setDossierGroupBy('ce')}
+                        className={`px-2.5 py-1 rounded-lg font-bold transition cursor-pointer ${
+                          dossierGroupBy === 'ce'
+                            ? 'bg-blue-700 text-white'
+                            : 'text-slate-600 hover:bg-slate-100'
+                        }`}
+                      >
+                        Por CE
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setDossierGroupBy('processo')}
+                        className={`px-2.5 py-1 rounded-lg font-bold transition cursor-pointer ${
+                          dossierGroupBy === 'processo'
+                            ? 'bg-indigo-700 text-white'
+                            : 'text-slate-600 hover:bg-slate-100'
+                        }`}
+                      >
+                        Por Processo SEI
+                      </button>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => exportDossierToExcel(dossier, filteredDossierItems)}
+                      className="px-3 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white font-bold rounded-xl inline-flex items-center gap-1.5 cursor-pointer transition"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>Exportar Ficha (Excel)</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {dossierFilterOptions.competencias.length > 0 && (
+                    <select
+                      value={dossierFilterComp}
+                      onChange={(e) => setDossierFilterComp(e.target.value)}
+                      className="bg-white border border-slate-300 rounded-lg px-2.5 py-1 text-xs font-semibold text-slate-700 cursor-pointer"
+                    >
+                      <option value="all">Todas as Competências</option>
+                      {dossierFilterOptions.competencias.map((c) => (
+                        <option key={c} value={c}>
+                          {c}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+
+                  {dossierFilterOptions.processos.length > 0 && (
+                    <select
+                      value={dossierFilterProc}
+                      onChange={(e) => setDossierFilterProc(e.target.value)}
+                      className="bg-white border border-slate-300 rounded-lg px-2.5 py-1 text-xs font-semibold text-slate-700 max-w-[230px] cursor-pointer"
+                    >
+                      <option value="all">Todos os Processos SEI</option>
+                      {dossierFilterOptions.processos.map((p) => (
+                        <option key={p} value={p}>
+                          {p}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+
+                  {dossierFilterOptions.ces.length > 0 && (
+                    <select
+                      value={dossierFilterCe}
+                      onChange={(e) => setDossierFilterCe(e.target.value)}
+                      className="bg-white border border-slate-300 rounded-lg px-2.5 py-1 text-xs font-semibold text-slate-700 cursor-pointer"
+                    >
+                      <option value="all">Todas as CEs</option>
+                      {dossierFilterOptions.ces.map((ce) => (
+                        <option key={ce} value={ce}>
+                          {ce}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+
+                  {dossierFilterOptions.statuses.length > 0 && (
+                    <select
+                      value={dossierFilterStatus}
+                      onChange={(e) => setDossierFilterStatus(e.target.value)}
+                      className="bg-white border border-slate-300 rounded-lg px-2.5 py-1 text-xs font-semibold text-slate-700 cursor-pointer"
+                    >
+                      <option value="all">Todos os Status</option>
+                      {dossierFilterOptions.statuses.map((st) => (
+                        <option key={st} value={st}>
+                          {st}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+
+                  {(dossierSearch ||
+                    dossierFilterComp !== 'all' ||
+                    dossierFilterProc !== 'all' ||
+                    dossierFilterCe !== 'all' ||
+                    dossierFilterStatus !== 'all') && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDossierSearch('');
+                        setDossierFilterComp('all');
+                        setDossierFilterProc('all');
+                        setDossierFilterCe('all');
+                        setDossierFilterStatus('all');
+                      }}
+                      className="text-xs font-bold text-rose-700 hover:underline cursor-pointer"
+                    >
+                      Limpar filtros
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Tabela da Ficha Completa (com ocultação automática de colunas vazias) */}
+              {(() => {
+                const renderItemRow = (item: SupplierDossierItem) => (
+                  <tr key={item.id} className="hover:bg-slate-50/90 transition-colors">
+                    <td className="py-2.5 px-3 border-r border-slate-100">
+                      <div className="flex flex-wrap items-center gap-1">
+                        {item.nlNumero && (
+                          <span className="px-1.5 py-0.5 bg-slate-100 text-slate-900 border border-slate-200 rounded font-mono text-[11px] font-bold">
+                            {item.nlNumero}
+                          </span>
+                        )}
+                        {item.ppNumero && (
+                          <span className="px-1.5 py-0.5 bg-emerald-50 text-emerald-900 border border-emerald-200 rounded font-mono text-[11px] font-bold">
+                            PP: {item.ppNumero}
+                          </span>
+                        )}
+                        {item.obNumero && (
+                          <span className="px-1.5 py-0.5 bg-teal-50 text-teal-900 border border-teal-200 rounded font-mono text-[11px] font-bold">
+                            OB: {item.obNumero}
+                          </span>
+                        )}
+                        {item.semNl && (
+                          <span className="px-1.5 py-0.5 bg-amber-100 text-amber-900 border border-amber-300 rounded text-[10px] font-bold">
+                            sem NL
+                          </span>
+                        )}
+                        {item.vinculoPorNome && (
+                          <span className="px-1.5 py-0.5 bg-sky-100 text-sky-900 border border-sky-200 rounded text-[10px] font-bold">
+                            vínculo por nome
+                          </span>
+                        )}
+                      </div>
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono font-bold text-slate-900 border-r border-slate-100 whitespace-nowrap">
+                      {formatBRL(item.valor)}
+                    </td>
+                    {visibleDossierCols.dataAceite && (
+                      <td className="py-2.5 px-2.5 text-center font-mono text-[11px] text-slate-600 border-r border-slate-100 whitespace-nowrap">
+                        {item.dataAceite || '—'}
+                      </td>
+                    )}
+                    {visibleDossierCols.dataVencimento && (
+                      <td className="py-2.5 px-2.5 text-center font-mono text-[11px] text-slate-600 border-r border-slate-100 whitespace-nowrap">
+                        {item.dataVencimento || '—'}
+                      </td>
+                    )}
+                    {visibleDossierCols.dataPagamento && (
+                      <td className="py-2.5 px-2.5 text-center font-mono text-[11px] text-slate-600 border-r border-slate-100 whitespace-nowrap">
+                        {item.dataPagamento || '—'}
+                      </td>
+                    )}
+                    {visibleDossierCols.competencia && (
+                      <td className="py-2.5 px-2.5 text-center text-[11px] font-bold text-emerald-800 border-r border-slate-100 whitespace-nowrap">
+                        {item.competenciaLabel || '—'}
+                      </td>
+                    )}
+                    {visibleDossierCols.processoSei && (
+                      <td className="py-2.5 px-2.5 font-mono text-[11px] text-indigo-900 border-r border-slate-100 whitespace-nowrap">
+                        {item.processoSei || '—'}
+                      </td>
+                    )}
+                    {visibleDossierCols.idJustificativa && (
+                      <td className="py-2.5 px-2.5 font-mono text-[11px] text-slate-700 border-r border-slate-100 whitespace-nowrap">
+                        {item.idJustificativa || '—'}
+                      </td>
+                    )}
+                    {visibleDossierCols.ce && (
+                      <td className="py-2.5 px-2.5 font-mono text-[11px] font-bold text-blue-900 border-r border-slate-100 whitespace-nowrap">
+                        {item.despesaCertificada || '—'}
+                      </td>
+                    )}
+                    {visibleDossierCols.nf && (
+                      <td className="py-2.5 px-2.5 text-[11px] text-slate-700 border-r border-slate-100 min-w-[130px]">
+                        {item.nfs.length > 0 ? (
+                          <div className="flex flex-wrap gap-1">
+                            {item.nfs.map((nf) => (
+                              <span
+                                key={nf}
+                                className="px-1.5 py-0.5 bg-slate-100 border border-slate-200 rounded font-mono text-[10px] font-bold text-slate-800"
+                              >
+                                NF {nf}
+                              </span>
+                            ))}
+                          </div>
+                        ) : (
+                          '—'
+                        )}
+                      </td>
+                    )}
+                    {visibleDossierCols.notaEmpenho && (
+                      <td className="py-2.5 px-2.5 font-mono text-[11px] text-slate-700 border-r border-slate-100 whitespace-nowrap">
+                        {item.notaEmpenho || '—'}
+                      </td>
+                    )}
+                    {visibleDossierCols.fonteRecurso && (
+                      <td className="py-2.5 px-2.5 text-center font-mono text-[11px] font-bold text-slate-700 border-r border-slate-100 whitespace-nowrap">
+                        {item.fonteRecurso || '—'}
+                      </td>
+                    )}
+                    {visibleDossierCols.categorizacao && (
+                      <td className="py-2.5 px-2.5 text-[11px] text-slate-700 border-r border-slate-100 max-w-[180px] truncate" title={item.categorizacao}>
+                        {item.categorizacao || '—'}
+                      </td>
+                    )}
+                    <td className="py-2.5 px-2.5 border-r border-slate-100 whitespace-nowrap">
+                      <span className={`inline-block px-2 py-0.5 rounded-md text-[10px] font-bold border ${getStatusBadgeStyle(item.status)}`}>
+                        {item.status || '—'}
+                      </span>
+                    </td>
+                    <td className="py-2.5 px-2.5 border-r border-slate-100 max-w-[200px]">
+                      <div className="flex flex-col gap-0.5">
+                        {item.origens.map((orig, oIdx) => (
+                          <span
+                            key={oIdx}
+                            className="text-[10px] font-semibold text-slate-600 truncate"
+                            title={orig}
+                          >
+                            • {orig}
+                          </span>
+                        ))}
+                      </div>
+                    </td>
+                    <td className="py-2.5 px-2.5 text-center whitespace-nowrap">
+                      <button
+                        type="button"
+                        onClick={() => setRawInspectionItem(item)}
+                        className="px-2 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-[10px] rounded-lg inline-flex items-center gap-1 cursor-pointer transition"
+                        title="Inspecionar todas as colunas brutas das planilhas de origem"
+                      >
+                        <Code2 className="w-3 h-3" />
+                        <span>Bruto</span>
+                      </button>
+                    </td>
+                  </tr>
+                );
+
+                const totalVisibleColsCount =
+                  5 +
+                  Object.values(visibleDossierCols).filter(Boolean).length;
+
+                return (
+                  <div className="border border-slate-200 rounded-2xl overflow-hidden">
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left border-collapse text-xs">
+                        <thead>
+                          <tr className="bg-slate-100/90 text-slate-700 font-extrabold uppercase tracking-wider border-b border-slate-200 text-[10px]">
+                            <th className="py-3 px-3 min-w-[175px]">Documento (NL / PP / OB)</th>
+                            <th className="py-3 px-3 text-right whitespace-nowrap">Valor</th>
+                            {visibleDossierCols.dataAceite && <th className="py-3 px-2.5 text-center whitespace-nowrap">Data Aceite</th>}
+                            {visibleDossierCols.dataVencimento && <th className="py-3 px-2.5 text-center whitespace-nowrap">Data Venc.</th>}
+                            {visibleDossierCols.dataPagamento && <th className="py-3 px-2.5 text-center whitespace-nowrap">Data Pagto.</th>}
+                            {visibleDossierCols.competencia && <th className="py-3 px-2.5 text-center whitespace-nowrap">Competência</th>}
+                            {visibleDossierCols.processoSei && <th className="py-3 px-2.5 whitespace-nowrap">Processo SEI</th>}
+                            {visibleDossierCols.idJustificativa && <th className="py-3 px-2.5 whitespace-nowrap">id. Justificativa</th>}
+                            {visibleDossierCols.ce && <th className="py-3 px-2.5 whitespace-nowrap">CE</th>}
+                            {visibleDossierCols.nf && <th className="py-3 px-2.5 whitespace-nowrap">NF</th>}
+                            {visibleDossierCols.notaEmpenho && <th className="py-3 px-2.5 whitespace-nowrap">Empenho</th>}
+                            {visibleDossierCols.fonteRecurso && <th className="py-3 px-2.5 text-center whitespace-nowrap">Fonte</th>}
+                            {visibleDossierCols.categorizacao && <th className="py-3 px-2.5 whitespace-nowrap">Categorização</th>}
+                            <th className="py-3 px-2.5 whitespace-nowrap">Status</th>
+                            <th className="py-3 px-2.5 whitespace-nowrap">Origem dos Dados</th>
+                            <th className="py-3 px-2.5 text-center whitespace-nowrap">Dados Brutos</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {filteredDossierItems.length === 0 ? (
+                            <tr>
+                              <td colSpan={totalVisibleColsCount} className="py-10 text-center text-slate-400 italic">
+                                Nenhum registro encontrado na ficha completa com os filtros aplicados.
+                              </td>
+                            </tr>
+                          ) : groupedDossier ? (
+                            groupedDossier.map((grp) => (
+                              <React.Fragment key={grp.groupKey}>
+                                <tr className="bg-slate-800 text-white font-bold">
+                                  <td colSpan={totalVisibleColsCount} className="py-2 px-3">
+                                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                                      <div className="flex items-center gap-2">
+                                        <span className="px-2 py-0.5 bg-emerald-600/30 text-emerald-300 border border-emerald-500/40 rounded font-mono text-[11px]">
+                                          {dossierGroupBy === 'ce' ? 'CE' : 'SEI'}
+                                        </span>
+                                        <span className="font-mono">{grp.groupLabel}</span>
+                                        <span className="text-[11px] text-slate-300 font-normal">
+                                          ({grp.itemsCount} {grp.itemsCount === 1 ? 'despesa' : 'despesas'})
+                                        </span>
+                                      </div>
+                                      <span className="font-mono font-black text-emerald-300">
+                                        Total do Grupo: {formatBRL(grp.totalValue)}
+                                      </span>
+                                    </div>
+                                  </td>
+                                </tr>
+                                {grp.items.map((it) => renderItemRow(it))}
+                              </React.Fragment>
+                            ))
+                          ) : (
+                            filteredDossierItems.map((it) => renderItemRow(it))
+                          )}
+                        </tbody>
+                        {filteredDossierItems.length > 0 && (
+                          <tfoot>
+                            <tr className="bg-slate-100 border-t-2 border-slate-300 font-black text-slate-900">
+                              <td className="py-3 px-3 uppercase text-[11px]">
+                                Total ({filteredDossierItems.length} registro(s)):
+                              </td>
+                              <td className="py-3 px-3 text-right font-mono text-emerald-900 whitespace-nowrap">
+                                {formatBRL(
+                                  filteredDossierItems.reduce((acc, i) => acc + (i.valor || 0), 0)
+                                )}
+                              </td>
+                              <td colSpan={totalVisibleColsCount - 2} />
+                            </tr>
+                          </tfoot>
+                        )}
+                      </table>
+                    </div>
+                  </div>
+                );
+              })()}
+            </div>
+          )}
         </div>
 
         {/* Modal Footer */}
         <div className="bg-slate-50 px-6 py-4 border-t border-slate-200 flex items-center justify-between gap-3 shrink-0">
           <span className="text-[11px] text-slate-500 font-medium">
-            Recorte ativo: <strong className="text-slate-700">{activePeriodSelection.label}</strong>
+            {activeModalTab === 'extrato' && (
+              <>
+                Recorte ativo: <strong className="text-slate-700">{activePeriodSelection.label}</strong>
+              </>
+            )}
+            {activeModalTab === 'historico' && sixMonthHistory && (
+              <>
+                Janela: <strong className="text-slate-700">{sixMonthHistory.months[0]?.shortLabel} a {sixMonthHistory.months[5]?.shortLabel}</strong>
+              </>
+            )}
+            {activeModalTab === 'ficha' && dossier && (
+              <>
+                Dossiê unificado: <strong className="text-slate-700">{dossier.totalRegistros} despesa(s) • {dossier.processosDistintosCount} processo(s) SEI</strong>
+              </>
+            )}
           </span>
           <button
             type="button"
@@ -826,6 +1831,79 @@ export const ExtratoAuditoriaEmpresaModal: React.FC<ExtratoAuditoriaEmpresaModal
           </button>
         </div>
       </div>
+
+      {/* Modal Secundário: Ver Dados Brutos de uma Despesa */}
+      {rawInspectionItem && (
+        <div
+          className="fixed inset-0 z-[60] bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setRawInspectionItem(null)}
+        >
+          <div
+            className="bg-white rounded-2xl max-w-3xl w-full max-h-[85vh] shadow-2xl border border-slate-200 overflow-hidden flex flex-col"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="p-4 bg-slate-900 text-white flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="text-[10px] font-bold uppercase text-emerald-400">
+                  Dados Brutos das Planilhas de Origem
+                </div>
+                <h4 className="text-sm font-black truncate">
+                  {rawInspectionItem.documentoPrincipal} — {formatBRL(rawInspectionItem.valor)}
+                </h4>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRawInspectionItem(null)}
+                className="p-1.5 text-slate-400 hover:text-white rounded-lg cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 overflow-y-auto space-y-4 text-xs">
+              {rawInspectionItem.rawSources.map((src, sIdx) => (
+                <div key={sIdx} className="border border-slate-200 rounded-xl overflow-hidden">
+                  <div className="bg-slate-100 px-3.5 py-2 border-b border-slate-200 flex items-center justify-between gap-2">
+                    <span className="font-black text-slate-800">{src.origem}</span>
+                    <span className="text-[11px] font-mono text-slate-500 truncate">
+                      {src.fileName}
+                    </span>
+                  </div>
+                  <div className="divide-y divide-slate-100">
+                    {Object.entries(src.rawData || {}).map(([col, val]) => {
+                      const strVal =
+                        val === null || val === undefined
+                          ? ''
+                          : typeof val === 'object'
+                          ? JSON.stringify(val)
+                          : String(val);
+                      if (!strVal.trim()) return null;
+                      return (
+                        <div key={col} className="grid grid-cols-1 sm:grid-cols-3 gap-2 px-3.5 py-2">
+                          <div className="font-bold text-slate-600 break-words">{col}</div>
+                          <div className="sm:col-span-2 font-mono text-slate-900 break-words">
+                            {strVal}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <div className="p-3.5 bg-slate-50 border-t border-slate-200 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setRawInspectionItem(null)}
+                className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-white font-bold text-xs rounded-xl cursor-pointer"
+              >
+                Fechar Dados Brutos
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
