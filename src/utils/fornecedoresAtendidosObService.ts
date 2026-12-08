@@ -1,6 +1,3 @@
-import * as XLSX from 'xlsx';
-import jsPDF from 'jspdf';
-import autoTable from 'jspdf-autotable';
 import { DashboardMetrics, FileData } from '../types';
 import {
   formatBRL,
@@ -8,8 +5,6 @@ import {
   parseFavorecidoField,
   resolveEffectiveFavorecidoCol,
   isSituacaoAO,
-  isSituacaoConclusivaPagamento,
-  isSituacaoRejeitadaOuCancelada,
 } from './excelParser';
 import {
   OrdemBancariaItem,
@@ -20,12 +15,13 @@ import {
 } from './ordemBancariaParser';
 import {
   isSituacaoConfirmadaBanco,
-  isSituacaoRejeitada,
   isSituacaoRejeitadaBanco,
   isSituacaoAOOuVazia,
   isSituacaoNaoPaga,
 } from './toastAlertService';
-import { SITUACAO_SIGLAS } from './liberacaoParser';
+import { classifySituacaoSigef, contaComoPago } from './situacoesSigef';
+import { selectAuthoritativeBasePps, isManualPpsXlsx } from './sourceDateUtils';
+import { loadXlsx, loadJsPdf } from './lazyLibs';
 import { extractSigefSituacaoSigla } from './sigefUtils';
 
 export type ObStatusCategoria = 'confirmada' | 'pendente' | 'rejeitada';
@@ -127,46 +123,35 @@ function classifySituacao(rawSit: string): {
   label: string;
   isTerminal: boolean;
 } {
-  const sigla = (rawSit || '').trim().toUpperCase();
-  if (!sigla) {
+  const cls = classifySituacaoSigef(rawSit, 'PP');
+  if (!cls.sigla) {
     return {
       categoria: 'pendente',
       sigla: '',
-      label: 'Pendente (Sem situação)',
+      label: 'Sem situação',
       isTerminal: false,
     };
   }
-
-  const conf = isSituacaoConfirmadaBanco(sigla);
-  if (conf.isMatch || isSituacaoConclusivaPagamento(sigla)) {
-    const desc = SITUACAO_SIGLAS[sigla] || SITUACAO_SIGLAS[conf.normalized] || 'Confirmada no Banco';
-    const label = sigla.length <= 6 && desc !== sigla ? `${sigla} - ${desc}` : sigla;
+  if (contaComoPago(cls)) {
     return {
       categoria: 'confirmada',
-      sigla,
-      label,
+      sigla: cls.sigla,
+      label: cls.descricao,
       isTerminal: true,
     };
   }
-
-  const rej = isSituacaoRejeitadaBanco(sigla);
-  if (rej.isMatch || isSituacaoRejeitada(sigla) || isSituacaoRejeitadaOuCancelada(sigla)) {
-    const desc = SITUACAO_SIGLAS[sigla] || SITUACAO_SIGLAS[rej.normalized] || 'Rejeitada / Cancelada';
-    const label = sigla.length <= 6 && desc !== sigla ? `${sigla} - ${desc}` : sigla;
+  if (cls.grupo === 'problema_banco' || cls.grupo === 'encerrada') {
     return {
       categoria: 'rejeitada',
-      sigla,
-      label,
+      sigla: cls.sigla,
+      label: cls.descricao,
       isTerminal: true,
     };
   }
-
-  const desc = SITUACAO_SIGLAS[sigla];
-  const label = desc && desc !== sigla ? `${sigla} - ${desc}` : sigla;
   return {
     categoria: 'pendente',
-    sigla,
-    label,
+    sigla: cls.sigla,
+    label: cls.descricao,
     isTerminal: false,
   };
 }
@@ -358,8 +343,19 @@ export function buildPanelOBStatusIndex(
     }
   };
 
+  // Respeita a Base de PPs mais recente como única fonte de verdade e ignora PPs.xlsx manual
+  const { latestFile: authoritativeBasePps, olderFiles: olderBasePps } = selectAuthoritativeBasePps(files || []);
+  const olderBaseIds = new Set(olderBasePps.map((f) => f.id));
+  const activeFiles = (files || []).filter(
+    (f) =>
+      !f.isIgnoredManualFile &&
+      !isManualPpsXlsx(f.fileName) &&
+      !olderBaseIds.has(f.id) &&
+      (f.stage !== 'base_pps' || !authoritativeBasePps || f.id === authoritativeBasePps.id)
+  );
+
   // Ordena relatórios cronologicamente (do mais antigo para o mais recente) para garantir precedência exata da última situação
-  const sortedFiles = [...(files || [])].sort((a, b) => {
+  const sortedFiles = [...activeFiles].sort((a, b) => {
     const ra = extractRelatorioTimestampRank(a.fileName);
     const rb = extractRelatorioTimestampRank(b.fileName);
     if (ra !== rb) return ra - rb;
@@ -502,6 +498,7 @@ export function buildPanelOBStatusIndex(
       const obCode = extractCanonicalObCode(item.ob);
       if (!obCode) return;
       const dateInfo = formatDateBrFromRaw(item.dataReferencia || item.dataIso);
+      // A planilha de OBs é apenas complementar (data, fonte, PP) — nunca decide situação
       upsert({
         ob: obCode,
         obClean: cleanDocKey(obCode),
@@ -512,9 +509,9 @@ export function buildPanelOBStatusIndex(
         data: dateInfo.data,
         dataIso: item.dataIso || dateInfo.dataIso,
         fonteRecurso: isValidFonteRecursoCode(item.fonteRecurso) ? item.fonteRecurso.toUpperCase() : '',
-        situacaoSigla: item.isFonteProviderOnly ? '' : (item.situacao || '').trim().toUpperCase(),
+        situacaoSigla: '',
         origem: 'OBs - sigef - Principal',
-        isOfficialStatus: !item.isFonteProviderOnly,
+        isOfficialStatus: false,
       });
     });
   }
@@ -619,13 +616,15 @@ export function groupAttendedOBsBySupplier(
   return groups;
 }
 
-export function exportAttendedSuppliersOBsToExcel(
+export async function exportAttendedSuppliersOBsToExcel(
   obs: AttendedSupplierOBRecord[],
   monthLabel: string,
   monthKey: string
-): void {
+): Promise<void> {
+  const XLSX = await loadXlsx();
   const groups = groupAttendedOBsBySupplier(obs);
   const totalValor = obs.reduce((acc, o) => acc + (o.valor || 0), 0);
+  const plural = (n: number, sing: string, plur: string) => `${n} ${n === 1 ? sing : plur}`;
 
   // Aba 1: Detalhamento organizado por fornecedor em ordem alfabética (somente OBs em situação AO)
   const detailRows: Record<string, any>[] = [];
@@ -634,7 +633,7 @@ export function exportAttendedSuppliersOBsToExcel(
       '#': `${groupIdx + 1}`,
       'Fornecedor / Favorecido': group.fornecedor,
       'CNPJ': group.cnpj,
-      'Ordem Bancária (OB)': `${group.obs.length} OB(s) em AO`,
+      'Ordem Bancária (OB)': `${plural(group.obs.length, 'OB', 'OBs')} em AO`,
       'PP': '',
       'Data': '',
       'Fonte': '',
@@ -662,7 +661,7 @@ export function exportAttendedSuppliersOBsToExcel(
       '#': '',
       'Fornecedor / Favorecido': `Subtotal — ${group.fornecedor}`,
       'CNPJ': group.cnpj,
-      'Ordem Bancária (OB)': `${group.obs.length} OB(s) AO`,
+      'Ordem Bancária (OB)': `${plural(group.obs.length, 'OB', 'OBs')} AO`,
       'PP': '',
       'Data': '',
       'Fonte': '',
@@ -688,9 +687,9 @@ export function exportAttendedSuppliersOBsToExcel(
 
   detailRows.push({
     '#': '',
-    'Fornecedor / Favorecido': `TOTAL GERAL (${groups.length} Fornecedor(es))`,
+    'Fornecedor / Favorecido': `TOTAL GERAL (${plural(groups.length, 'Fornecedor', 'Fornecedores')})`,
     'CNPJ': '',
-    'Ordem Bancária (OB)': `${obs.length} OB(s) em AO`,
+    'Ordem Bancária (OB)': `${plural(obs.length, 'OB', 'OBs')} em AO`,
     'PP': '',
     'Data': '',
     'Fonte': '',
@@ -725,7 +724,7 @@ export function exportAttendedSuppliersOBsToExcel(
   }));
   summaryRows.push({
     '#': '',
-    'Fornecedor / Favorecido': `TOTAL GERAL (${groups.length} Fornecedor(es))`,
+    'Fornecedor / Favorecido': `TOTAL GERAL (${plural(groups.length, 'Fornecedor', 'Fornecedores')})`,
     'CNPJ': '',
     'Classificação': '',
     'Qtd. OBs (AO)': obs.length,
@@ -750,12 +749,14 @@ export function exportAttendedSuppliersOBsToExcel(
   XLSX.writeFile(workbook, `OBs_AO_Fornecedores_Atendidos_${monthKey}.xlsx`);
 }
 
-export function exportAttendedSuppliersOBsToPdf(
+export async function exportAttendedSuppliersOBsToPdf(
   obs: AttendedSupplierOBRecord[],
   monthLabel: string,
   monthKey: string,
   attendedSuppliersCount: number
-): void {
+): Promise<void> {
+  const { jsPDF, autoTable } = await loadJsPdf();
+  const plural = (n: number, sing: string, plur: string) => `${n} ${n === 1 ? sing : plur}`;
   const doc = new jsPDF({
     orientation: 'landscape',
     unit: 'mm',
@@ -820,7 +821,7 @@ export function exportAttendedSuppliersOBsToPdf(
     0,
     'FORNECEDORES COM OBs (AO)',
     String(groups.length),
-    `de ${attendedSuppliersCount} fornecedor(es) atendido(s) no mês`,
+    `de ${attendedSuppliersCount} ${attendedSuppliersCount === 1 ? 'fornecedor atendido' : 'fornecedores atendidos'} no mês`,
     [248, 250, 252],
     [226, 232, 240],
     [15, 23, 42]
@@ -838,7 +839,7 @@ export function exportAttendedSuppliersOBsToPdf(
     2,
     'VALOR TOTAL (SITUAÇÃO AO)',
     formatBRL(totalValor),
-    `${groups.length} fornecedor(es) • ${obs.length} OB(s)`,
+    `${plural(groups.length, 'fornecedor', 'fornecedores')} • ${plural(obs.length, 'OB', 'OBs')}`,
     [236, 253, 245],
     [167, 243, 208],
     [6, 95, 70]
@@ -859,7 +860,7 @@ export function exportAttendedSuppliersOBsToPdf(
       // Cabeçalho do grupo do fornecedor (A → Z) com CNPJ, contagem de OBs e subtotal
       body.push([
         {
-          content: `${groupIdx + 1}. ${group.fornecedor}   •   CNPJ: ${group.cnpj}   (${group.obs.length} OB${group.obs.length === 1 ? '' : 's'} em AO)`,
+          content: `${groupIdx + 1}. ${group.fornecedor}   •   CNPJ: ${group.cnpj}   (${plural(group.obs.length, 'OB', 'OBs')} em AO)`,
           colSpan: 6,
           styles: {
             fillColor: [236, 253, 245],
@@ -900,7 +901,7 @@ export function exportAttendedSuppliersOBsToPdf(
 
     body.push([
       {
-        content: `TOTAL GERAL (${groups.length} Fornecedor(es) • ${obs.length} OB(s) em AO):`,
+        content: `TOTAL GERAL (${plural(groups.length, 'Fornecedor', 'Fornecedores')} • ${plural(obs.length, 'OB', 'OBs')} em AO):`,
         colSpan: 6,
         styles: { halign: 'right', fontStyle: 'bold', fillColor: [6, 78, 59], textColor: [255, 255, 255], fontSize: 8 },
       },

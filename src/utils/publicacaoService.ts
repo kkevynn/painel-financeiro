@@ -1,6 +1,7 @@
 import { FileData, PublicacaoItem, PublicacaoStatus } from '../types';
 import { parseCurrencyValue, parseFavorecidoField, formatBRL, isTotalizadorRow } from './excelParser';
 import { OrdemBancariaItem } from './ordemBancariaParser';
+import { linkOrdensBancariasToBasePps } from './obPpStatus';
 import { conciliacaoNlPpService } from './conciliacaoNlPpService';
 import {
   indexAppKnowledge,
@@ -466,9 +467,18 @@ export function analyzePublicacaoRecords(
     });
   });
 
-  // 3b. Extract from ordensBancariasList
+  // 3b. Extract from ordensBancariasList (usando situação real da PP na Base de PPs)
   if (ordensBancariasList && ordensBancariasList.length > 0) {
-    ordensBancariasList.forEach((it) => {
+    const linkedObs = linkOrdensBancariasToBasePps(ordensBancariasList, files || []);
+    linkedObs.items.forEach((it) => {
+      if (
+        linkedObs.hasBasePps &&
+        (it.grupoSituacaoPp === 'encerrada' ||
+          it.grupoSituacaoPp === 'desconhecida' ||
+          it.grupoSituacaoPp === 'problema_banco')
+      ) {
+        return;
+      }
       const nlFound: string[] = [];
       const itemAny = it as any;
       if (itemAny.processo) {
@@ -491,7 +501,7 @@ export function analyzePublicacaoRecords(
           {
             ppNumero: it.pp || '',
             obNumero: it.ob || '',
-            situacao: it.situacao || 'AO',
+            situacao: it.situacaoPp || '',
             valor: it.valor || 0,
             fornecedor: it.favorecidoName || '',
             cnpj: it.favorecidoCnpj || '',

@@ -14,9 +14,7 @@ import {
   ArrowUpDown,
   Download,
 } from 'lucide-react';
-import * as XLSX from 'xlsx';
-import jsPDF from 'jspdf';
-import autoTable from 'jspdf-autotable';
+import { loadXlsx, loadJsPdf } from '../../utils/lazyLibs';
 import { paraPublicarService, ItemParaPublicar } from '../../utils/paraPublicarService';
 import { formatBRL } from '../../utils/excelParser';
 import { resolveCnpj } from '../../utils/appKnowledgeDirectory';
@@ -84,9 +82,10 @@ export const ParaPublicarView: React.FC = () => {
       });
   }, [items, filterSource, searchTerm, sortBy, sortAsc]);
 
-  const handleExportExcel = () => {
+  const handleExportExcel = async () => {
     if (items.length === 0) return;
 
+    const XLSX = await loadXlsx();
     const data = items.map((item, idx) => ({
       '#': idx + 1,
       'Número da Liquidação': item.documentNumber.startsWith('NL') ? item.documentNumber : `NL ${item.documentNumber}`,
@@ -107,9 +106,10 @@ export const ParaPublicarView: React.FC = () => {
     XLSX.writeFile(wb, fileName);
   };
 
-  const handleExportPdf = () => {
+  const handleExportPdf = async () => {
     if (items.length === 0) return;
 
+    const { jsPDF, autoTable } = await loadJsPdf();
     const doc = new jsPDF({ orientation: 'landscape', unit: 'pt', format: 'a4' });
     const primaryColor: [number, number, number] = [6, 29, 21];
 

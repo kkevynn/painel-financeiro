@@ -2,6 +2,8 @@ import { parseCurrencyValue, parseFavorecidoField, isSituacaoConclusivaPagamento
 import { FileData } from '../types';
 import { yieldWithoutThrottling } from './backgroundScheduler';
 import { isValidSigefFonteCode, extractFullFonteRecurso } from './sigefUtils';
+import { classifySituacaoSigef, contaComoPago } from './situacoesSigef';
+import { linkOrdensBancariasToBasePps, LinkedOrdemBancariaItem } from './obPpStatus';
 
 /**
  * Checks if a filename indicates an Ordem Bancária (OB) spreadsheet
@@ -274,8 +276,7 @@ function isRejectedOb(sitRaw: any): boolean {
     str.includes('CANCEL') ||
     str.includes('REJEIT') ||
     str.includes('ESTORN') ||
-    str.includes('DEVOLV') ||
-    str === 'CBNC'
+    str.includes('DEVOLV')
   );
 }
 
@@ -1313,7 +1314,8 @@ export function matchesSupplierOB(
  */
 export function enrichSuppliersWithOrdensBancarias(
   suppliers: any[],
-  obItems: OrdemBancariaItem[]
+  obItems: OrdemBancariaItem[],
+  files?: FileData[]
 ): void {
   if (!suppliers || suppliers.length === 0 || !obItems || obItems.length === 0) {
     return;
@@ -1321,20 +1323,38 @@ export function enrichSuppliersWithOrdensBancarias(
 
   const normalizeDocKey = (val: string) => String(val || '').trim().toUpperCase().replace(/[\s\.\-\/]/g, '');
 
+  // Vincula cada linha de OB à situação real da sua PP na Base de PPs mais recente (quando disponível).
+  // A coluna de situação da planilha de OBs é ignorada quando há Base de PPs.
+  const linkedResult = linkOrdensBancariasToBasePps(obItems, files || []);
+  const linkedItems: LinkedOrdemBancariaItem[] = linkedResult.items;
+  const hasBasePps = linkedResult.hasBasePps;
+
+  const isPaidForAggregation = (it: LinkedOrdemBancariaItem): boolean => {
+    if (hasBasePps) {
+      return contaComoPago(it.grupoSituacaoPp);
+    }
+    // Sem Base de PPs carregada: se a linha trouxer situação, usa contaComoPago; se vier vazia (planilha sem situação), mantém compatibilidade
+    if (it.situacao && it.situacao.trim()) {
+      const cls = classifySituacaoSigef(it.situacao, 'OB');
+      return contaComoPago(cls);
+    }
+    return true;
+  };
+
   // 1. Build fast lookup maps for OB items:
   // - by PP / OB match keys (strictly prioritized)
   // - by exact CNPJ / CPF (digits only)
   // - by root CNPJ (8 digits)
   // - by normalized company name
-  const obByPp = new Map<string, OrdemBancariaItem[]>();
-  const obByOb = new Map<string, OrdemBancariaItem[]>();
-  const obByCnpj = new Map<string, OrdemBancariaItem[]>();
-  const obByCnpjRoot = new Map<string, OrdemBancariaItem[]>();
-  const obByName = new Map<string, OrdemBancariaItem[]>();
-  const obByNamePrefix = new Map<string, OrdemBancariaItem[]>();
+  const obByPp = new Map<string, LinkedOrdemBancariaItem[]>();
+  const obByOb = new Map<string, LinkedOrdemBancariaItem[]>();
+  const obByCnpj = new Map<string, LinkedOrdemBancariaItem[]>();
+  const obByCnpjRoot = new Map<string, LinkedOrdemBancariaItem[]>();
+  const obByName = new Map<string, LinkedOrdemBancariaItem[]>();
+  const obByNamePrefix = new Map<string, LinkedOrdemBancariaItem[]>();
 
-  for (let i = 0; i < obItems.length; i++) {
-    const item = obItems[i];
+  for (let i = 0; i < linkedItems.length; i++) {
+    const item = linkedItems[i];
     const ppKey = normalizeDocKey(item.pp);
     const obKey = normalizeDocKey(item.ob);
     const cnpjDigits = extractDigits(item.favorecidoCnpj);
@@ -1379,14 +1399,14 @@ export function enrichSuppliersWithOrdensBancarias(
     }
   }
 
-  // 2. Enrich each supplier in O(1) average lookup — strictly populating Fonte metadata
+  // 2. Enrich each supplier in O(1) average lookup
   for (let sIdx = 0; sIdx < suppliers.length; sIdx++) {
     const s = suppliers[sIdx];
     const suppDigits = extractDigits(s.cnpj);
     const suppRoot = suppDigits.length === 14 ? suppDigits.substring(0, 8) : '';
     const suppNorm = normalizeText(s.name);
 
-    let matchedItems: OrdemBancariaItem[] | undefined;
+    let matchedItems: LinkedOrdemBancariaItem[] | undefined;
 
     // A. Direct full CNPJ match
     if (suppDigits.length >= 11 && obByCnpj.has(suppDigits)) {
@@ -1409,7 +1429,7 @@ export function enrichSuppliersWithOrdensBancarias(
     }
     // E. Fallback match by PP or OB lists attached to the supplier
     else {
-      const docMatches: OrdemBancariaItem[] = [];
+      const docMatches: LinkedOrdemBancariaItem[] = [];
       const seenDocIds = new Set<string>();
       const supplierObs: string[] = Array.isArray(s.obs) ? s.obs : [];
       const supplierPps: string[] = Array.isArray(s.pps) ? s.pps : [];
@@ -1449,12 +1469,21 @@ export function enrichSuppliersWithOrdensBancarias(
     const porMes: Record<string, { total: number; count: number; porFonte: Record<string, number> }> = {};
     let primaryFonte = '';
     let primaryFonteValor = -1;
+    let fallbackFonte = '';
 
     for (let m = 0; m < matchedItems.length; m++) {
       const it = matchedItems[m];
-      const fonteKey = isValidFonteRecursoCode(it.fonteRecurso)
+      const validFonte = isValidFonteRecursoCode(it.fonteRecurso)
         ? it.fonteRecurso.trim().toUpperCase()
-        : 'Fonte Não Identificada';
+        : '';
+      if (validFonte && !fallbackFonte) {
+        fallbackFonte = validFonte;
+      }
+
+      // Somente PPs/OBs que contam como pagas (via Base de PPs + contaComoPago) entram nos totais pagos por fonte e por mês
+      if (!isPaidForAggregation(it)) continue;
+
+      const fonteKey = validFonte || 'Fonte Não Identificada';
       porFonte[fonteKey] = (porFonte[fonteKey] || 0) + it.valor;
 
       if (isValidFonteRecursoCode(fonteKey) && porFonte[fonteKey] > primaryFonteValor) {
@@ -1475,8 +1504,9 @@ export function enrichSuppliersWithOrdensBancarias(
 
     s.pagamentosDetalhePorFonte = porFonte;
     s.pagamentosPorMes = porMes;
-    if (primaryFonte && !s.fonteRecurso) {
-      s.fonteRecurso = primaryFonte;
+    const chosenFonte = primaryFonte || fallbackFonte;
+    if (chosenFonte && !s.fonteRecurso) {
+      s.fonteRecurso = chosenFonte;
     }
   }
 }

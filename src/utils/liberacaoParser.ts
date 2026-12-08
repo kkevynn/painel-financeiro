@@ -1,50 +1,25 @@
-import * as XLSX from 'xlsx';
 import { LiberacaoItem, LiberacaoCrossResult, SituacaoCategory } from '../types';
 import { parseCurrencyValue, readSpreadsheetAsMatrix, isSituacaoAO, isSituacaoEnviadaBanco } from './excelParser';
+import { SITUACOES_PP, classifySituacaoSigef, contaComoPago } from './situacoesSigef';
 
 export { isSituacaoAO, isSituacaoEnviadaBanco, readSpreadsheetAsMatrix };
 
-// Official mapping of situation acronyms
-export const SITUACAO_SIGLAS: Record<string, string> = {
-  C: 'Cancelada',
-  AP: 'A pagar',
-  PPRJ: 'Cancelada Banco',
-  PPNC: 'Enviada a Banco - Não Confirmada Banco (PPNC)',
-  REPP: 'Resolvida por outra PP',
-  RENE: 'Resolvida por NE',
-  PPCB: 'Enviada a Banco - Confirmada Banco (PPCB)',
-  OB: 'Com OB sem situação',
-  AO: 'PP Pronta (Associada 2 Ordenadores - AO)',
-  LD: 'Liberada Arquivo Diário',
-  LI: 'Liberada Pag. Imediato',
-  II: 'Impressa Pag. Imediato',
-  EI: 'Enviada Imediato',
-  EN: 'Enviada Normal',
-  CM: 'Confirmada Manual',
-  CB: 'Confirmada Banco',
-  RJ: 'Rejeitada Banco',
-  CBNC: 'Conf. Banco e PP Não Conf.',
-  SD: 'Solicitada Arq. Diário',
-  SI: 'Solicitada Pag. Imediato',
-};
+// Mapeamento oficial unificado de siglas de situação SIGEF
+export const SITUACAO_SIGLAS: Record<string, string> = Object.fromEntries(
+  Object.entries(SITUACOES_PP).map(([sigla, def]) => [sigla, def.descricao])
+);
 
 // Categorize situation for visual styling (Badge classes)
 export function getSituacaoCategory(sigla: string): SituacaoCategory {
-  const s = (sigla || '').trim().toUpperCase();
-  if (['AO'].includes(s) || isSituacaoAO(s)) {
+  const cls = classifySituacaoSigef(sigla, 'PP');
+  if (cls.sigla === 'AO') {
     return 'pp_pronta';
   }
-  if (['PPCB', 'PPNC'].includes(s) || isSituacaoEnviadaBanco(s).isEnviada) {
-    return 'enviada_banco';
-  }
-  if (['CB', 'CM', 'LI', 'LD', 'II'].includes(s)) {
+  if (contaComoPago(cls)) {
     return 'confirmada';
   }
-  if (['C', 'RJ', 'PPRJ', 'CBNC'].includes(s)) {
+  if (cls.grupo === 'problema_banco' || cls.grupo === 'encerrada') {
     return 'rejeitada';
-  }
-  if (['AP', 'EI', 'EN', 'SD', 'SI', 'OB', 'REPP', 'RENE'].includes(s)) {
-    return 'pendente';
   }
   return 'pendente';
 }

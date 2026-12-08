@@ -1,6 +1,7 @@
-import React, { useState, useEffect, useRef, useCallback, startTransition } from 'react';
+import React, { useState, useEffect, useRef, useCallback, startTransition, Suspense } from 'react';
 import { FileSpreadsheet, ArrowRight } from 'lucide-react';
-import { FileData, DashboardMetrics, StageKey, ColumnMappingConfig } from './types';
+import { FileData, DashboardMetrics, StageKey, ColumnMappingConfig, ConsolidatedSupplier } from './types';
+import { autoCategorizeSuppliersFromFiles } from './utils/categoryService';
 import {
   parseExcelFile,
   parseWorkbookIntoFileDatas,
@@ -18,20 +19,44 @@ import { KpiCards } from './components/KpiCards';
 import { DetailedConsolidationTable } from './components/DetailedConsolidationTable';
 import { ColumnMappingModal } from './components/ColumnMappingModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
-
-import { ImportacoesView } from './components/views/ImportacoesView';
-import { CategoriasView } from './components/views/CategoriasView';
-import { RecorrenciaView } from './components/views/RecorrenciaView';
-import { FornecedoresMesView } from './components/views/FornecedoresMesView';
-import { PagamentosPorFonteView } from './components/views/PagamentosPorFonteView';
-import { PublicacaoView } from './components/views/PublicacaoView';
-import { ParaPublicarView } from './components/views/ParaPublicarView';
-import { HistoricoMetasView } from './components/views/HistoricoMetasView';
-import { ExtratoAuditoriaEmpresaModal } from './components/ExtratoAuditoriaEmpresaModal';
 import { ToastAlertContainer } from './components/ToastAlertContainer';
-import { ModalConciliacaoNlPp } from './components/ModalConciliacaoNlPp';
-import { ModalVerificacaoNotificacao } from './components/ModalVerificacaoNotificacao';
-import { ModalHistoricoNotificacoes } from './components/ModalHistoricoNotificacoes';
+
+const ImportacoesView = React.lazy(() =>
+  import('./components/views/ImportacoesView').then((m) => ({ default: m.ImportacoesView }))
+);
+const CategoriasView = React.lazy(() =>
+  import('./components/views/CategoriasView').then((m) => ({ default: m.CategoriasView }))
+);
+const RecorrenciaView = React.lazy(() =>
+  import('./components/views/RecorrenciaView').then((m) => ({ default: m.RecorrenciaView }))
+);
+const FornecedoresMesView = React.lazy(() =>
+  import('./components/views/FornecedoresMesView').then((m) => ({ default: m.FornecedoresMesView }))
+);
+const PagamentosPorFonteView = React.lazy(() =>
+  import('./components/views/PagamentosPorFonteView').then((m) => ({ default: m.PagamentosPorFonteView }))
+);
+const PublicacaoView = React.lazy(() =>
+  import('./components/views/PublicacaoView').then((m) => ({ default: m.PublicacaoView }))
+);
+const ParaPublicarView = React.lazy(() =>
+  import('./components/views/ParaPublicarView').then((m) => ({ default: m.ParaPublicarView }))
+);
+const HistoricoMetasView = React.lazy(() =>
+  import('./components/views/HistoricoMetasView').then((m) => ({ default: m.HistoricoMetasView }))
+);
+const ExtratoAuditoriaEmpresaModal = React.lazy(() =>
+  import('./components/ExtratoAuditoriaEmpresaModal').then((m) => ({ default: m.ExtratoAuditoriaEmpresaModal }))
+);
+const ModalConciliacaoNlPp = React.lazy(() =>
+  import('./components/ModalConciliacaoNlPp').then((m) => ({ default: m.ModalConciliacaoNlPp }))
+);
+const ModalVerificacaoNotificacao = React.lazy(() =>
+  import('./components/ModalVerificacaoNotificacao').then((m) => ({ default: m.ModalVerificacaoNotificacao }))
+);
+const ModalHistoricoNotificacoes = React.lazy(() =>
+  import('./components/ModalHistoricoNotificacoes').then((m) => ({ default: m.ModalHistoricoNotificacoes }))
+);
 import { toastAlertService } from './utils/toastAlertService';
 import { conciliacaoNlPpService } from './utils/conciliacaoNlPpService';
 import { ToastAlert } from './types';
@@ -45,6 +70,10 @@ import {
   extractOrdensBancariasFromFileData,
   isValidFonteRecursoCode,
 } from './utils/ordemBancariaParser';
+import {
+  invalidateObPpStatusCache,
+  PagamentosPorFonteSituacaoFiltro,
+} from './utils/obPpStatus';
 import { googleDriveService, GoogleDriveState } from './utils/googleDriveService';
 import {
   cloudSyncService,
@@ -226,16 +255,27 @@ export function App() {
 
 
   // Helper to re-enrich metrics whenever files or OB list changes
-  const applyEnrichment = useCallback((baseMetrics: DashboardMetrics, obList: OrdemBancariaItem[] | null): DashboardMetrics => {
-    if (!baseMetrics || !baseMetrics.consolidatedSuppliers || baseMetrics.consolidatedSuppliers.length === 0) {
-      return baseMetrics;
-    }
-    if (!obList || obList.length === 0) {
-      return baseMetrics;
-    }
-    enrichSuppliersWithOrdensBancarias(baseMetrics.consolidatedSuppliers, obList);
-    return { ...baseMetrics };
-  }, []);
+  const applyEnrichment = useCallback(
+    (
+      baseMetrics: DashboardMetrics,
+      obList: OrdemBancariaItem[] | null,
+      currentFiles?: FileData[]
+    ): DashboardMetrics => {
+      if (!baseMetrics || !baseMetrics.consolidatedSuppliers || baseMetrics.consolidatedSuppliers.length === 0) {
+        return baseMetrics;
+      }
+      if (!obList || obList.length === 0) {
+        return baseMetrics;
+      }
+      enrichSuppliersWithOrdensBancarias(
+        baseMetrics.consolidatedSuppliers,
+        obList,
+        currentFiles ?? filesRef.current
+      );
+      return { ...baseMetrics };
+    },
+    []
+  );
 
   // Ref to always access latest ordensBancariasList and fileName inside async handlers
   const ordensBancariasListRef = useRef<OrdemBancariaItem[] | null>(ordensBancariasList);
@@ -268,6 +308,7 @@ export function App() {
       toastAlertService.ensureBaseline(filesRef.current, ordensBancariasListRef.current);
     }
 
+    invalidateObPpStatusCache();
     ordensBancariasListRef.current = list;
     setOrdensBancariasList(list);
     if (fileName !== undefined) {
@@ -276,24 +317,39 @@ export function App() {
     }
     saveOrdensBancariasToStorage(list, fileName);
 
-    // Immediately re-enrich current metrics
-    setMetrics((prev) => {
-      const cloned = { ...prev, consolidatedSuppliers: [...prev.consolidatedSuppliers] };
-      return applyEnrichment(cloned, list);
-    });
-    if (queuedUploadsCountRef.current === 0 && !isBatchDriveSyncRef.current) {
-      triggerAlertAnalysis(filesRef.current, list);
-      if (sessionRef.current?.role === 'admin' && filesRef.current.length > 0) {
-        const latestMetrics = applyEnrichment(processUploadedFiles(filesRef.current), list);
-        cloudSyncService
-          .pushToCloud(filesRef.current, list, fileName ?? ordensBancariasFileNameRef.current, latestMetrics)
-          .catch((e) => console.warn('Auto-save na nuvem pós-OB:', e));
+    // Immediately re-process/re-enrich current metrics (atualiza também alertas de PPNC > 15 dias)
+    if (filesRef.current.length > 0) {
+      const latestMetrics = applyEnrichment(
+        processUploadedFiles(filesRef.current, list),
+        list,
+        filesRef.current
+      );
+      setMetrics(latestMetrics);
+      if (queuedUploadsCountRef.current === 0 && !isBatchDriveSyncRef.current) {
+        triggerAlertAnalysis(filesRef.current, list);
+        if (sessionRef.current?.role === 'admin') {
+          cloudSyncService
+            .pushToCloud(filesRef.current, list, fileName ?? ordensBancariasFileNameRef.current, latestMetrics)
+            .catch((e) => console.warn('Auto-save na nuvem pós-OB:', e));
+        }
+      }
+    } else {
+      setMetrics((prev) => {
+        const cloned = { ...prev, consolidatedSuppliers: [...prev.consolidatedSuppliers] };
+        return applyEnrichment(cloned, list, filesRef.current);
+      });
+      if (queuedUploadsCountRef.current === 0 && !isBatchDriveSyncRef.current) {
+        triggerAlertAnalysis(filesRef.current, list);
       }
     }
   };
 
   // State for Extrato Geral de Auditoria da Empresa
-  const [auditedSupplier, setAuditedSupplier] = useState<{ name: string; cnpj: string } | null>(null);
+  const [auditedSupplier, setAuditedSupplier] = useState<{
+    name: string;
+    cnpj: string;
+    initialSituacaoFiltro?: PagamentosPorFonteSituacaoFiltro;
+  } | null>(null);
 
   // State for NL/PP Reconciliation & Retention Audit Modal
   const [isModalConciliacaoOpen, setIsModalConciliacaoOpen] = useState(false);
@@ -383,10 +439,15 @@ export function App() {
       return file;
     });
 
+    invalidateObPpStatusCache();
     hasUserChangesRef.current = true;
     filesRef.current = updatedFiles;
     setFiles(updatedFiles);
-    const newMetrics = applyEnrichment(processUploadedFiles(updatedFiles), ordensBancariasListRef.current);
+    const newMetrics = applyEnrichment(
+      processUploadedFiles(updatedFiles, ordensBancariasListRef.current),
+      ordensBancariasListRef.current,
+      updatedFiles
+    );
     setMetrics(newMetrics);
     saveAppState(updatedFiles, lastProcessedAt || new Date());
     if (sessionRef.current?.role === 'admin') {
@@ -471,7 +532,9 @@ export function App() {
         let hadCorruptedCache = localCorruptedCount > 0;
         if (localCorruptedCount > 0) {
           console.warn(
-            `[InitStorage] Removidos ${localCorruptedCount} arquivo(s) corrompido(s) do cache local (códigos ~).`
+            localCorruptedCount === 1
+              ? '[InitStorage] Removido 1 arquivo corrompido do cache local (códigos ~).'
+              : `[InitStorage] Removidos ${localCorruptedCount} arquivos corrompidos do cache local (códigos ~).`
           );
           try {
             localStorage.removeItem('painel_fes_metrics_cache_v1');
@@ -496,8 +559,17 @@ export function App() {
               );
               if (extracted.length > 0) {
                 extractedObFileName = f.fileName || extractedObFileName;
-                extracted.forEach((item) => {
-                  const k = item.ob ? ('OB_' + item.ob.trim().toUpperCase()) : (item.pp ? ('PP_' + item.pp.trim().toUpperCase()) : item.id);
+                extracted.forEach((item, idx) => {
+                  const obPart = (item.ob || '').trim().toUpperCase();
+                  const ppPart = (item.pp || '').trim().toUpperCase();
+                  const k =
+                    obPart && ppPart
+                      ? `OB_${obPart}_PP_${ppPart}`
+                      : ppPart
+                      ? `PP_${ppPart}`
+                      : obPart
+                      ? `OB_${obPart}_${item.valor}_${idx}`
+                      : item.id;
                   obMap.set(k, item);
                 });
               }
@@ -547,9 +619,17 @@ export function App() {
               } catch (_) {}
             }
             if (!restoredMetricsFromCache) {
-              const processed = processUploadedFiles(realFiles);
-              const enriched = applyEnrichment(processed, obStored?.items || null);
+              invalidateObPpStatusCache();
+              const processed = processUploadedFiles(realFiles, obStored?.items || null);
+              const enriched = applyEnrichment(processed, obStored?.items || null, realFiles);
+              try {
+                autoCategorizeSuppliersFromFiles(realFiles, enriched.consolidatedSuppliers, { silent: true });
+              } catch (_) {}
               setMetrics(enriched);
+            } else {
+              try {
+                autoCategorizeSuppliersFromFiles(realFiles, undefined, { silent: true });
+              } catch (_) {}
             }
           } catch (procErr) {
             console.error('Erro ao reprocessar dados salvos:', procErr);
@@ -707,12 +787,42 @@ export function App() {
     }, 250);
   };
 
+  // Categoriza fornecedores automaticamente a partir das planilhas de empenho/célula (ex: "Imprimir Nota Empenho Célula (2)")
+  const runAutoCategorization = useCallback(
+    (
+      targetFiles: FileData[],
+      targetSuppliers?: ConsolidatedSupplier[],
+      notifyToast: boolean = false
+    ) => {
+      try {
+        const res = autoCategorizeSuppliersFromFiles(targetFiles, targetSuppliers, { silent: true });
+        if (notifyToast && res.sourceFilesCount > 0 && res.matchedSuppliersCount > 0) {
+          toastAlertService.addToast({
+            tipo: 'sucesso',
+            titulo: 'Fornecedores categorizados automaticamente',
+            mensagem: `${res.matchedSuppliersCount} ${
+              res.matchedSuppliersCount === 1 ? 'fornecedor classificado' : 'fornecedores classificados'
+            } a partir ${
+              res.sourceFilesCount === 1 ? 'da planilha de empenhos' : `das ${res.sourceFilesCount} planilhas de empenhos`
+            }.`,
+          });
+        }
+      } catch (catErr) {
+        console.warn('Erro na categorização automática por empenhos:', catErr);
+      }
+    },
+    []
+  );
+
   // Run final dashboard consolidation, indexing, alert analysis, and cloud sync once per batch
   const finalizeDataConsolidation = async (syncToCloud: boolean = true): Promise<boolean> => {
+    invalidateObPpStatusCache();
     const finalFiles = filesRef.current;
     const finalOBs = ordensBancariasListRef.current;
-    const finalMetrics = processUploadedFiles(finalFiles);
-    const finalEnriched = applyEnrichment(finalMetrics, finalOBs);
+    const finalMetrics = processUploadedFiles(finalFiles, finalOBs);
+    const finalEnriched = applyEnrichment(finalMetrics, finalOBs, finalFiles);
+    const hasNaturezaFiles = finalFiles.some((f) => f.stage === 'natureza_despesa');
+    runAutoCategorization(finalFiles, finalEnriched.consolidatedSuppliers, hasNaturezaFiles);
     setMetrics(finalEnriched);
     const now = new Date();
     setLastProcessedAt(now);
@@ -840,6 +950,7 @@ export function App() {
           }
         }
 
+        invalidateObPpStatusCache();
         filesRef.current = updated;
         setFiles(updated);
       } catch (error: any) {
@@ -905,6 +1016,7 @@ export function App() {
         return;
       }
 
+      invalidateObPpStatusCache();
       if (reloadedFiles && reloadedFiles.length > 0) {
         const hydratedReloaded = hydrateDetectedColumnsOnFiles(reloadedFiles);
         filesRef.current = hydratedReloaded;
@@ -926,11 +1038,14 @@ export function App() {
 
         // Se reloadedMetrics vier da nuvem, aplica DIRETAMENTE sem recalcular
         if (reloadedMetrics && reloadedMetrics.isProcessed) {
+          runAutoCategorization(hydratedReloaded, reloadedMetrics.consolidatedSuppliers, false);
           setMetrics(reloadedMetrics);
         } else {
           try {
-            const processed = processUploadedFiles(hydratedReloaded);
-            const enriched = applyEnrichment(processed, reloadedOBs || ordensBancariasListRef.current);
+            const effectiveObs = reloadedOBs || ordensBancariasListRef.current;
+            const processed = processUploadedFiles(hydratedReloaded, effectiveObs);
+            const enriched = applyEnrichment(processed, effectiveObs, hydratedReloaded);
+            runAutoCategorization(hydratedReloaded, enriched.consolidatedSuppliers, false);
             setMetrics(enriched);
           } catch (e) {
             console.warn('Erro ao processar dados recarregados da nuvem:', e);
@@ -1005,7 +1120,11 @@ export function App() {
         const currentFiles = filesRef.current;
         if (currentFiles.length === 0) return;
         const currentOBs = ordensBancariasListRef.current;
-        const currentMetrics = applyEnrichment(processUploadedFiles(currentFiles), currentOBs);
+        const currentMetrics = applyEnrichment(
+          processUploadedFiles(currentFiles, currentOBs),
+          currentOBs,
+          currentFiles
+        );
         cloudSyncService
           .pushToCloud(currentFiles, currentOBs, ordensBancariasFileNameRef.current, currentMetrics)
           .catch((e) => console.warn('Auto-save na nuvem de preferências:', e));
@@ -1167,8 +1286,10 @@ export function App() {
       }
     }
 
-    const newMetrics = processUploadedFiles(updated);
-    const enriched = applyEnrichment(newMetrics, targetOBs);
+    invalidateObPpStatusCache();
+    const newMetrics = processUploadedFiles(updated, targetOBs);
+    const enriched = applyEnrichment(newMetrics, targetOBs, updated);
+    runAutoCategorization(updated, enriched.consolidatedSuppliers, stage === 'natureza_despesa');
     setMetrics(enriched);
     triggerAlertAnalysis(updated, targetOBs);
     cloudSyncService.pushToCloud(updated, targetOBs, ordensBancariasFileNameRef.current, enriched).catch((e) => {
@@ -1214,10 +1335,11 @@ export function App() {
       }
     }
 
+    invalidateObPpStatusCache();
     // Use non-blocking schedule for consolidation so UI never stutters or freezes (unthrottled in background)
     scheduleBackgroundTimeout(() => {
-      const newMetrics = processUploadedFiles(updated);
-      const enriched = applyEnrichment(newMetrics, targetOBs);
+      const newMetrics = processUploadedFiles(updated, targetOBs);
+      const enriched = applyEnrichment(newMetrics, targetOBs, updated);
       setMetrics(enriched);
       saveAppState(updated, lastProcessedAt);
       if (sessionRef.current?.role === 'admin') {
@@ -1235,10 +1357,16 @@ export function App() {
     withActiveProcessingLock('manual-process', async () => {
       await backgroundDelay(50);
       try {
+        invalidateObPpStatusCache();
         const currentFiles = filesRef.current;
         const currentOBs = ordensBancariasListRef.current;
-        const newMetrics = processUploadedFiles(currentFiles);
-        const enriched = applyEnrichment(newMetrics, currentOBs);
+        const newMetrics = processUploadedFiles(currentFiles, currentOBs);
+        const enriched = applyEnrichment(newMetrics, currentOBs, currentFiles);
+        runAutoCategorization(
+          currentFiles,
+          enriched.consolidatedSuppliers,
+          currentFiles.some((f) => f.stage === 'natureza_despesa')
+        );
         setMetrics(enriched);
         const now = new Date();
         setLastProcessedAt(now);
@@ -1282,8 +1410,10 @@ export function App() {
         const currentOBFileName = ordensBancariasFileNameRef.current;
         const now = new Date();
         setLastProcessedAt(now);
-        const newMetrics = processUploadedFiles(currentFiles);
-        const enriched = applyEnrichment(newMetrics, currentOBs);
+        invalidateObPpStatusCache();
+        const newMetrics = processUploadedFiles(currentFiles, currentOBs);
+        const enriched = applyEnrichment(newMetrics, currentOBs, currentFiles);
+        runAutoCategorization(currentFiles, enriched.consolidatedSuppliers, false);
         setMetrics(enriched);
 
         // 1. Salva no armazenamento local primeiro (garantia imediata)
@@ -1338,6 +1468,7 @@ export function App() {
     setProcessingMessage('Limpando dados e redefinindo painel...');
     try {
       await withActiveProcessingLock('clear-data', async () => {
+        invalidateObPpStatusCache();
         filesRef.current = [];
         setFiles([]);
         ordensBancariasListRef.current = null;
@@ -1422,8 +1553,9 @@ export function App() {
       }
     }
 
-    const newMetrics = processUploadedFiles(updated);
-    const enriched = applyEnrichment(newMetrics, targetOBs);
+    invalidateObPpStatusCache();
+    const newMetrics = processUploadedFiles(updated, targetOBs);
+    const enriched = applyEnrichment(newMetrics, targetOBs, updated);
     setMetrics(enriched);
     saveAppState(updated, lastProcessedAt || new Date());
     triggerAlertAnalysis(updated, targetOBs);
@@ -1565,7 +1697,7 @@ export function App() {
                   ) : (
                     <>
                       {/* KPI Cards */}
-                      <KpiCards metrics={metrics} />
+                      <KpiCards metrics={metrics} files={files} />
 
                       {/* Clean Main Creditors Table */}
                       <DetailedConsolidationTable
@@ -1579,93 +1711,101 @@ export function App() {
                 </div>
               )}
 
-              {activeTab === 'historico_metas' && (
-                <div className="space-y-8 animate-in fade-in-50 duration-150">
-                  <HistoricoMetasView
-                    metrics={metrics}
-                    files={files}
-                    ordensBancariasList={ordensBancariasList}
-                    onOpenCompanyAudit={(s) => setAuditedSupplier(s)}
-                    onNavigateToTab={handleTabChange}
-                  />
-                </div>
-              )}
+              <Suspense
+                fallback={
+                  <div className="bg-white rounded-2xl border border-slate-200 p-10 text-center text-xs font-semibold text-slate-500">
+                    Carregando seção...
+                  </div>
+                }
+              >
+                {activeTab === 'historico_metas' && (
+                  <div className="space-y-8 animate-in fade-in-50 duration-150">
+                    <HistoricoMetasView
+                      metrics={metrics}
+                      files={files}
+                      ordensBancariasList={ordensBancariasList}
+                      onOpenCompanyAudit={(s) => setAuditedSupplier(s)}
+                      onNavigateToTab={handleTabChange}
+                    />
+                  </div>
+                )}
 
-              {activeTab === 'pagamentos_fonte' && (
-                <div className="space-y-8 animate-in fade-in-50 duration-150">
-                  <PagamentosPorFonteView
-                    files={files}
-                    ordensBancariasList={ordensBancariasList}
-                    ordensBancariasFileName={ordensBancariasFileName}
-                    onUpdateOrdensBancariasList={handleUpdateOrdensBancariasList}
-                    onOpenCompanyAudit={(s) => setAuditedSupplier(s)}
-                    onNavigateToImportacoes={() => handleTabChange('importacoes')}
-                    onOpenColumnMapModal={(fileId) => setActiveMappingFileId(fileId)}
-                    onFileUpload={handleFileUpload}
-                  />
-                </div>
-              )}
+                {activeTab === 'pagamentos_fonte' && (
+                  <div className="space-y-8 animate-in fade-in-50 duration-150">
+                    <PagamentosPorFonteView
+                      files={files}
+                      ordensBancariasList={ordensBancariasList}
+                      ordensBancariasFileName={ordensBancariasFileName}
+                      onUpdateOrdensBancariasList={handleUpdateOrdensBancariasList}
+                      onOpenCompanyAudit={(s) => setAuditedSupplier(s)}
+                      onNavigateToImportacoes={() => handleTabChange('importacoes')}
+                      onOpenColumnMapModal={(fileId) => setActiveMappingFileId(fileId)}
+                      onFileUpload={handleFileUpload}
+                    />
+                  </div>
+                )}
 
-              {activeTab === 'publicacao' && (
-                <div className="space-y-8 animate-in fade-in-50 duration-150">
-                  <PublicacaoView
-                    files={files}
-                    ordensBancariasList={ordensBancariasList}
-                    onFileUpload={handleFileUpload}
-                    onNavigateToImportacoes={() => handleTabChange('importacoes')}
-                  />
-                </div>
-              )}
+                {activeTab === 'publicacao' && (
+                  <div className="space-y-8 animate-in fade-in-50 duration-150">
+                    <PublicacaoView
+                      files={files}
+                      ordensBancariasList={ordensBancariasList}
+                      onFileUpload={handleFileUpload}
+                      onNavigateToImportacoes={() => handleTabChange('importacoes')}
+                    />
+                  </div>
+                )}
 
-              {activeTab === 'para_publicar' && (
-                <div className="space-y-8 animate-in fade-in-50 duration-150">
-                  <ParaPublicarView />
-                </div>
-              )}
+                {activeTab === 'para_publicar' && (
+                  <div className="space-y-8 animate-in fade-in-50 duration-150">
+                    <ParaPublicarView />
+                  </div>
+                )}
 
-              {activeTab === 'recorrencia' && (
-                <div className="space-y-8 animate-in fade-in-50 duration-150">
-                  <RecorrenciaView metrics={metrics} files={files} />
-                </div>
-              )}
+                {activeTab === 'recorrencia' && (
+                  <div className="space-y-8 animate-in fade-in-50 duration-150">
+                    <RecorrenciaView metrics={metrics} files={files} />
+                  </div>
+                )}
 
-              {activeTab === 'fornecedores_mes' && (
-                <div className="space-y-8 animate-in fade-in-50 duration-150">
-                  <FornecedoresMesView
-                    metrics={metrics}
-                    files={files}
-                    ordensBancariasList={ordensBancariasList}
-                    onOpenCompanyAudit={(s) => setAuditedSupplier(s)}
-                    onNavigateToTab={(tab) => handleTabChange(tab)}
-                  />
-                </div>
-              )}
+                {activeTab === 'fornecedores_mes' && (
+                  <div className="space-y-8 animate-in fade-in-50 duration-150">
+                    <FornecedoresMesView
+                      metrics={metrics}
+                      files={files}
+                      ordensBancariasList={ordensBancariasList}
+                      onOpenCompanyAudit={(s) => setAuditedSupplier(s)}
+                      onNavigateToTab={(tab) => handleTabChange(tab)}
+                    />
+                  </div>
+                )}
 
-              {activeTab === 'categorias' && (
-                <div className="space-y-8 animate-in fade-in-50 duration-150">
-                  <CategoriasView metrics={metrics} />
-                </div>
-              )}
+                {activeTab === 'categorias' && (
+                  <div className="space-y-8 animate-in fade-in-50 duration-150">
+                    <CategoriasView metrics={metrics} files={files} />
+                  </div>
+                )}
 
-              {activeTab === 'importacoes' && (
-                <div className="space-y-8 animate-in fade-in-50 duration-150">
-                  <ImportacoesView
-                    files={files}
-                    onFileUpload={handleFileUpload}
-                    onRemoveFile={handleRemoveFile}
-                    onChangeFileStage={handleChangeFileStage}
-                    onProcessData={handleProcessData}
-                    onSaveData={handleSaveData}
-                    onOpenColumnMapModal={(fileId) => setActiveMappingFileId(fileId)}
-                    isProcessing={isProcessing}
-                    metrics={metrics}
-                    onNavigateToTab={(tab) => handleTabChange(tab)}
-                    ordensBancariasList={ordensBancariasList}
-                    ordensBancariasFileName={ordensBancariasFileName}
-                    onUpdateOrdensBancariasList={handleUpdateOrdensBancariasList}
-                  />
-                </div>
-              )}
+                {activeTab === 'importacoes' && (
+                  <div className="space-y-8 animate-in fade-in-50 duration-150">
+                    <ImportacoesView
+                      files={files}
+                      onFileUpload={handleFileUpload}
+                      onRemoveFile={handleRemoveFile}
+                      onChangeFileStage={handleChangeFileStage}
+                      onProcessData={handleProcessData}
+                      onSaveData={handleSaveData}
+                      onOpenColumnMapModal={(fileId) => setActiveMappingFileId(fileId)}
+                      isProcessing={isProcessing}
+                      metrics={metrics}
+                      onNavigateToTab={(tab) => handleTabChange(tab)}
+                      ordensBancariasList={ordensBancariasList}
+                      ordensBancariasFileName={ordensBancariasFileName}
+                      onUpdateOrdensBancariasList={handleUpdateOrdensBancariasList}
+                    />
+                  </div>
+                )}
+              </Suspense>
             </div>
           </ErrorBoundary>
         </main>
@@ -1690,50 +1830,57 @@ export function App() {
 
       {/* Extrato Geral de Auditoria da Empresa Modal */}
       {auditedSupplier && (
-        <ExtratoAuditoriaEmpresaModal
-          supplier={auditedSupplier}
-          onClose={() => setAuditedSupplier(null)}
-          files={files}
-          ordensBancariasList={ordensBancariasList}
-        />
+        <Suspense fallback={null}>
+          <ExtratoAuditoriaEmpresaModal
+            supplier={auditedSupplier}
+            initialSituacaoFiltro={auditedSupplier.initialSituacaoFiltro}
+            onClose={() => setAuditedSupplier(null)}
+            files={files}
+            ordensBancariasList={ordensBancariasList}
+          />
+        </Suspense>
       )}
-
-
 
       {/* Toast Alert Notification System */}
       <ToastAlertContainer onSelectToast={(t) => setSelectedToastForVerification(t)} />
 
       {/* Modal de Verificação / Alteração do Registro Notificado */}
       {selectedToastForVerification && (
-        <ModalVerificacaoNotificacao
-          isOpen={!!selectedToastForVerification}
-          toast={selectedToastForVerification}
-          files={files}
-          onClose={() => setSelectedToastForVerification(null)}
-          onSaveAlteration={handleSaveToastAlteration}
-          onOpenCompanyAudit={(supplier) => setAuditedSupplier(supplier)}
-        />
+        <Suspense fallback={null}>
+          <ModalVerificacaoNotificacao
+            isOpen={!!selectedToastForVerification}
+            toast={selectedToastForVerification}
+            files={files}
+            onClose={() => setSelectedToastForVerification(null)}
+            onSaveAlteration={handleSaveToastAlteration}
+            onOpenCompanyAudit={(supplier) => setAuditedSupplier(supplier)}
+          />
+        </Suspense>
       )}
 
       {/* Central de Notificações / Histórico Modal */}
       {isModalNotificacoesOpen && (
-        <ModalHistoricoNotificacoes
-          isOpen={isModalNotificacoesOpen}
-          onClose={() => setIsModalNotificacoesOpen(false)}
-          onSelectToast={(t) => setSelectedToastForVerification(t)}
-          files={files}
-          ordensBancariasList={ordensBancariasList}
-        />
+        <Suspense fallback={null}>
+          <ModalHistoricoNotificacoes
+            isOpen={isModalNotificacoesOpen}
+            onClose={() => setIsModalNotificacoesOpen(false)}
+            onSelectToast={(t) => setSelectedToastForVerification(t)}
+            files={files}
+            ordensBancariasList={ordensBancariasList}
+          />
+        </Suspense>
       )}
 
       {/* Conciliação NL/PP e Retenções Modal */}
       {isModalConciliacaoOpen && (
-        <ModalConciliacaoNlPp
-          isOpen={isModalConciliacaoOpen}
-          onClose={() => setIsModalConciliacaoOpen(false)}
-          files={files}
-          ordensBancariasList={ordensBancariasList}
-        />
+        <Suspense fallback={null}>
+          <ModalConciliacaoNlPp
+            isOpen={isModalConciliacaoOpen}
+            onClose={() => setIsModalConciliacaoOpen(false)}
+            files={files}
+            ordensBancariasList={ordensBancariasList}
+          />
+        </Suspense>
       )}
 
     </div>

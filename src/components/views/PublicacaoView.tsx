@@ -564,7 +564,11 @@ export const PublicacaoView: React.FC<PublicacaoViewProps> = ({
                       className={`inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded text-[10px] font-black ${
                         isSelected ? 'bg-amber-400 text-amber-950' : 'bg-amber-100 text-amber-900'
                       }`}
-                      title={`${d.pendentesObedece} NL(s) ainda listadas em Obedece para resolver`}
+                      title={
+                        d.pendentesObedece === 1
+                          ? '1 NL ainda listada em Obedece para resolver'
+                          : `${d.pendentesObedece} NLs ainda listadas em Obedece para resolver`
+                      }
                     >
                       <Clock className="w-2.5 h-2.5" />
                       <span>{d.pendentesObedece} em Obedece</span>
@@ -610,15 +614,19 @@ export const PublicacaoView: React.FC<PublicacaoViewProps> = ({
             <div>
               <div className="font-bold text-xs sm:text-sm">
                 {pendentesObedece.length > 0
-                  ? `Dia ${selectedDia}: Constam ${pendentesObedece.length} NL(s) ainda listadas em Obedece a resolver`
+                  ? pendentesObedece.length === 1
+                    ? `Dia ${selectedDia}: Consta 1 NL ainda listada em Obedece a resolver`
+                    : `Dia ${selectedDia}: Constam ${pendentesObedece.length} NLs ainda listadas em Obedece a resolver`
                   : `Dia ${selectedDia}: Nenhuma NL pendente na fila Obedece`}
               </div>
               <div className="text-[11px] opacity-85 mt-0.5">
                 {pendentesObedece.length > 0
-                  ? `Valor a resolver neste dia: ${formatBRL(valorPendenteObedece)}. As outras ${concluidos.length} NL(s) (${formatBRL(
-                      valorConcluido
-                    )}) já tiveram PP e OB emitidas em situação 'AO' no SIGEF.`
-                  : `Todas as NLs enviadas nesta publicação já saíram de Obedece e foram processadas com PP/OB emitida em situação AO/PPCB.`}
+                  ? `Valor a resolver neste dia: ${formatBRL(valorPendenteObedece)}. ${
+                      concluidos.length === 1
+                        ? `A outra 1 NL (${formatBRL(valorConcluido)}) já teve PP e OB emitidas no SIGEF.`
+                        : `As outras ${concluidos.length} NLs (${formatBRL(valorConcluido)}) já tiveram PP e OB emitidas no SIGEF.`
+                    }`
+                  : `Todas as NLs enviadas nesta publicação já saíram de Obedece e foram processadas com PP/OB emitida no SIGEF.`}
               </div>
             </div>
           </div>
@@ -666,7 +674,7 @@ export const PublicacaoView: React.FC<PublicacaoViewProps> = ({
           <div className="text-[11px] text-slate-400 font-medium pt-2 border-t border-slate-100 flex items-center gap-1">
             <span>
               {selectedDia === 'todos'
-                ? `${publicacaoFiles.length} planilha(s) • ${availableDias.length} data(s)`
+                ? `${publicacaoFiles.length} ${publicacaoFiles.length === 1 ? 'planilha' : 'planilhas'} • ${availableDias.length} ${availableDias.length === 1 ? 'data' : 'datas'}`
                 : `Data selecionada: ${selectedDia}`}
             </span>
           </div>

@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect, useDeferredValue } from 'react';
+import React, { useState, useMemo, useEffect, useDeferredValue, Suspense } from 'react';
 import {
   Search,
   Download,
@@ -14,7 +14,7 @@ import {
   ExternalLink,
   Loader2,
 } from 'lucide-react';
-import * as XLSX from 'xlsx';
+import { loadXlsx } from '../utils/lazyLibs';
 import { DashboardMetrics, ConsolidatedSupplier, FileData, QuebraOrdemItem, CategoryDefinition } from '../types';
 import { formatBRL, parseFavorecidoField, isFonteHeader, resolveEffectiveFavorecidoCol } from '../utils/excelParser';
 import { extractFullFonteRecurso, isValidSigefFonteCode } from '../utils/sigefUtils';
@@ -40,7 +40,9 @@ import {
   categorizeSupplier,
   COLOR_MAP,
 } from '../utils/categoryService';
-import { ExtratoAuditoriaEmpresaModal } from './ExtratoAuditoriaEmpresaModal';
+const ExtratoAuditoriaEmpresaModal = React.lazy(() =>
+  import('./ExtratoAuditoriaEmpresaModal').then((m) => ({ default: m.ExtratoAuditoriaEmpresaModal }))
+);
 import { BankAuditRecord } from '../utils/auditCompanyService';
 import { OrdemBancariaItem } from '../utils/ordemBancariaParser';
 import { CheckCircle2, Clock } from 'lucide-react';
@@ -335,36 +337,35 @@ export const DetailedConsolidationTable: React.FC<DetailedConsolidationTableProp
     return Array.from(found).sort();
   };
 
-  const handleExportConsolidatedExcel = () => {
+  const handleExportConsolidatedExcel = async () => {
     if (!filteredSuppliers || filteredSuppliers.length === 0 || isExporting) return;
 
     setIsExporting(true);
-    setTimeout(() => {
-      try {
-        const dataToExport = filteredSuppliers.map((s) => {
-          const fontes = getSupplierFullFontes(s);
-          return {
-            'FAVORECIDO': s.name,
-            'CNPJ': s.cnpj,
-            'FONTES DE RECURSO': fontes.length > 0 ? fontes.join(', ') : '-',
-            'NATUREZAS / SERVIÇOS': (s.naturezasDespesa || []).join('; '),
-            'PPS PRONTAS (R$)': s.ppProntasValue || 0,
-            'LIQUIDAÇÃO OBEDECE (R$)': s.liqObedeceValue || 0,
-            'LIQUIDAÇÃO NÃO OBEDECE (R$)': s.liqNaoObedeceValue || 0,
-            'VALOR TOTAL (R$)': s.totalValue,
-            'QTD REGISTROS': s.totalCount,
-          };
-        });
+    try {
+      const XLSX = await loadXlsx();
+      const dataToExport = filteredSuppliers.map((s) => {
+        const fontes = getSupplierFullFontes(s);
+        return {
+          'FAVORECIDO': s.name,
+          'CNPJ': s.cnpj,
+          'FONTES DE RECURSO': fontes.length > 0 ? fontes.join(', ') : '-',
+          'NATUREZAS / SERVIÇOS': (s.naturezasDespesa || []).join('; '),
+          'PPS PRONTAS (R$)': s.ppProntasValue || 0,
+          'LIQUIDAÇÃO OBEDECE (R$)': s.liqObedeceValue || 0,
+          'LIQUIDAÇÃO NÃO OBEDECE (R$)': s.liqNaoObedeceValue || 0,
+          'VALOR TOTAL (R$)': s.totalValue,
+          'QTD REGISTROS': s.totalCount,
+        };
+      });
 
-        const worksheet = XLSX.utils.json_to_sheet(dataToExport);
-        const workbook = XLSX.utils.book_new();
-        XLSX.utils.book_append_sheet(workbook, worksheet, 'Tabela_Credores');
+      const worksheet = XLSX.utils.json_to_sheet(dataToExport);
+      const workbook = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(workbook, worksheet, 'Tabela_Credores');
 
-        XLSX.writeFile(workbook, `Tabela_Credores_${new Date().toISOString().slice(0, 10)}.xlsx`);
-      } finally {
-        setIsExporting(false);
-      }
-    }, 200);
+      XLSX.writeFile(workbook, `Tabela_Credores_${new Date().toISOString().slice(0, 10)}.xlsx`);
+    } finally {
+      setIsExporting(false);
+    }
   };
 
   if (!isProcessed) return null;
@@ -562,7 +563,13 @@ export const DetailedConsolidationTable: React.FC<DetailedConsolidationTableProp
                   const isRec = isSupplierRecurring(supplier);
                   const isAttended = isSupplierAttendedThisMonth(supplier);
                   const realIndex = pageSize === 0 ? idx + 1 : (currentPage - 1) * pageSize + idx + 1;
-                  const cat = categorizeSupplier(supplier.name, supplier.cnpj, allCategories, categoryOverrides);
+                  const cat = categorizeSupplier(
+                    supplier.name,
+                    supplier.cnpj,
+                    allCategories,
+                    categoryOverrides,
+                    supplier.naturezasDespesa
+                  );
                   const isCategorized = cat && cat.id !== 'cat_outros';
                   const catTheme = isCategorized ? (COLOR_MAP[cat.color] || COLOR_MAP.slate) : null;
 
@@ -776,18 +783,20 @@ export const DetailedConsolidationTable: React.FC<DetailedConsolidationTableProp
 
       {/* Company Audit Modal */}
       {internalAuditedSupplier && (
-        <ExtratoAuditoriaEmpresaModal
-          supplier={internalAuditedSupplier}
-          onClose={() => setInternalAuditedSupplier(null)}
-          files={files}
-          quebraOrdemItems={quebraOrdemItems}
-          bankRecords={bankRecords}
-          ordensBancariasList={ordensBancariasList}
-          isRecurring={
-            recurringKeysSet.has((internalAuditedSupplier.cnpj || '').replace(/\D/g, '')) ||
-            recurringKeysSet.has((internalAuditedSupplier.name || '').trim().toUpperCase())
-          }
-        />
+        <Suspense fallback={null}>
+          <ExtratoAuditoriaEmpresaModal
+            supplier={internalAuditedSupplier}
+            onClose={() => setInternalAuditedSupplier(null)}
+            files={files}
+            quebraOrdemItems={quebraOrdemItems}
+            bankRecords={bankRecords}
+            ordensBancariasList={ordensBancariasList}
+            isRecurring={
+              recurringKeysSet.has((internalAuditedSupplier.cnpj || '').replace(/\D/g, '')) ||
+              recurringKeysSet.has((internalAuditedSupplier.name || '').trim().toUpperCase())
+            }
+          />
+        </Suspense>
       )}
     </section>
   );

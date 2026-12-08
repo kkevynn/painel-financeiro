@@ -193,11 +193,16 @@ export function parseNfList(raw: unknown): string[] {
 
   const tokens = str
     .split(/(?:\s*[,;\n|]\s*|\s+e\s+|\s*&\s*)/i)
-    .map((part) =>
-      part
+    .map((part) => {
+      const cleaned = part
         .replace(/^(?:nfs?|nota(?:s)?\s*fisca(?:l|is)?)\s*[:#º°\-.]?\s*/i, '')
-        .trim()
-    )
+        .trim();
+      // Remove separador de milhar brasileiro em números de NF (ex.: "86.845" -> "86845", "1.234.567" -> "1234567")
+      if (/^\d{1,3}(\.\d{3})+$/.test(cleaned)) {
+        return cleaned.replace(/\./g, '');
+      }
+      return cleaned;
+    })
     .filter((part) => part && part !== '-' && part !== '0');
 
   const unique: string[] = [];
@@ -310,6 +315,92 @@ export function normalizeCnpj14(raw: unknown): string {
   }
 
   return digits;
+}
+
+export interface NormalizedCpfCnpj {
+  digits: string;
+  type: 'cnpj' | 'cpf' | '';
+  formatted: string;
+  /** Raiz de 8 dígitos preenchida SOMENTE para CNPJ (14 dígitos). Sempre vazia para CPF (11 dígitos). */
+  root8: string;
+}
+
+/**
+ * Normaliza tanto CNPJ (14 dígitos, ou 12-13 dígitos sem zero à esquerda) quanto CPF (11 dígitos).
+ * CPF nunca recebe raiz de 8 dígitos e deve sempre ser comparado por chave exata.
+ */
+export function normalizeCpfCnpj(raw: unknown): NormalizedCpfCnpj {
+  const empty: NormalizedCpfCnpj = { digits: '', type: '', formatted: '', root8: '' };
+  if (raw === null || raw === undefined) return empty;
+  const str = String(raw).trim();
+  if (!str || str === '-' || str === '--' || /^n\/?i$/i.test(str)) {
+    return empty;
+  }
+
+  // 1. CNPJ formatado explícito
+  const formattedCnpj = str.match(/\b(\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2})\b/);
+  if (formattedCnpj) {
+    const digits = formattedCnpj[1].replace(/\D/g, '');
+    return {
+      digits,
+      type: 'cnpj',
+      formatted: digits.replace(/^(\d{2})(\d{3})(\d{3})(\d{4})(\d{2})$/, '$1.$2.$3/$4-$5'),
+      root8: digits.slice(0, 8),
+    };
+  }
+
+  // 2. CPF formatado explícito
+  const formattedCpf = str.match(/\b(\d{3}\.\d{3}\.\d{3}-\d{2})\b/);
+  if (formattedCpf) {
+    const digits = formattedCpf[1].replace(/\D/g, '');
+    return {
+      digits,
+      type: 'cpf',
+      formatted: digits.replace(/^(\d{3})(\d{3})(\d{3})(\d{2})$/, '$1.$2.$3-$4'),
+      root8: '',
+    };
+  }
+
+  // 3. Sequência numérica pura (14, 12-13 sem zero à esquerda, ou 11 para CPF)
+  const seq12to14 = str.match(/\b(\d{12,14})\b/);
+  if (seq12to14) {
+    const digits = seq12to14[1].padStart(14, '0');
+    return {
+      digits,
+      type: 'cnpj',
+      formatted: digits.replace(/^(\d{2})(\d{3})(\d{3})(\d{4})(\d{2})$/, '$1.$2.$3/$4-$5'),
+      root8: digits.slice(0, 8),
+    };
+  }
+
+  const allDigits = str.replace(/\D/g, '');
+  if (allDigits.length === 14 || allDigits.length === 13 || allDigits.length === 12) {
+    const digits = allDigits.padStart(14, '0');
+    return {
+      digits,
+      type: 'cnpj',
+      formatted: digits.replace(/^(\d{2})(\d{3})(\d{3})(\d{4})(\d{2})$/, '$1.$2.$3/$4-$5'),
+      root8: digits.slice(0, 8),
+    };
+  }
+
+  if (allDigits.length === 11) {
+    return {
+      digits: allDigits,
+      type: 'cpf',
+      formatted: allDigits.replace(/^(\d{3})(\d{3})(\d{3})(\d{2})$/, '$1.$2.$3-$4'),
+      root8: '',
+    };
+  }
+
+  return empty;
+}
+
+/**
+ * Formata CNPJ (XX.XXX.XXX/XXXX-XX) ou CPF (XXX.XXX.XXX-XX).
+ */
+export function formatCpfCnpj(raw: unknown): string {
+  return normalizeCpfCnpj(raw).formatted;
 }
 
 /**

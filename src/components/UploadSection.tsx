@@ -15,6 +15,7 @@ import {
   FileCheck2,
 } from 'lucide-react';
 import { FileData, StageKey, STAGES_CONFIG } from '../types';
+import { isManualPpsXlsx } from '../utils/sourceDateUtils';
 
 interface UploadSectionProps {
   files: FileData[];
@@ -369,6 +370,41 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
             {files.map((fileData) => {
               const currentStage = fileData.stage || 'outros';
               const stageConfig = STAGES_CONFIG[currentStage] || STAGES_CONFIG.outros;
+              const isLiquidationStage =
+                currentStage === 'obedece' || currentStage === 'nao_obedece';
+
+              const hasCeHeader =
+                Boolean(fileData.detectedCeCol) ||
+                (fileData.headers || []).some((h) => {
+                  const nh = String(h || '')
+                    .normalize('NFD')
+                    .replace(/[\u0300-\u036f]/g, '')
+                    .toLowerCase()
+                    .trim();
+                  return (
+                    nh === 'ce' ||
+                    nh.includes('despesa certificada') ||
+                    nh.includes('certificacao') ||
+                    nh.includes('num ce') ||
+                    nh.includes('numero ce') ||
+                    nh.includes('n ce')
+                  );
+                });
+
+              const hasCeInSampleRows =
+                !hasCeHeader &&
+                isLiquidationStage &&
+                (fileData.rows || []).slice(0, 30).some((row) =>
+                  Object.values(row || {}).some(
+                    (val) => typeof val === 'string' && /\b\d{4}CE\d+\b/i.test(val)
+                  )
+                );
+
+              const missingCeWarning =
+                isLiquidationStage &&
+                (fileData.rows || []).length > 0 &&
+                !hasCeHeader &&
+                !hasCeInSampleRows;
 
               return (
                 <div
@@ -383,7 +419,9 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
                           {fileData.fileName}
                         </p>
                         <p className="text-[11px] text-slate-500 font-medium">
-                          {fileData.rows.length} registros no arquivo
+                          {fileData.rows.length === 1
+                            ? '1 registro no arquivo'
+                            : `${fileData.rows.length} registros no arquivo`}
                         </p>
                       </div>
                     </div>
@@ -400,6 +438,24 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
                     </button>
                   </div>
 
+                  {(fileData.isIgnoredManualFile || isManualPpsXlsx(fileData.fileName)) && (
+                    <div className="bg-white border border-amber-300 rounded-lg px-3 py-2 flex items-start gap-2 text-xs text-slate-700">
+                      <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                      <span>
+                        Arquivo manual não usado — os valores oficiais de PPs vêm exclusivamente do relatório mais recente da Base de PPs (SIGEF).
+                      </span>
+                    </div>
+                  )}
+
+                  {missingCeWarning && (
+                    <div className="bg-white border border-amber-300 rounded-lg px-3 py-2 flex items-start gap-2 text-xs text-slate-700">
+                      <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                      <span>
+                        Coluna de CE (Despesa Certificada) não encontrada nesta planilha de liquidação. Verifique o arquivo ou use &ldquo;Ajustar Colunas&rdquo;.
+                      </span>
+                    </div>
+                  )}
+
                   {/* Stage Tag Selector & Mapping button */}
                   <div className="pt-2 border-t border-slate-200/60 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px]">
                     <div className="flex items-center gap-1.5">
@@ -409,23 +465,23 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
                         onChange={(e) =>
                           onChangeFileStage && onChangeFileStage(fileData.id, e.target.value as StageKey)
                         }
-                        className={`text-[10px] font-bold px-2 py-1 rounded-lg border cursor-pointer ${stageConfig?.badgeText || 'bg-slate-100 text-slate-800'}`}
+                        className={`text-xs font-medium px-2 py-1 rounded-lg border cursor-pointer ${stageConfig?.badgeText || 'bg-slate-100 text-slate-800'}`}
                       >
-                        <option value="base_pps">📁 Base de PPs (Relatório SIGEF)</option>
-                        <option value="obedece">🔵 Liquidação - Obedece</option>
-                        <option value="nao_obedece">🟠 Liquidação - Não Obedece</option>
-                        <option value="ordem_bancaria">🟢 Detalhamento de Pagamentos (Listar OB)</option>
-                        <option value="natureza_despesa">🟣 Natureza da Despesa</option>
-                        <option value="publicacao">📜 NLs para Publicação</option>
-                        <option value="outros">⚪ Outras / Geral</option>
+                        <option value="base_pps">Base de PPs (Relatório SIGEF)</option>
+                        <option value="obedece">Liquidação - Obedece</option>
+                        <option value="nao_obedece">Liquidação - Não Obedece</option>
+                        <option value="ordem_bancaria">Detalhamento de Pagamentos (Listar OB)</option>
+                        <option value="natureza_despesa">Natureza da Despesa</option>
+                        <option value="publicacao">NLs para Publicação</option>
+                        <option value="outros">Outras / Geral</option>
                       </select>
                     </div>
 
                     <button
                       onClick={() => onOpenColumnMapModal(fileData.id)}
-                      className="text-emerald-700 font-bold hover:underline flex items-center gap-1 cursor-pointer shrink-0 self-end sm:self-auto"
+                      className="text-emerald-700 font-semibold hover:underline flex items-center gap-1 cursor-pointer shrink-0 self-end sm:self-auto text-xs"
                     >
-                      <Settings2 className="w-3 h-3" />
+                      <Settings2 className="w-3.5 h-3.5" />
                       <span>Ajustar Colunas</span>
                     </button>
                   </div>
@@ -439,7 +495,11 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
       {/* Action Button */}
       <div className="pt-2 flex flex-col sm:flex-row items-center justify-between gap-4">
         <p className="text-xs text-slate-500 font-medium">
-          Status: <strong>{files.length} planilha(s)</strong> prontas para consolidação.
+          Status:{' '}
+          <strong>
+            {files.length === 1 ? '1 planilha pronta' : `${files.length} planilhas prontas`}
+          </strong>{' '}
+          para consolidação.
         </p>
 
         <button

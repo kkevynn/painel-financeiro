@@ -169,7 +169,11 @@ export const ModalConciliacaoNlPp: React.FC<ModalConciliacaoNlPpProps> = ({
       setConciliacoes(conciliacaoNlPpService.getConciliacoes());
       setRegrasRetencao(conciliacaoNlPpService.getRegrasRetencao());
       const count = conciliacaoNlPpService.getConciliacoes().length;
-      setFeedbackMsg(`Conciliação finalizada! ${count} vínculo(s) identificado(s).`);
+      setFeedbackMsg(
+        count === 1
+          ? 'Conciliação finalizada! 1 vínculo identificado.'
+          : `Conciliação finalizada! ${count} vínculos identificados.`
+      );
       setIsScanning(false);
       setTimeout(() => setFeedbackMsg(null), 3500);
     }, 40);

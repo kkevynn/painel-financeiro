@@ -1,121 +1,257 @@
-import React from 'react';
-import { Users, Wallet, CheckCircle2, AlertCircle, FileCheck2 } from 'lucide-react';
-import { DashboardMetrics } from '../types';
+import React, { useMemo, useState } from 'react';
+import { ChevronDown, ChevronUp } from 'lucide-react';
+import { DashboardMetrics, FileData } from '../types';
 import { formatBRL } from '../utils/excelParser';
+import { buildSourcesFreshnessSummary } from '../utils/sourceDateUtils';
 
 interface KpiCardsProps {
   metrics: DashboardMetrics;
+  files?: FileData[];
 }
 
-export const KpiCards: React.FC<KpiCardsProps> = ({ metrics }) => {
+function pluralize(count: number, singular: string, plural: string): string {
+  return count === 1 ? `1 ${singular}` : `${count} ${plural}`;
+}
+
+export const KpiCards: React.FC<KpiCardsProps> = ({ metrics, files = [] }) => {
+  const [obsOpen, setObsOpen] = useState(false);
+
   const {
     grandTotalValue,
     consolidatedSuppliers,
     totalPpProntas = 0,
     totalLiqObedece = 0,
     totalLiqNaoObedece = 0,
+    totalAPagarSemOb = 0,
+    totalPagoAno = 0,
+    totalPagoAguardandoPp = 0,
+    countPagoAguardandoPp = 0,
+    dataObservations,
   } = metrics;
 
   const uniqueFavorecidosCount = consolidatedSuppliers?.length || 0;
-  const formattedGrandTotal = formatBRL(grandTotalValue);
+  const basePpsValue = metrics.totalBasePps ?? totalPpProntas;
+
+  const freshness = useMemo(() => buildSourcesFreshnessSummary(files), [files]);
+
+  const ppncAntigasCount = dataObservations?.ppncAntigasCount || 0;
+  const ppncAntigasValue = dataObservations?.ppncAntigasValue || 0;
+  const ppncSemDataCount = dataObservations?.ppncSemDataCount || 0;
+  const ppncSemDataValue = dataObservations?.ppncSemDataValue || 0;
+
+  const observationLines = useMemo(() => {
+    const lines: Array<{ key: string; text: string; detail?: string }> = [];
+    if (!dataObservations) return lines;
+
+    if (dataObservations.problemaBancoCount > 0) {
+      lines.push({
+        key: 'problema_banco',
+        text: `${pluralize(dataObservations.problemaBancoCount, 'PP rejeitada pelo banco (RJ)', 'PPs rejeitadas pelo banco (RJ)')} (fora dos totais)`,
+        detail: formatBRL(dataObservations.problemaBancoValue),
+      });
+    }
+
+    if (ppncAntigasCount > 0 || ppncSemDataCount > 0) {
+      const mainText =
+        ppncAntigasCount > 0
+          ? `${pluralize(ppncAntigasCount, 'PP aguardando confirmação há mais de 15 dias', 'PPs aguardando confirmação há mais de 15 dias')} (${formatBRL(ppncAntigasValue)}): podem precisar de regularização no SIGEF`
+          : `${pluralize(ppncSemDataCount, 'PP aguardando confirmação sem data de OB', 'PPs aguardando confirmação sem data de OB')} (${formatBRL(ppncSemDataValue)})`;
+      const detailParts: string[] = [];
+      if (ppncAntigasCount > 0 && ppncSemDataCount > 0) {
+        detailParts.push(
+          `sem data: ${pluralize(ppncSemDataCount, 'PP', 'PPs')} (${formatBRL(ppncSemDataValue)})`
+        );
+      }
+      lines.push({
+        key: 'ppnc_antigas',
+        text: mainText,
+        detail: detailParts.length > 0 ? detailParts.join(' · ') : undefined,
+      });
+    }
+
+    for (const unk of dataObservations.unknownSituations || []) {
+      lines.push({
+        key: `unk_${unk.sigla}`,
+        text: `Situação não reconhecida: ${unk.sigla}`,
+        detail: `${pluralize(unk.count, 'registro', 'registros')} · ${formatBRL(unk.value)} (fora dos totais)`,
+      });
+    }
+
+    if (dataObservations.onlyInOlderBasePpsCount > 0) {
+      lines.push({
+        key: 'older_base_pps',
+        text: `${pluralize(dataObservations.onlyInOlderBasePpsCount, 'PP aparece', 'PPs aparecem')} só em relatórios antigos`,
+        detail: `${formatBRL(dataObservations.onlyInOlderBasePpsValue)} (fora dos totais)`,
+      });
+    }
+
+    if (dataObservations.staleQueueNlCount > 0) {
+      lines.push({
+        key: 'stale_nl',
+        text: `${pluralize(dataObservations.staleQueueNlCount, 'NL na fila já com PP gerada', 'NLs na fila já com PP gerada')} (fila desatualizada)`,
+        detail: `${formatBRL(dataObservations.staleQueueNlValue)} excluídos para evitar contagem dupla`,
+      });
+    }
+
+    if (dataObservations.ignoredManualFiles && dataObservations.ignoredManualFiles.length > 0) {
+      lines.push({
+        key: 'ignored_manual',
+        text: `Arquivo manual não usado: ${dataObservations.ignoredManualFiles.join(', ')}`,
+      });
+    }
+
+    return lines;
+  }, [dataObservations, ppncAntigasCount, ppncAntigasValue, ppncSemDataCount, ppncSemDataValue]);
 
   return (
-    <div className="space-y-6 cls-stable">
-      
-      {/* 1. CARD PRINCIPAL (BANNER ESCURO COM RESUMO GERAL) */}
-      <div className="bg-gradient-to-r from-[#064e3b] via-[#047857] to-[#059669] rounded-2xl p-6 sm:p-8 min-h-[124px] text-white shadow-xl shadow-emerald-950/20 relative overflow-hidden cls-stable">
-        {/* Decorative background curves */}
-        <div className="absolute -right-10 -top-10 w-64 h-64 bg-white/5 rounded-full blur-2xl pointer-events-none" />
-        <div className="absolute right-40 -bottom-20 w-80 h-80 bg-emerald-300/10 rounded-full blur-3xl pointer-events-none" />
-
-        <div className="relative z-10 flex flex-col xl:flex-row xl:items-center justify-between gap-6">
-          <div className="min-w-0 flex-1">
-            <h2 className="text-2xl md:text-3xl font-black text-white tracking-tight">
-              Visão Geral de Credores e Liquidações
-            </h2>
-          </div>
-
-          {/* Valor Total Destaque Box */}
-          <div className="bg-black/20 backdrop-blur-md p-5 rounded-2xl border border-white/10 w-full xl:w-auto xl:min-w-[260px] shrink-0 min-w-0 flex flex-col justify-center">
-            <div className="flex items-center space-x-2 text-emerald-200 mb-1">
-              <Wallet className="w-5 h-5 text-emerald-300 shrink-0" />
-              <span className="text-xs font-bold uppercase tracking-wider">Valor Total</span>
+    <div className="space-y-4 cls-stable">
+      {/* Resumo principal plano */}
+      <div className="bg-white border border-slate-200 rounded-lg p-5 sm:p-6 flex flex-col md:flex-row md:items-center justify-between gap-4 cls-stable">
+        <div className="min-w-0">
+          <p className="text-xs text-slate-500">Consolidado em andamento</p>
+          <h2 className="text-xl font-semibold text-slate-900 tracking-tight mt-0.5">
+            Visão geral de credores e liquidações
+          </h2>
+          {freshness.formattedLine && (
+            <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px] text-slate-500">
+              <span>{freshness.formattedLine}</span>
+              {freshness.hasStaleSource && (
+                <span className="px-1.5 py-0.5 rounded border border-amber-300 bg-amber-50 text-amber-800 font-medium">
+                  dados desatualizados
+                </span>
+              )}
             </div>
-            <div
-              className="text-2xl sm:text-3xl xl:text-4xl font-black text-white font-mono tracking-tight tabular-nums"
-              title={formattedGrandTotal}
-            >
-              {formattedGrandTotal}
-            </div>
+          )}
+          {totalPagoAno > 0 && (
+            <p className="mt-1.5 text-xs text-slate-600 tabular-nums">
+              Pago no ano: <span className="font-semibold text-slate-900">{formatBRL(totalPagoAno)}</span>
+              {countPagoAguardandoPp > 0 && (
+                <span className="text-[11px] text-slate-500">
+                  {' '}
+                  — inclui {formatBRL(totalPagoAguardandoPp)} ({pluralize(countPagoAguardandoPp, 'PP', 'PPs')}) aguardando confirmação da PP
+                </span>
+              )}
+            </p>
+          )}
+        </div>
+
+        <div className="md:text-right shrink-0">
+          <span className="text-xs text-slate-500 block">Valor total</span>
+          <div
+            className="text-2xl sm:text-3xl font-semibold text-slate-900 tabular-nums tracking-tight"
+            title={formatBRL(grandTotalValue)}
+          >
+            {formatBRL(grandTotalValue)}
           </div>
         </div>
       </div>
 
-      {/* 2. CARDS DE ESTÁGIOS E MÉTRICAS */}
+      {/* Cards de estágios neutros */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 cls-stable">
-        
-        {/* Card 1: Base de PPs */}
-        <div className="bg-white rounded-2xl p-5 shadow-xs border border-emerald-200 hover:shadow-md transition-shadow relative overflow-hidden group min-w-0 flex items-center gap-3.5 cls-card">
-          <div className="w-11 h-11 rounded-xl bg-emerald-100 text-emerald-800 flex items-center justify-center shrink-0">
-            <FileCheck2 className="w-5 h-5" />
+        <div className="bg-white rounded-lg p-4 border border-slate-200 min-w-0 space-y-1 cls-card">
+          <div className="flex items-center gap-2 text-xs text-slate-600">
+            <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
+            <span>Base de PPs</span>
           </div>
-          <div className="min-w-0 flex-1">
-            <span className="text-[11px] font-bold text-emerald-800 uppercase tracking-wider block">
-              Base de PPs
-            </span>
-            <div className="text-base sm:text-lg font-black text-emerald-950 tracking-tight font-mono truncate tabular-nums" title={formatBRL(metrics.totalBasePps ?? totalPpProntas)}>
-              {formatBRL(metrics.totalBasePps ?? totalPpProntas)}
-            </div>
+          <div
+            className="text-lg font-semibold text-slate-900 tabular-nums truncate"
+            title={formatBRL(basePpsValue)}
+          >
+            {formatBRL(basePpsValue)}
+          </div>
+          {totalAPagarSemOb > 0 && (
+            <p className="text-[11px] text-slate-500 tabular-nums">
+              A pagar, sem OB: {formatBRL(totalAPagarSemOb)}
+            </p>
+          )}
+        </div>
+
+        <div className="bg-white rounded-lg p-4 border border-slate-200 min-w-0 space-y-1 cls-card">
+          <div className="flex items-center gap-2 text-xs text-slate-600">
+            <span className="w-2 h-2 rounded-full bg-sky-500 shrink-0" />
+            <span>Liquidado — Obedece</span>
+          </div>
+          <div
+            className="text-lg font-semibold text-slate-900 tabular-nums truncate"
+            title={formatBRL(totalLiqObedece)}
+          >
+            {formatBRL(totalLiqObedece)}
           </div>
         </div>
 
-        {/* Card 2: Liquidação Obedece */}
-        <div className="bg-white rounded-2xl p-5 shadow-xs border border-blue-200 hover:shadow-md transition-shadow relative overflow-hidden group min-w-0 flex items-center gap-3.5 cls-card">
-          <div className="w-11 h-11 rounded-xl bg-blue-100 text-blue-800 flex items-center justify-center shrink-0">
-            <CheckCircle2 className="w-5 h-5" />
+        <div className="bg-white rounded-lg p-4 border border-slate-200 min-w-0 space-y-1 cls-card">
+          <div className="flex items-center gap-2 text-xs text-slate-600">
+            <span className="w-2 h-2 rounded-full bg-amber-500 shrink-0" />
+            <span>Liquidado — Não obedece</span>
           </div>
-          <div className="min-w-0 flex-1">
-            <span className="text-[11px] font-bold text-blue-800 uppercase tracking-wider block">
-              Liquidado - Obedece
-            </span>
-            <div className="text-base sm:text-lg font-black text-blue-950 tracking-tight font-mono truncate tabular-nums" title={formatBRL(totalLiqObedece)}>
-              {formatBRL(totalLiqObedece)}
-            </div>
+          <div
+            className="text-lg font-semibold text-slate-900 tabular-nums truncate"
+            title={formatBRL(totalLiqNaoObedece)}
+          >
+            {formatBRL(totalLiqNaoObedece)}
           </div>
         </div>
 
-        {/* Card 3: Liquidação Não Obedece */}
-        <div className="bg-white rounded-2xl p-5 shadow-xs border border-amber-200 hover:shadow-md transition-shadow relative overflow-hidden group min-w-0 flex items-center gap-3.5 cls-card">
-          <div className="w-11 h-11 rounded-xl bg-amber-100 text-amber-800 flex items-center justify-center shrink-0">
-            <AlertCircle className="w-5 h-5" />
+        <div className="bg-white rounded-lg p-4 border border-slate-200 min-w-0 space-y-1 cls-card">
+          <div className="flex items-center gap-2 text-xs text-slate-600">
+            <span className="w-2 h-2 rounded-full bg-slate-400 shrink-0" />
+            <span>Favorecidos</span>
           </div>
-          <div className="min-w-0 flex-1">
-            <span className="text-[11px] font-bold text-amber-800 uppercase tracking-wider block">
-              Liquidado - Não Obedece
-            </span>
-            <div className="text-base sm:text-lg font-black text-amber-950 tracking-tight font-mono truncate tabular-nums" title={formatBRL(totalLiqNaoObedece)}>
-              {formatBRL(totalLiqNaoObedece)}
-            </div>
+          <div className="text-lg font-semibold text-slate-900 tabular-nums">
+            {uniqueFavorecidosCount}
           </div>
         </div>
-
-        {/* Card 4: Favorecidos */}
-        <div className="bg-white rounded-2xl p-5 shadow-xs border border-slate-200 hover:shadow-md transition-shadow relative overflow-hidden group min-w-0 flex items-center gap-3.5 cls-card">
-          <div className="w-11 h-11 rounded-xl bg-slate-100 text-slate-700 flex items-center justify-center shrink-0">
-            <Users className="w-5 h-5" />
-          </div>
-          <div className="min-w-0 flex-1">
-            <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block">
-              Favorecidos
-            </span>
-            <div className="text-xl sm:text-2xl font-black text-slate-900 tracking-tight font-mono tabular-nums">
-              {uniqueFavorecidosCount}
-            </div>
-          </div>
-        </div>
-
       </div>
 
+      {/* Aviso discreto no painel quando houver PPs aguardando confirmação há mais de 15 dias */}
+      {(ppncAntigasCount > 0 || ppncSemDataCount > 0) && (
+        <div className="bg-amber-50/70 border border-amber-200 rounded-lg px-4 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-1 text-xs text-amber-950">
+          <span>
+            {ppncAntigasCount > 0
+              ? `${pluralize(ppncAntigasCount, 'PP aguardando confirmação há mais de 15 dias', 'PPs aguardando confirmação há mais de 15 dias')} (${formatBRL(ppncAntigasValue)}): podem precisar de regularização no SIGEF`
+              : `${pluralize(ppncSemDataCount, 'PP aguardando confirmação sem data de OB', 'PPs aguardando confirmação sem data de OB')} (${formatBRL(ppncSemDataValue)})`}
+          </span>
+          {ppncAntigasCount > 0 && ppncSemDataCount > 0 && (
+            <span className="text-[11px] text-amber-800 tabular-nums shrink-0">
+              Sem data: {pluralize(ppncSemDataCount, 'PP', 'PPs')} ({formatBRL(ppncSemDataValue)})
+            </span>
+          )}
+        </div>
+      )}
+
+      {/* Observações discretas sobre os dados */}
+      {observationLines.length > 0 && (
+        <div className="bg-white border border-slate-200 rounded-lg">
+          <button
+            type="button"
+            onClick={() => setObsOpen((v) => !v)}
+            className="w-full px-4 py-2.5 flex items-center justify-between text-left text-xs font-medium text-slate-700 hover:bg-slate-50 rounded-lg transition cursor-pointer"
+          >
+            <span>Observações sobre os dados ({observationLines.length})</span>
+            {obsOpen ? (
+              <ChevronUp className="w-4 h-4 text-slate-400" />
+            ) : (
+              <ChevronDown className="w-4 h-4 text-slate-400" />
+            )}
+          </button>
+
+          {obsOpen && (
+            <div className="border-t border-slate-200 divide-y divide-slate-100">
+              {observationLines.map((line) => (
+                <div
+                  key={line.key}
+                  className="px-4 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-1 text-xs"
+                >
+                  <span className="text-slate-700">{line.text}</span>
+                  {line.detail && (
+                    <span className="text-[11px] text-slate-500 tabular-nums">{line.detail}</span>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 };

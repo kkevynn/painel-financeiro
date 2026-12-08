@@ -1,12 +1,29 @@
-import * as XLSX from 'xlsx';
-import * as cptable from 'xlsx/dist/cpexcel.full.mjs';
 import { FileData, ConsolidatedSupplier, DashboardMetrics, StageKey } from '../types';
 import { toastAlertService } from './toastAlertService';
 import { backgroundDelay } from './backgroundScheduler';
-
-if (typeof XLSX.set_cptable === 'function') {
-  XLSX.set_cptable(cptable);
-}
+import { loadXlsx } from './lazyLibs';
+import {
+  classifySituacaoSigef,
+  contaComoPago,
+  evaluatePPInProgress,
+  PPNC_ALERTA_DIAS,
+  SituacaoSigefGrupo,
+} from './situacoesSigef';
+import {
+  extractObedeceHeaderSerialDate,
+  isManualPpsXlsx,
+  isMetadataHeaderColumn,
+  selectAuthoritativeBasePps,
+} from './sourceDateUtils';
+import {
+  buildGeneratedPpNlIndex,
+  checkNlAlreadyConvertedToPp,
+} from './nlQueueDedupe';
+import {
+  computeObAgeDays,
+  normalizePpLookupKey,
+} from './obPpStatus';
+import type { OrdemBancariaItem } from './ordemBancariaParser';
 
 export function detectStageFromFileName(fileName: string): StageKey {
   if (!fileName) return 'outros';
@@ -248,140 +265,41 @@ export function isSituacaoAO(situacaoRaw: any): boolean {
 }
 
 /**
- * Checks if a string indicates that a PP/OB was sent to bank (situation changed to PPCB or PPNC)
+ * Verifica se a situação conta como pagamento confirmado no banco usando `contaComoPago`
+ * (PPCB, CB, CM e, quando PPNC_CONTA_COMO_PAGO=true, PPNC e CBNC) ou problema no banco (RJ).
  */
 export function isSituacaoEnviadaBanco(situacaoRaw: any): { isEnviada: boolean; tipo: 'PPCB' | 'PPNC' | null; label: string } {
-  if (situacaoRaw === null || situacaoRaw === undefined) return { isEnviada: false, tipo: null, label: '' };
-  const str = String(situacaoRaw)
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .trim()
-    .toUpperCase();
-  if (!str) return { isEnviada: false, tipo: null, label: '' };
-
-  if (str === 'PPCB' || str.startsWith('PPCB ') || str.startsWith('PPCB-') || str.includes('PPCB')) {
-    return { isEnviada: true, tipo: 'PPCB', label: 'Enviada a Banco (Confirmada - PPCB)' };
+  const cls = classifySituacaoSigef(situacaoRaw, 'PP');
+  if (contaComoPago(cls)) {
+    return {
+      isEnviada: true,
+      tipo: cls.grupo === 'pago_aguardando_pp' ? 'PPNC' : 'PPCB',
+      label: cls.descricao,
+    };
   }
-  if (str === 'PPNC' || str.startsWith('PPNC ') || str.startsWith('PPNC-') || str.includes('PPNC') || str === 'CBNC' || str.startsWith('CBNC')) {
-    return { isEnviada: true, tipo: 'PPNC', label: 'Enviada a Banco (Não Confirmada - PPNC)' };
+  if (cls.grupo === 'pago_aguardando_pp') {
+    return { isEnviada: false, tipo: 'PPNC', label: cls.descricao };
   }
-  if (str.includes('CONFIRMADA BANCO') || str === 'CB' || str === 'CM') {
-    return { isEnviada: true, tipo: 'PPCB', label: 'Confirmada Banco' };
+  if (cls.isProblemaBanco) {
+    return { isEnviada: false, tipo: null, label: cls.descricao };
   }
   return { isEnviada: false, tipo: null, label: '' };
 }
 
 /**
- * Checks if a string indicates a conclusive payment status
- * (e.g. PPCB, CB, CM, LI, LD, II, CONFIRMADA BANCO, PAGO, EFETIVADO)
+ * Verifica se a situação conta como pagamento confirmado via função única `contaComoPago`.
+ * LI, LD, II, OB e "OB EMITIDA" NÃO são pagos — pertencem ao grupo `em_andamento`.
  */
 export function isSituacaoConclusivaPagamento(situacaoRaw: any): boolean {
-  if (situacaoRaw === null || situacaoRaw === undefined) return false;
-  const str = String(situacaoRaw)
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .trim()
-    .toUpperCase();
-  if (!str) return false;
-
-  // Never consider rejection/cancellation as conclusive payment
-  if (
-    str === 'RJ' ||
-    str.startsWith('RJ') ||
-    str === 'PPRJ' ||
-    str.startsWith('PPRJ') ||
-    str === 'CBNC' ||
-    str.startsWith('CBNC') ||
-    str.includes('REJEITAD') ||
-    str.includes('CANCELAD') ||
-    str.includes('DEVOLVID') ||
-    str.includes('ESTORNAD')
-  ) {
-    return false;
-  }
-
-  if (
-    str === 'PPCB' ||
-    str.startsWith('PPCB') ||
-    str === 'CB' ||
-    str.startsWith('CB ') ||
-    str.startsWith('CB-') ||
-    str === 'CM' ||
-    str.startsWith('CM ') ||
-    str.startsWith('CM-') ||
-    str === 'LI' ||
-    str === 'LD' ||
-    str === 'II' ||
-    str === 'OB' ||
-    str === 'PG' ||
-    str === 'PAG' ||
-    str.startsWith('PG ') ||
-    str.startsWith('PAG ') ||
-    str.includes('CONFIRMADA BANCO') ||
-    str.includes('CONFIRMADO BANCO') ||
-    str.includes('CONFIRMADA NO BANCO') ||
-    str.includes('CONFIRMADO NO BANCO') ||
-    str.includes('CONFIRMADA MANUAL') ||
-    str.includes('PAGAMENTO CONFIRMADO') ||
-    str.includes('PAGTO CONFIRMADO') ||
-    str === 'CONFIRMADA' ||
-    str === 'CONFIRMADO' ||
-    str.startsWith('CONFIRMADA ') ||
-    str.startsWith('CONFIRMADO ') ||
-    str === 'PAGO' ||
-    str === 'PAGA' ||
-    str.startsWith('PAGO ') ||
-    str.startsWith('PAGA ') ||
-    str.includes('PAGO NO BANCO') ||
-    str.includes('LIQUIDADO E PAGO') ||
-    str.includes('LIQUIDADA E PAGA') ||
-    str.includes('EFETIVADO') ||
-    str.includes('EFETIVADA') ||
-    str.includes('BAIXADO') ||
-    str.includes('BAIXADA') ||
-    str.includes('CREDITADO') ||
-    str.includes('CREDITADA') ||
-    str.includes('COMPENSADO') ||
-    str.includes('COMPENSADA') ||
-    str.includes('QUITADO') ||
-    str.includes('QUITADA') ||
-    str.includes('PROCESSADO NO BANCO') ||
-    str.includes('OB EMITIDA') ||
-    str.includes('ORDEM BANCARIA EMITIDA')
-  ) {
-    return true;
-  }
-  return false;
+  return contaComoPago(classifySituacaoSigef(situacaoRaw, 'PP'));
 }
 
 /**
- * Checks if a string indicates a rejected or cancelled bank status (Alert Crítico)
- * (e.g. RJ, PPRJ, REJEITADA, CANCELADA, DEVOLVIDA, ESTORNADA)
+ * Verifica se a situação indica encerramento (C, PPRJ, REPP, RENE) ou problema no banco (RJ).
  */
 export function isSituacaoRejeitadaOuCancelada(situacaoRaw: any): boolean {
-  if (situacaoRaw === null || situacaoRaw === undefined) return false;
-  const str = String(situacaoRaw)
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .trim()
-    .toUpperCase();
-  if (!str) return false;
-
-  if (
-    str === 'RJ' ||
-    str.startsWith('RJ ') ||
-    str.startsWith('RJ-') ||
-    str === 'PPRJ' ||
-    str.startsWith('PPRJ') ||
-    str.includes('REJEITAD') ||
-    str.includes('CANCELAD') ||
-    str.includes('ESTORNAD') ||
-    str.includes('DEVOLVID') ||
-    str.includes('INCONSIST')
-  ) {
-    return true;
-  }
-  return false;
+  const cls = classifySituacaoSigef(situacaoRaw, 'PP');
+  return cls.isEncerrada || cls.isProblemaBanco;
 }
 
 /**
@@ -505,87 +423,62 @@ export function isTotalizadorRow(
   return false;
 }
 
+export interface AOValidationResult {
+  isAO: boolean;
+  isValid: boolean;
+  isAPagar?: boolean;
+  missingFields: string[];
+  reasonLabel: string;
+  warnings?: string[];
+}
+
 /**
- * Checks if a record meets the strict criteria for PPs Prontas:
- * 1. Must be in AO situation (Associada 2 Ordenadores / PP Pronta)
- * 2. Must have all 5 columns complete and valid:
- *    - Número (PP/documento)
- *    - OB (Ordem Bancária)
- *    - Favorecido (Credor)
- *    - Nota Empenho (NE)
- *    - Valor (> 0)
+ * Regra única compartilhada (painel principal, extrato, recorrência) delegada
+ * para `evaluatePPInProgress` em `situacoesSigef.ts`:
+ * - Aceita todas as situações de `em_andamento` (AO, OB, LD, LI, II, EI, EN, SD, SI, OP, OS, LA, SA).
+ * - Exige: número da PP, OB, favorecido e valor > 0.
+ * - Nota de empenho e fonte NÃO são obrigatórias (geram aviso quando ausentes, sem excluir da soma).
+ * - Situação AP (A pagar, sem OB) é sinalizada via `isAPagar` para a linha de apoio separada.
  */
+export function evaluatePPProntaAO(params: {
+  situacaoRaw: any;
+  numeroRaw: any;
+  obRaw: any;
+  favorecidoRaw: any;
+  notaEmpenhoRaw?: any;
+  fonteRecursoRaw?: any;
+  valor: number;
+}): AOValidationResult {
+  const res = evaluatePPInProgress({
+    situacaoRaw: params.situacaoRaw,
+    numeroPP: params.numeroRaw,
+    ordemBancaria: params.obRaw,
+    favorecido: params.favorecidoRaw,
+    notaEmpenho: params.notaEmpenhoRaw,
+    fonteRecurso: params.fonteRecursoRaw,
+    valor: params.valor,
+  });
+
+  return {
+    isAO: res.classification.isEmAndamento,
+    isValid: res.countsAsEmAndamento,
+    isAPagar: res.countsAsAPagar,
+    missingFields: res.missingFields,
+    reasonLabel: res.reason,
+    warnings: res.warnings,
+  };
+}
+
 export function isPPProntaAOValida(params: {
   situacaoRaw: any;
   numeroRaw: any;
   obRaw: any;
   favorecidoRaw: any;
-  notaEmpenhoRaw: any;
+  notaEmpenhoRaw?: any;
+  fonteRecursoRaw?: any;
   valor: number;
 }): boolean {
-  const { situacaoRaw, numeroRaw, obRaw, favorecidoRaw, notaEmpenhoRaw, valor } = params;
-
-  // 1. Deve estar na situação AO
-  if (!isSituacaoAO(situacaoRaw)) {
-    return false;
-  }
-
-  // 2. Valor deve ser positivo e válido
-  if (typeof valor !== 'number' || isNaN(valor) || valor <= 0) {
-    return false;
-  }
-
-  // 3. Número deve estar preenchido
-  const numStr = String(numeroRaw || '').trim();
-  if (
-    !numStr ||
-    numStr === '-' ||
-    numStr === '0' ||
-    numStr === 'N/I' ||
-    /^(numero|número|total|pp|ordem)$/i.test(numStr)
-  ) {
-    return false;
-  }
-
-  // 4. OB deve estar preenchida
-  const obStr = String(obRaw || '').trim();
-  if (
-    !obStr ||
-    obStr === '-' ||
-    obStr === '0' ||
-    obStr === 'N/I' ||
-    /^(ob|ordem|total|bancaria|bancária)$/i.test(obStr)
-  ) {
-    return false;
-  }
-
-  // 5. Favorecido deve estar preenchido e ser válido (não resumo/total)
-  const favStr = String(favorecidoRaw || '').trim();
-  if (
-    !favStr ||
-    favStr === '-' ||
-    favStr === '0' ||
-    favStr === 'N/I' ||
-    favStr.toUpperCase() === 'NÃO INFORMADO' ||
-    favStr.toUpperCase() === 'NAO INFORMADO' ||
-    /^(total|subtotal|resumo|saldo|relatorio|relatório)/i.test(favStr)
-  ) {
-    return false;
-  }
-
-  // 6. Nota de Empenho deve estar preenchida
-  const neStr = String(notaEmpenhoRaw || '').trim();
-  if (
-    !neStr ||
-    neStr === '-' ||
-    neStr === '0' ||
-    neStr === 'N/I' ||
-    /^(ne|nota|empenho|total)$/i.test(neStr)
-  ) {
-    return false;
-  }
-
-  return true;
+  return evaluatePPProntaAO(params).isValid;
 }
 
 /**
@@ -1866,17 +1759,25 @@ export function analyzeColumnsForStage(
       }
     }
   } else if (stage === 'natureza_despesa') {
-    // Natureza: Look for natureza column in headers or 3.3.90... / 3390... in content
+    // Natureza / Célula: Look for natureza, subelemento, elemento, celula or MCASP codes (3.3.90..., 3390..., 4.4.90..., 3350..., 3190...)
     for (const h of headers) {
       const norm = normalize(h);
-      if (norm.includes('natureza') || norm.includes('elemento')) {
+      if (
+        norm.includes('natureza') ||
+        norm.includes('subelemento') ||
+        norm.includes('elemento') ||
+        norm.includes('celula') ||
+        norm.includes('item de despesa') ||
+        norm.includes('item despesa')
+      ) {
         naturezaCol = h;
         break;
       }
     }
     if (!naturezaCol && sample.length > 0) {
+      const mcaspRe = /\b[34]\s*\.\s*[134]\s*\.\s*\d{2}\s*\.\s*\d{2}(?:\s*\.\s*\d{2})?\b|\b(?:31|33|44)(?:40|41|50|71|90|91)\d{2,4}\b/;
       for (const h of headers) {
-        if (sample.some((r) => /\b3\.\d\.\d{2}\.\d{2}\b|\b3390\d+\b/.test(String(r[h] || '')))) {
+        if (sample.some((r) => mcaspRe.test(String(r[h] || '')))) {
           naturezaCol = h;
           break;
         }
@@ -2493,6 +2394,8 @@ export async function readSpreadsheetSheets(file: File): Promise<RawSheetResult[
     return indexed.map((x) => x.name);
   };
 
+  const XLSX = await loadXlsx();
+
   // Pass 1 (Metadata only): Discover SheetNames without inflating dense cells for irrelevant tabs
   let targetSheetsFilter: string[] | undefined;
   if (isObsSigefPrincipal || isProcessamentoDeDados) {
@@ -2525,7 +2428,7 @@ export async function readSpreadsheetSheets(file: File): Promise<RawSheetResult[
   }
 
   // Strategy A: SheetJS read with maximum performance & low-memory flags
-  let workbook: XLSX.WorkBook | null = null;
+  let workbook: any = null;
   try {
     workbook = XLSX.read(uint8, {
       type: 'array',
@@ -3206,23 +3109,93 @@ export function parseMatrixToFileData(
     }
   }
 
+  const preStageGuess: StageKey = forcedStage || detectStageFromFileName(fileName);
+  const isObedeceOrNaoObedece = preStageGuess === 'obedece' || preStageGuess === 'nao_obedece';
+  const sourceExtractedAtIso = isObedeceOrNaoObedece
+    ? extractObedeceHeaderSerialDate(matrix)
+    : undefined;
+
   const rawHeaderRow = matrix[bestHeaderRowIndex] || [];
   const headerCountMap: Record<string, number> = {};
-  const headers: string[] = rawHeaderRow.map((cell, idx) => {
-    let name = String(cell ?? '').trim();
-    if (!name) name = `Coluna_${idx + 1}`;
+  const validColIndices: number[] = [];
+  const headers: string[] = [];
+
+  rawHeaderRow.forEach((cell, idx) => {
+    const rawName = String(cell ?? '').trim();
+    // Em Obedece / Não obedece, ignora células numéricas de data serial, "Ultima atualização" e totalizadores como coluna de dados
+    if (isObedeceOrNaoObedece && rawName && isMetadataHeaderColumn(rawName)) {
+      return;
+    }
+    let name = rawName || `Coluna_${idx + 1}`;
     if (headerCountMap[name]) {
       headerCountMap[name]++;
-      return `${name}_${headerCountMap[name]}`;
+      name = `${name}_${headerCountMap[name]}`;
+    } else {
+      headerCountMap[name] = 1;
     }
-    headerCountMap[name] = 1;
-    return name;
+    validColIndices.push(idx);
+    headers.push(name);
   });
+
+  const isNaturezaReport = preStageGuess === 'natureza_despesa';
+  const mcaspBannerRe = /\b[34]\s*\.\s*[134]\s*\.\s*\d{2}\s*\.\s*\d{2}(?:\s*\.\s*\d{2})?\b|\b(?:31|33|44)(?:40|41|50|71|90|91)\d{2,4}\b/;
+
+  const extractCelulaBannerFromRow = (rowCells: any[]): string => {
+    const texts = rowCells
+      .map((c) => String(c ?? '').trim())
+      .filter((t) => t.length > 0);
+    if (texts.length === 0) return '';
+    const joined = texts.join(' - ');
+    const normJoined = joined
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase();
+
+    // Se a linha contém uma Nota de Empenho (\d{4}NE\d+) ou CNPJ de credor, é linha de dado, não cabeçalho de grupo
+    if (/\b\d{4}NE\d+\b/i.test(joined) || /\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2}/.test(joined)) {
+      return '';
+    }
+    if (normJoined.startsWith('total') || normJoined.startsWith('subtotal')) {
+      return '';
+    }
+
+    if (
+      mcaspBannerRe.test(joined) ||
+      normJoined.startsWith('celula') ||
+      normJoined.includes('celula orcament') ||
+      normJoined.startsWith('natureza') ||
+      normJoined.includes('natureza da despesa') ||
+      normJoined.includes('natureza de despesa') ||
+      normJoined.startsWith('subelemento') ||
+      normJoined.startsWith('elemento de despesa')
+    ) {
+      return joined;
+    }
+    return '';
+  };
+
+  let activeCelulaBanner = '';
+  let usedCelulaBannerCol = false;
+  if (isNaturezaReport) {
+    // Verifica se há uma célula/natureza informada logo acima do cabeçalho da tabela
+    for (let r = 0; r < bestHeaderRowIndex; r++) {
+      const banner = extractCelulaBannerFromRow(matrix[r] || []);
+      if (banner) activeCelulaBanner = banner;
+    }
+  }
 
   const jsonRows: Record<string, any>[] = [];
   for (let r = bestHeaderRowIndex + 1; r < matrix.length; r++) {
     const row = matrix[r];
     if (!Array.isArray(row) || row.length === 0) continue;
+
+    if (isNaturezaReport) {
+      const maybeBanner = extractCelulaBannerFromRow(row);
+      if (maybeBanner) {
+        activeCelulaBanner = maybeBanner;
+        continue;
+      }
+    }
 
     // Check if this row is a repeated table header row (common in multi-page SIGEF exports)
     const isRepeatedHeader =
@@ -3244,10 +3217,11 @@ export function parseMatrixToFileData(
 
     const rowObj: Record<string, any> = {};
     let hasAnyData = false;
-    for (let colIdx = 0; colIdx < headers.length; colIdx++) {
+    for (let hIdx = 0; hIdx < headers.length; hIdx++) {
+      const colIdx = validColIndices[hIdx];
       const val = row[colIdx];
       if (val !== null && val !== undefined && val !== '') {
-        rowObj[headers[colIdx]] = val;
+        rowObj[headers[hIdx]] = val;
         if (typeof val !== 'string' || val.trim() !== '') {
           hasAnyData = true;
         }
@@ -3312,8 +3286,16 @@ export function parseMatrixToFileData(
     }
 
     if (!isSummaryCell && !isSigefPageOrAdministrativeRow(row)) {
+      if (isNaturezaReport && activeCelulaBanner) {
+        rowObj['__celula_natureza__'] = activeCelulaBanner;
+        usedCelulaBannerCol = true;
+      }
       jsonRows.push(rowObj);
     }
+  }
+
+  if (usedCelulaBannerCol && !headers.includes('__celula_natureza__')) {
+    headers.push('__celula_natureza__');
   }
 
   if (jsonRows.length === 0) {
@@ -3362,7 +3344,7 @@ export function parseMatrixToFileData(
   } = analyzeColumnsForStage(headers, jsonRows, autoStage);
 
   // Filtro estrito de subtotais ocultos do SIGEF EXCLUSIVAMENTE para Base de PPs / PPs Prontas.
-  // Planilhas funcionais (obedece, nao_obedece, publicacao, natureza_despesa, ordem_bancaria) NÃO exigem PP ou OB preenchidos por linha.
+  // Em Não Obedece, ignora linhas vazias sem NL e sem valor (ex.: ~3.400 linhas em branco da planilha).
   const isBasePpsStage = autoStage === 'base_pps' || autoStage === 'pp_prontas';
   let finalRows = jsonRows;
   if (isBasePpsStage) {
@@ -3378,6 +3360,18 @@ export function parseMatrixToFileData(
       }
       // Descartar se a coluna Nota Empenho contiver apenas os 4 dígitos de um ano (ex: 2025, 2026)
       if (rawNe && /^\d{4}$/.test(rawNe)) {
+        return false;
+      }
+      return true;
+    });
+  } else if (autoStage === 'nao_obedece') {
+    finalRows = jsonRows.filter((r) => {
+      const rawNum = numeroCol ? String(r[numeroCol] ?? '').trim() : '';
+      const hasNlToken =
+        Boolean(rawNum && /NL\d+/i.test(rawNum)) ||
+        Object.values(r).some((v) => typeof v === 'string' && /\b20\d{2}NL\d{3,}\b/i.test(v));
+      const val = valorCol ? parseCurrencyValue(r[valorCol]) : 0;
+      if (!hasNlToken && val <= 0) {
         return false;
       }
       return true;
@@ -3423,6 +3417,9 @@ export function parseMatrixToFileData(
     detectedNfCol: nfCol,
     stage: autoStage,
     totalCount: finalRows.length,
+    sourceExtractedAtIso,
+    importedAtIso: new Date().toISOString(),
+    isIgnoredManualFile: isManualPpsXlsx(fileName),
   };
 }
 
@@ -3555,13 +3552,23 @@ export function resolveEffectiveFavorecidoCol(file: FileData): string {
 }
 
 // Consolidate data from all uploaded files into supplier list
-export function processUploadedFiles(files: FileData[]): DashboardMetrics {
+export function processUploadedFiles(
+  files: FileData[],
+  ordensBancariasList?: OrdemBancariaItem[] | null,
+  referenceDate: Date = new Date()
+): DashboardMetrics {
   if (!files || files.length === 0) {
     return {
       grandTotalValue: 0,
       grandTotalCount: 0,
       totalBasePps: 0,
       totalPpProntas: 0,
+      totalAPagarSemOb: 0,
+      countAPagarSemOb: 0,
+      totalProblemaBanco: 0,
+      countProblemaBanco: 0,
+      totalPagoAguardandoPp: 0,
+      countPagoAguardandoPp: 0,
       totalLiqObedece: 0,
       totalLiqNaoObedece: 0,
       totalOutros: 0,
@@ -3572,6 +3579,30 @@ export function processUploadedFiles(files: FileData[]): DashboardMetrics {
       isProcessed: false,
     };
   }
+
+  // Seleciona o relatório mais recente da Base de PPs como única autoridade de situação das PPs
+  // e ignora a planilha manual PPs.xlsx
+  const basePpsSelection = selectAuthoritativeBasePps(files);
+  const authoritativeBasePpsId = basePpsSelection.latestFile?.id || null;
+  const nlQueueIndex = buildGeneratedPpNlIndex(files);
+
+  // Índice de Data Referência da OB por PP (para alerta de PPNC/CBNC há mais de 15 dias)
+  const obDateByPp = new Map<string, { dataReferencia?: string; dataIso?: string }>();
+  if (Array.isArray(ordensBancariasList) && ordensBancariasList.length > 0) {
+    for (const ob of ordensBancariasList) {
+      const ppKey = normalizePpLookupKey(ob.pp);
+      if (!ppKey || obDateByPp.has(ppKey)) continue;
+      if (ob.dataReferencia || ob.dataIso) {
+        obDateByPp.set(ppKey, { dataReferencia: ob.dataReferencia, dataIso: ob.dataIso });
+      }
+    }
+  }
+
+  // Estatísticas de observações sobre os dados
+  const unknownSitStats = new Map<string, { count: number; value: number }>();
+  let staleQueueNlCount = 0;
+  let staleQueueNlValue = 0;
+  let totalQueueNlCount = 0;
 
   // Canonical transaction store across all files:
   // Ensures that when the user keeps previous files loaded, identical records/documents (PP, OB, NL)
@@ -3589,12 +3620,16 @@ export function processUploadedFiles(files: FileData[]): DashboardMetrics {
       rawOB: string;
       rawNE: string;
       rawSit: string;
+      situacaoGrupo: SituacaoSigefGrupo;
+      situacaoSigla: string;
       isAO: boolean;
       enviadaInfo: ReturnType<typeof isSituacaoEnviadaBanco>;
       isPPProntaValida: boolean;
+      isAPagarValida: boolean;
       hasAllSixColumns: boolean;
       fileHasSituacaoValues: boolean;
       isConclusivoPago: boolean;
+      isPagoAguardandoPp: boolean;
       shouldCountInTotals: boolean;
       favNEInfo?: { cnpj: string; name: string } | null;
       obsList: string[];
@@ -3606,6 +3641,9 @@ export function processUploadedFiles(files: FileData[]): DashboardMetrics {
 
   // Maps to capture supplier classifications from natureza_despesa and fonte_recurso from ordem_bancaria without altering official statuses or financial totals
   const supplierNaturezasMap: Record<string, Set<string>> = {};
+  const naturezasByCnpjRoot8: Record<string, Set<string>> = {};
+  const naturezasByNormName: Record<string, Set<string>> = {};
+  const naturezasByNe: Record<string, Set<string>> = {};
   const supplierEmpenhosMap: Record<string, Set<string>> = {};
   const supplierFontesAuxMap: Record<string, Record<string, number>> = {};
   const fonteByObMap = new Map<string, string>();
@@ -3615,6 +3653,16 @@ export function processUploadedFiles(files: FileData[]): DashboardMetrics {
 
   // Pass 1: Extract, deduplicate, and upsert records into canonical transaction database
   files.forEach((file) => {
+    const stage: StageKey = file.stage || detectStageFromFileName(file.fileName);
+    const isBasePpsFile = stage === 'base_pps' || stage === 'pp_prontas';
+    // Ignora planilha manual PPs.xlsx e relatórios antigos da Base de PPs (apenas o mais recente entra nos totais)
+    if (file.isIgnoredManualFile || isManualPpsXlsx(file.fileName)) {
+      return;
+    }
+    if (isBasePpsFile && authoritativeBasePpsId && file.id !== authoritativeBasePpsId) {
+      return;
+    }
+
     const favCol = resolveEffectiveFavorecidoCol(file);
     const valCol = file.detectedValorCol;
     const cnpjCol = file.detectedCnpjCol;
@@ -3622,7 +3670,6 @@ export function processUploadedFiles(files: FileData[]): DashboardMetrics {
     const obCol = file.detectedObCol;
     const neCol = file.detectedNotaEmpenhoCol;
     const favNeCol = file.detectedFavorecidoNECol;
-    const stage: StageKey = file.stage || detectStageFromFileName(file.fileName);
     const isObSourceFile = stage === 'ordem_bancaria' || detectStageFromFileName(file.fileName) === 'ordem_bancaria';
 
     // Pre-cache fallback columns from file.headers (or first row) once per file to avoid Object.keys inside row loops
@@ -3806,12 +3853,34 @@ export function processUploadedFiles(files: FileData[]): DashboardMetrics {
         docToGroupKey.set(rawNumero, groupKey);
       }
 
-      // Capturar Natureza da Despesa
+      // Capturar Natureza da Despesa (incluindo célula orçamentária propagada, subelemento ou código MCASP em qualquer célula)
       let natText = '';
       if (natCol && row[natCol]) {
         natText = String(row[natCol]).trim();
       } else if (natFallbackCol && row[natFallbackCol]) {
         natText = String(row[natFallbackCol]).trim();
+      }
+      if ((!natText || natText === '-' || natText === '0') && row['__celula_natureza__']) {
+        natText = String(row['__celula_natureza__']).trim();
+      }
+      if (stage === 'natureza_despesa' && (!natText || natText === '-' || natText === '0')) {
+        for (const [k, v] of Object.entries(row)) {
+          if (typeof v !== 'string') continue;
+          const kn = k.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+          if (
+            kn.includes('celula') ||
+            kn.includes('subelemento') ||
+            kn.includes('elemento') ||
+            kn.includes('item') ||
+            /\b[34]\s*\.\s*[134]\s*\.\s*\d{2}\s*\.\s*\d{2}\b|\b(?:31|33|44)(?:40|41|50|71|90|91)\d{2,4}\b/.test(v)
+          ) {
+            const trimmedVal = v.trim();
+            if (trimmedVal && trimmedVal !== '-' && trimmedVal !== '0') {
+              natText = trimmedVal;
+              break;
+            }
+          }
+        }
       }
 
       // Se for arquivo exclusivo de natureza de despesa ou controle de publicação, não somar no saldo geral de credores
@@ -3819,6 +3888,23 @@ export function processUploadedFiles(files: FileData[]): DashboardMetrics {
         if (natText && natText !== '-' && natText !== '0') {
           if (!supplierNaturezasMap[groupKey]) supplierNaturezasMap[groupKey] = new Set();
           supplierNaturezasMap[groupKey].add(natText);
+
+          // Índices auxiliares para garantir vínculo com CNPJ raiz (somente CNPJ 14 dígitos), nome normalizado e NE
+          if (digits.length === 14) {
+            const r8 = digits.slice(0, 8);
+            if (!naturezasByCnpjRoot8[r8]) naturezasByCnpjRoot8[r8] = new Set();
+            naturezasByCnpjRoot8[r8].add(natText);
+          }
+          const cleanSupName = (name || '').trim().toUpperCase();
+          if (cleanSupName && cleanSupName !== 'NÃO INFORMADO' && cleanSupName.length >= 4) {
+            if (!naturezasByNormName[cleanSupName]) naturezasByNormName[cleanSupName] = new Set();
+            naturezasByNormName[cleanSupName].add(natText);
+          }
+          if (rawNE && rawNE !== '-' && rawNE !== '0') {
+            const neKey = rawNE.trim().toUpperCase();
+            if (!naturezasByNe[neKey]) naturezasByNe[neKey] = new Set();
+            naturezasByNe[neKey].add(natText);
+          }
         }
         if (rawNE && rawNE !== '-' && rawNE !== '0') {
           if (!supplierEmpenhosMap[groupKey]) supplierEmpenhosMap[groupKey] = new Set();
@@ -3833,8 +3919,17 @@ export function processUploadedFiles(files: FileData[]): DashboardMetrics {
       }
 
       if (isObSourceFile) {
-        // Planilha de Ordem Bancária ("OBs - sigef - Principal"): atua exclusivamente como provedora de Fonte de Recursos e chaves OB/PP.
-        // Nunca sobrescreve situações oficiais (rawSit, isAO, enviadaInfo, isPPProntaValida, isConclusivoPago) nem soma nos totais financeiros.
+        // Planilha de Ordem Bancária ("OBs - sigef - Principal"): atua exclusivamente como provedora de Fonte de Recursos, Data Referência e chaves OB/PP.
+        // Nunca sobrescreve situações oficiais nem soma nos totais financeiros.
+        const ppLookup = normalizePpLookupKey(rawNumero);
+        if (ppLookup && !obDateByPp.has(ppLookup)) {
+          const dataCol = file.detectedDataCol;
+          const rawDateCell = dataCol ? row[dataCol] : undefined;
+          if (rawDateCell !== undefined && rawDateCell !== null && String(rawDateCell).trim() !== '') {
+            const s = String(rawDateCell).trim();
+            obDateByPp.set(ppLookup, { dataReferencia: s });
+          }
+        }
         let rawFonte = fonteCol && row[fonteCol] ? String(row[fonteCol]).trim().toUpperCase() : '';
         if (!rawFonte || rawFonte === '-' || rawFonte === '0' || !isFonteString(rawFonte)) {
           for (const cellVal of Object.values(row)) {
@@ -3850,10 +3945,6 @@ export function processUploadedFiles(files: FileData[]): DashboardMetrics {
         if (rawFonte && rawFonte !== '-' && rawFonte !== '0' && isFonteString(rawFonte)) {
           if (obKey) fonteByObMap.set(obKey, rawFonte);
           if (ppKey) fonteByPpMap.set(ppKey, rawFonte);
-          if (groupKey && val > 0) {
-            if (!supplierFontesAuxMap[groupKey]) supplierFontesAuxMap[groupKey] = {};
-            supplierFontesAuxMap[groupKey][rawFonte] = (supplierFontesAuxMap[groupKey][rawFonte] || 0) + val;
-          }
         }
         return;
       }
@@ -3867,29 +3958,22 @@ export function processUploadedFiles(files: FileData[]): DashboardMetrics {
         rawSit = row[sitFallbackCol];
       }
 
-      const isAO = isSituacaoAO(rawSit);
-      const enviadaInfo = isSituacaoEnviadaBanco(rawSit);
-      const isPPProntaValida = isPPProntaAOValida({
+      const sitClass = classifySituacaoSigef(rawSit, 'PP');
+      const ppEval = evaluatePPInProgress({
         situacaoRaw: rawSit,
-        numeroRaw: rawNumero,
-        obRaw: rawOB,
-        favorecidoRaw: rawFav,
-        notaEmpenhoRaw: rawNE,
+        numeroPP: rawNumero,
+        ordemBancaria: rawOB,
+        favorecido: rawFav,
+        notaEmpenho: rawNE,
         valor: val,
       });
 
-      let shouldCountInTotals = false;
-      if (stage === 'nao_obedece' || stage === 'obedece') {
-        shouldCountInTotals = true;
-      } else if (stage === 'base_pps' || stage === 'pp_prontas') {
-        if (isAO || !fileHasSituacaoValues) {
-          shouldCountInTotals = true;
-        }
-      } else if (!enviadaInfo.isEnviada) {
-        shouldCountInTotals = true;
-      }
-
-      const isConclusivoPago = isSituacaoConclusivaPagamento(rawSit);
+      const isAO = sitClass.isEmAndamento;
+      const enviadaInfo = isSituacaoEnviadaBanco(rawSit);
+      const isPPProntaValida = ppEval.countsAsEmAndamento;
+      const isAPagarValida = ppEval.countsAsAPagar;
+      const isConclusivoPago = contaComoPago(sitClass);
+      const isPagoAguardandoPp = sitClass.isPagoAguardandoPp;
 
       // Gerar chave canônica de identificação do documento / transação
       const cleanDoc = (s?: string) => String(s || '').trim().toUpperCase().replace(/[\s\.\-\/]/g, '');
@@ -3908,20 +3992,59 @@ export function processUploadedFiles(files: FileData[]): DashboardMetrics {
       const neDoc = cleanDoc(rawNE);
       const valCents = Math.round(val * 100);
 
+      // Em Não Obedece, ignora linhas vazias sem NL e sem valor
+      if (stage === 'nao_obedece' && !numDoc && val <= 0) {
+        return;
+      }
+
+      // Em Obedece / Não Obedece, exclui NLs que já geraram PP/OB (fila desatualizada)
+      if (stage === 'obedece' || stage === 'nao_obedece') {
+        totalQueueNlCount += 1;
+        const converted = checkNlAlreadyConvertedToPp(canonicalNum, nlQueueIndex);
+        if (converted) {
+          staleQueueNlCount += 1;
+          staleQueueNlValue += val;
+          return;
+        }
+      }
+
+      // Em Base de PPs, contabiliza observações de siglas desconhecidas e ignora encerradas (C, PPRJ, REPP, RENE) nos totais
+      if (isBasePpsStage) {
+        if (sitClass.isEncerrada) {
+          return;
+        }
+        if (sitClass.isUnknown && !sitClass.isEmpty && sitClass.sigla) {
+          const cur = unknownSitStats.get(sitClass.sigla) || { count: 0, value: 0 };
+          cur.count += 1;
+          cur.value += val;
+          unknownSitStats.set(sitClass.sigla, cur);
+          return;
+        }
+      }
+
+      let shouldCountInTotals = false;
+      if (stage === 'nao_obedece' || stage === 'obedece') {
+        shouldCountInTotals = true;
+      } else if (stage === 'base_pps' || stage === 'pp_prontas') {
+        if (isPPProntaValida || !fileHasSituacaoValues) {
+          shouldCountInTotals = true;
+        }
+      } else if (!isConclusivoPago && !isPagoAguardandoPp && !sitClass.isEncerrada && !sitClass.isProblemaBanco) {
+        shouldCountInTotals = true;
+      }
+
       let txKey = '';
       if (stage === 'obedece' || stage === 'nao_obedece') {
         const baseLiqKey =
           `LIQ_${stage}_${numDoc || 'S_N'}` +
           (neDoc ? `_NE_${neDoc}` : '') +
           `_${groupKey}_${valCents}`;
-        // Conta ocorrências dentro do MESMO arquivo para nunca descartar linhas legítimas de mesmo fornecedor/NE/valor,
-        // mantendo a deduplicação entre arquivos repetidos (#1 casa com #1, #2 casa com #2)
         const occ = (fileTxOccurrences.get(baseLiqKey) || 0) + 1;
         fileTxOccurrences.set(baseLiqKey, occ);
         txKey = occ > 1 ? `${baseLiqKey}_#${occ}` : baseLiqKey;
       } else if (numDoc && (/\b\d{4}PP\d+\b/i.test(numDoc) || stage === 'base_pps' || stage === 'pp_prontas')) {
-        // Cada proposta de pagamento é única no SIGEF. Se houver desdobramento por NE, inclui a NE
-        txKey = `PP_${numDoc}` + (neDoc ? `_NE_${neDoc}` : '') + (valCents > 0 ? `_${valCents}` : '');
+        // A unidade de valor é SEMPRE a PP (nunca a OB e nunca inclui situação na chave!)
+        txKey = `PP_${numDoc}`;
       } else if (obDoc && /\b\d{4}OB\d+\b/i.test(obDoc)) {
         txKey = `OB_${obDoc}` + (valCents > 0 ? `_${valCents}` : '');
       } else if (numDoc) {
@@ -3934,25 +4057,25 @@ export function processUploadedFiles(files: FileData[]): DashboardMetrics {
 
       const existingTx = transactionMap.get(txKey);
       if (existingTx) {
-        // A transação já existe em arquivo anterior!
-        // Atualiza a linha no banco de dados (upsert) com as informações mais recentes, SEM DUPLICAR VALORES!
-        // Planilhas de ordem_bancaria nunca devem sobrescrever situações oficiais.
-        const isNewConclusivo = isSituacaoConclusivaPagamento(rawSit) || /^(PPCB|CB|PAGO|PAGA|RJ|PPRJ|C|CANCELAD|REJEITAD)/i.test(String(rawSit || '').trim());
-        const isOldConclusivo = isSituacaoConclusivaPagamento(existingTx.rawSit) || /^(PPCB|CB|PAGO|PAGA|RJ|PPRJ|C|CANCELAD|REJEITAD)/i.test(String(existingTx.rawSit || '').trim());
-
-        if (!isObSourceFile && (isNewConclusivo || !isOldConclusivo || (rawSit && rawSit !== '-' && rawSit !== '0'))) {
-          existingTx.rawSit = rawSit || existingTx.rawSit;
-          existingTx.isAO = isSituacaoAO(existingTx.rawSit);
-          existingTx.enviadaInfo = isSituacaoEnviadaBanco(existingTx.rawSit);
-          existingTx.isConclusivoPago = isSituacaoConclusivaPagamento(existingTx.rawSit);
-          existingTx.isPPProntaValida = isPPProntaAOValida({
+        if (!isObSourceFile && rawSit && rawSit !== '-' && rawSit !== '0') {
+          existingTx.rawSit = String(rawSit);
+          const updatedCls = classifySituacaoSigef(existingTx.rawSit, 'PP');
+          const updatedEval = evaluatePPInProgress({
             situacaoRaw: existingTx.rawSit,
-            numeroRaw: rawNumero || existingTx.rawNumero,
-            obRaw: rawOB || existingTx.rawOB,
-            favorecidoRaw: rawFav || existingTx.name,
-            notaEmpenhoRaw: rawNE || existingTx.rawNE,
+            numeroPP: rawNumero || existingTx.rawNumero,
+            ordemBancaria: rawOB || existingTx.rawOB,
+            favorecido: rawFav || existingTx.name,
+            notaEmpenho: rawNE || existingTx.rawNE,
             valor: existingTx.val,
           });
+          existingTx.situacaoGrupo = updatedCls.grupo;
+          existingTx.situacaoSigla = updatedCls.sigla;
+          existingTx.isAO = updatedCls.isEmAndamento;
+          existingTx.enviadaInfo = isSituacaoEnviadaBanco(existingTx.rawSit);
+          existingTx.isConclusivoPago = contaComoPago(updatedCls);
+          existingTx.isPagoAguardandoPp = updatedCls.isPagoAguardandoPp;
+          existingTx.isPPProntaValida = updatedEval.countsAsEmAndamento;
+          existingTx.isAPagarValida = updatedEval.countsAsAPagar;
         }
 
         if (rawOB) {
@@ -3983,7 +4106,6 @@ export function processUploadedFiles(files: FileData[]): DashboardMetrics {
           existingTx.naturezasList.push(natText);
         }
       } else {
-        // Nova transação identificada no banco de dados
         transactionMap.set(txKey, {
           id: txKey,
           stage,
@@ -3995,12 +4117,16 @@ export function processUploadedFiles(files: FileData[]): DashboardMetrics {
           rawOB,
           rawNE,
           rawSit: rawSit || '',
+          situacaoGrupo: sitClass.grupo,
+          situacaoSigla: sitClass.sigla,
           isAO,
           enviadaInfo,
           isPPProntaValida,
+          isAPagarValida,
           hasAllSixColumns,
           fileHasSituacaoValues,
           isConclusivoPago,
+          isPagoAguardandoPp,
           shouldCountInTotals,
           favNEInfo,
           obsList: rawOB ? [rawOB] : [],
@@ -4019,6 +4145,16 @@ export function processUploadedFiles(files: FileData[]): DashboardMetrics {
 
   let totalBasePps = 0;
   let totalPpProntas = 0;
+  let totalAPagarSemOb = 0;
+  let countAPagarSemOb = 0;
+  let totalProblemaBanco = 0;
+  let countProblemaBanco = 0;
+  let totalPagoAguardandoPp = 0;
+  let countPagoAguardandoPp = 0;
+  let ppncAntigasCount = 0;
+  let ppncAntigasValue = 0;
+  let ppncSemDataCount = 0;
+  let ppncSemDataValue = 0;
   let totalLiqObedece = 0;
   let totalLiqNaoObedece = 0;
   let totalOutros = 0;
@@ -4031,9 +4167,8 @@ export function processUploadedFiles(files: FileData[]): DashboardMetrics {
   for (const tx of transactionMap.values()) {
     const val = tx.val;
     const stage = tx.stage;
-    const isAO = tx.isAO;
-    const enviadaInfo = tx.enviadaInfo;
     const fileHasSituacaoValues = tx.fileHasSituacaoValues;
+    const txContaComoPago = contaComoPago(tx.situacaoGrupo);
 
     let isRowEnviadaBanco = false;
     let shouldCountInTotals = false;
@@ -4045,17 +4180,41 @@ export function processUploadedFiles(files: FileData[]): DashboardMetrics {
       totalLiqObedece += val;
       shouldCountInTotals = true;
     } else if (stage === 'base_pps' || stage === 'pp_prontas') {
-      if (isAO) {
+      if (tx.situacaoGrupo === 'encerrada' || (tx.situacaoGrupo === 'desconhecida' && fileHasSituacaoValues)) {
+        continue;
+      }
+      if (tx.isPPProntaValida) {
         totalBasePps += val;
         totalPpProntas += val;
         countPpProntasAO += 1;
         shouldCountInTotals = true;
+      } else if (tx.isAPagarValida) {
+        totalAPagarSemOb += val;
+        countAPagarSemOb += 1;
+      } else if (tx.situacaoGrupo === 'problema_banco') {
+        totalProblemaBanco += val;
+        countProblemaBanco += 1;
+      } else if (tx.situacaoGrupo === 'pago_aguardando_pp') {
+        totalPagoAguardandoPp += val;
+        countPagoAguardandoPp += 1;
+        const ppLookup = normalizePpLookupKey(tx.rawNumero);
+        const obDateInfo = ppLookup ? obDateByPp.get(ppLookup) : undefined;
+        const ageDays = obDateInfo
+          ? computeObAgeDays(obDateInfo.dataReferencia, obDateInfo.dataIso, referenceDate)
+          : null;
+        if (ageDays === null) {
+          ppncSemDataCount += 1;
+          ppncSemDataValue += val;
+        } else if (ageDays > PPNC_ALERTA_DIAS) {
+          ppncAntigasCount += 1;
+          ppncAntigasValue += val;
+        }
       } else if (!fileHasSituacaoValues) {
         totalBasePps += val;
         totalPpProntas += val;
         shouldCountInTotals = true;
       }
-      if (enviadaInfo.isEnviada) {
+      if (txContaComoPago) {
         totalEnviadasBanco += val;
         countEnviadasBanco += 1;
       }
@@ -4063,11 +4222,19 @@ export function processUploadedFiles(files: FileData[]): DashboardMetrics {
       // Alimentam o Detalhamento por Fonte via applyEnrichment
     } else if (stage === 'natureza_despesa') {
       shouldCountInTotals = false;
-    } else if (enviadaInfo.isEnviada) {
+    } else if (txContaComoPago) {
       isRowEnviadaBanco = true;
       totalEnviadasBanco += val;
       countEnviadasBanco += 1;
-    } else {
+      if (tx.situacaoGrupo === 'pago_aguardando_pp') {
+        totalPagoAguardandoPp += val;
+        countPagoAguardandoPp += 1;
+      }
+    } else if (
+      tx.situacaoGrupo !== 'encerrada' &&
+      tx.situacaoGrupo !== 'problema_banco' &&
+      tx.situacaoGrupo !== 'pago_aguardando_pp'
+    ) {
       totalOutros += val;
       shouldCountInTotals = true;
     }
@@ -4092,6 +4259,12 @@ export function processUploadedFiles(files: FileData[]): DashboardMetrics {
         countEnviadasBanco: 0,
         valorPagoAno: 0,
         countPagoAno: 0,
+        aPagarSemObValue: 0,
+        aPagarSemObCount: 0,
+        problemaBancoValue: 0,
+        problemaBancoCount: 0,
+        pagoAguardandoPpValue: 0,
+        pagoAguardandoPpCount: 0,
         totalValue: 0,
         totalCount: 0,
         obs: [],
@@ -4143,11 +4316,16 @@ export function processUploadedFiles(files: FileData[]): DashboardMetrics {
       supplierMap[groupKey].favorecidoNE = tx.favNEInfo.name;
     }
 
-    if (tx.isConclusivoPago && stage !== 'natureza_despesa' && stage !== 'ordem_bancaria') {
+    if (txContaComoPago && stage !== 'natureza_despesa' && stage !== 'ordem_bancaria') {
       supplierMap[groupKey].valorPagoAno = (supplierMap[groupKey].valorPagoAno || 0) + val;
       supplierMap[groupKey].countPagoAno = (supplierMap[groupKey].countPagoAno || 0) + 1;
       totalPagoAno += val;
       countPagoAnoTotal += 1;
+    }
+
+    if (tx.situacaoGrupo === 'pago_aguardando_pp' && stage !== 'natureza_despesa' && stage !== 'ordem_bancaria') {
+      supplierMap[groupKey].pagoAguardandoPpValue = (supplierMap[groupKey].pagoAguardandoPpValue || 0) + val;
+      supplierMap[groupKey].pagoAguardandoPpCount = (supplierMap[groupKey].pagoAguardandoPpCount || 0) + 1;
     }
 
     if (stage === 'nao_obedece') {
@@ -4155,14 +4333,22 @@ export function processUploadedFiles(files: FileData[]): DashboardMetrics {
     } else if (stage === 'obedece') {
       supplierMap[groupKey].liqObedeceValue += val;
     } else if (stage === 'base_pps' || stage === 'pp_prontas') {
-      if (isAO || !fileHasSituacaoValues) {
+      if (tx.isPPProntaValida || !fileHasSituacaoValues) {
         supplierMap[groupKey].basePpsValue = (supplierMap[groupKey].basePpsValue || 0) + val;
         supplierMap[groupKey].ppProntasValue += val;
       }
-      if (isAO) {
+      if (tx.isPPProntaValida) {
         supplierMap[groupKey].countPpProntasAO = (supplierMap[groupKey].countPpProntasAO || 0) + 1;
       }
-      if (enviadaInfo.isEnviada) {
+      if (tx.isAPagarValida) {
+        supplierMap[groupKey].aPagarSemObValue = (supplierMap[groupKey].aPagarSemObValue || 0) + val;
+        supplierMap[groupKey].aPagarSemObCount = (supplierMap[groupKey].aPagarSemObCount || 0) + 1;
+      }
+      if (tx.situacaoGrupo === 'problema_banco') {
+        supplierMap[groupKey].problemaBancoValue = (supplierMap[groupKey].problemaBancoValue || 0) + val;
+        supplierMap[groupKey].problemaBancoCount = (supplierMap[groupKey].problemaBancoCount || 0) + 1;
+      }
+      if (txContaComoPago) {
         supplierMap[groupKey].enviadasBancoValue = (supplierMap[groupKey].enviadasBancoValue || 0) + val;
         supplierMap[groupKey].countEnviadasBanco = (supplierMap[groupKey].countEnviadasBanco || 0) + 1;
       }
@@ -4171,7 +4357,11 @@ export function processUploadedFiles(files: FileData[]): DashboardMetrics {
     } else if (isRowEnviadaBanco) {
       supplierMap[groupKey].enviadasBancoValue = (supplierMap[groupKey].enviadasBancoValue || 0) + val;
       supplierMap[groupKey].countEnviadasBanco = (supplierMap[groupKey].countEnviadasBanco || 0) + 1;
-    } else {
+    } else if (
+      tx.situacaoGrupo !== 'encerrada' &&
+      tx.situacaoGrupo !== 'problema_banco' &&
+      tx.situacaoGrupo !== 'pago_aguardando_pp'
+    ) {
       supplierMap[groupKey].outrosValue += val;
     }
 
@@ -4240,14 +4430,17 @@ export function processUploadedFiles(files: FileData[]): DashboardMetrics {
     const s = supplierMap[k];
     const d = cleanDigits(s.cnpj);
     if (d.length === 14 || d.length === 11) {
-      const root = d.substring(0, 8);
+      // Raiz de 8 dígitos vale SOMENTE para CNPJ (14 dígitos); CPF (11 dígitos) é documento único sem raiz
+      const root = d.length === 14 ? d.substring(0, 8) : '';
       fullEntries.push({ key: k, digits: d, root });
-      let rootList = fullEntriesByRoot.get(root);
-      if (!rootList) {
-        rootList = [];
-        fullEntriesByRoot.set(root, rootList);
+      if (root) {
+        let rootList = fullEntriesByRoot.get(root);
+        if (!rootList) {
+          rootList = [];
+          fullEntriesByRoot.set(root, rootList);
+        }
+        rootList.push(k);
       }
-      rootList.push(k);
       const cleanName = (s.name || '').trim().toUpperCase();
       if (cleanName && cleanName !== 'NÃO INFORMADO') {
         fullEntriesByName.set(cleanName, k);
@@ -4318,6 +4511,12 @@ export function processUploadedFiles(files: FileData[]): DashboardMetrics {
       target.totalCount = (target.totalCount || 0) + (source.totalCount || 0);
       target.countPpProntasAO = (target.countPpProntasAO || 0) + (source.countPpProntasAO || 0);
       target.countEnviadasBanco = (target.countEnviadasBanco || 0) + (source.countEnviadasBanco || 0);
+      target.aPagarSemObValue = (target.aPagarSemObValue || 0) + (source.aPagarSemObValue || 0);
+      target.aPagarSemObCount = (target.aPagarSemObCount || 0) + (source.aPagarSemObCount || 0);
+      target.problemaBancoValue = (target.problemaBancoValue || 0) + (source.problemaBancoValue || 0);
+      target.problemaBancoCount = (target.problemaBancoCount || 0) + (source.problemaBancoCount || 0);
+      target.pagoAguardandoPpValue = (target.pagoAguardandoPpValue || 0) + (source.pagoAguardandoPpValue || 0);
+      target.pagoAguardandoPpCount = (target.pagoAguardandoPpCount || 0) + (source.pagoAguardandoPpCount || 0);
 
       if (source.hasFullSigefFields) target.hasFullSigefFields = true;
       if (source.favorecidoNE && (!target.favorecidoNE || source.favorecidoNE.length > target.favorecidoNE.length)) {
@@ -4350,6 +4549,29 @@ export function processUploadedFiles(files: FileData[]): DashboardMetrics {
       }
 
       delete supplierMap[shortItem.key];
+    }
+  }
+
+  // Pass 4b: Re-vincular naturezas de despesa aos fornecedores consolidados via raiz CNPJ (apenas CNPJ), nome ou NE
+  for (const sup of Object.values(supplierMap)) {
+    const addNat = (nat: string) => {
+      sup.naturezasDespesa = sup.naturezasDespesa || [];
+      if (!sup.naturezasDespesa.includes(nat)) sup.naturezasDespesa.push(nat);
+    };
+    const d = cleanDigits(sup.cnpj);
+    if (d.length === 14) {
+      const byRoot = naturezasByCnpjRoot8[d.slice(0, 8)];
+      if (byRoot) byRoot.forEach(addNat);
+    }
+    const cleanName = (sup.name || '').trim().toUpperCase();
+    if (cleanName && naturezasByNormName[cleanName]) {
+      naturezasByNormName[cleanName].forEach(addNat);
+    }
+    if (sup.notasEmpenho && sup.notasEmpenho.length > 0) {
+      for (const ne of sup.notasEmpenho) {
+        const byNe = naturezasByNe[String(ne || '').trim().toUpperCase()];
+        if (byNe) byNe.forEach(addNat);
+      }
     }
   }
 
@@ -4388,6 +4610,12 @@ export function processUploadedFiles(files: FileData[]): DashboardMetrics {
     grandTotalCount,
     totalBasePps,
     totalPpProntas,
+    totalAPagarSemOb,
+    countAPagarSemOb,
+    totalProblemaBanco,
+    countProblemaBanco,
+    totalPagoAguardandoPp,
+    countPagoAguardandoPp,
     totalLiqObedece,
     totalLiqNaoObedece,
     totalOutros,
@@ -4396,6 +4624,27 @@ export function processUploadedFiles(files: FileData[]): DashboardMetrics {
     countEnviadasBanco,
     totalPagoAno,
     countPagoAnoTotal,
+    dataObservations: {
+      problemaBancoCount: countProblemaBanco,
+      problemaBancoValue: totalProblemaBanco,
+      pagoAguardandoPpCount: countPagoAguardandoPp,
+      pagoAguardandoPpValue: totalPagoAguardandoPp,
+      ppncAntigasCount,
+      ppncAntigasValue,
+      ppncSemDataCount,
+      ppncSemDataValue,
+      aPagarSemObCount: countAPagarSemOb,
+      aPagarSemObValue: totalAPagarSemOb,
+      onlyInOlderBasePpsCount: basePpsSelection.onlyInOlderCount,
+      onlyInOlderBasePpsValue: basePpsSelection.onlyInOlderValue,
+      staleQueueNlCount,
+      staleQueueNlValue,
+      totalQueueNlCount,
+      unknownSituations: Array.from(unknownSitStats.entries())
+        .map(([sigla, s]) => ({ sigla, count: s.count, value: s.value }))
+        .sort((a, b) => b.value - a.value),
+      ignoredManualFiles: basePpsSelection.ignoredManualFiles.map((f) => f.fileName),
+    },
     consolidatedSuppliers,
     isProcessed: grandTotalValue > 0 || grandTotalCount > 0 || consolidatedSuppliers.length > 0,
   };

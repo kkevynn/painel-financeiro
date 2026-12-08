@@ -1,6 +1,7 @@
 import { FileData } from '../types';
 import { parseCurrencyValue, parseFavorecidoField } from './excelParser';
 import { OrdemBancariaItem, findFonteRecursoInRow, isFonte600OuDerivada } from './ordemBancariaParser';
+import { linkOrdensBancariasToBasePps } from './obPpStatus';
 import { extractFullFonteRecurso, classifyFonteOrigin } from './sigefUtils';
 import {
   extractRealNlFromRow,
@@ -206,9 +207,10 @@ export function extractAvailablePPs(
 ): PpSuggestionItem[] {
   const map = new Map<string, PpSuggestionItem>();
 
-  // 1. From ordensBancariasList
+  // 1. From ordensBancariasList (com situação real da PP via Base de PPs)
   if (ordensBancariasList && ordensBancariasList.length > 0) {
-    ordensBancariasList.forEach((it) => {
+    const linkedObs = linkOrdensBancariasToBasePps(ordensBancariasList, files || []);
+    linkedObs.items.forEach((it) => {
       if (it.pp && it.pp.trim() && it.pp !== '-' && it.pp !== '0') {
         const clean = cleanDoc(it.pp);
         if (clean && !map.has(clean)) {
@@ -219,7 +221,7 @@ export function extractAvailablePPs(
             valor: it.valor,
             fornecedor: it.favorecidoName,
             cnpj: it.favorecidoCnpj,
-            situacao: it.situacao || 'CB',
+            situacao: it.situacaoPp || '',
             fonteRecurso: it.fonteRecurso,
             source: 'Ordem Bancária',
           });
@@ -315,9 +317,10 @@ export function extractAvailableOBs(
 ): ObSuggestionItem[] {
   const map = new Map<string, ObSuggestionItem>();
 
-  // 1. From ordensBancariasList
+  // 1. From ordensBancariasList (com situação real da PP via Base de PPs)
   if (ordensBancariasList && ordensBancariasList.length > 0) {
-    ordensBancariasList.forEach((it) => {
+    const linkedObs = linkOrdensBancariasToBasePps(ordensBancariasList, files || []);
+    linkedObs.items.forEach((it) => {
       if (it.ob && it.ob.trim() && it.ob !== '-' && it.ob !== '0') {
         const clean = cleanDoc(it.ob);
         if (clean && !map.has(clean)) {
@@ -328,7 +331,7 @@ export function extractAvailableOBs(
             valor: it.valor,
             fornecedor: it.favorecidoName,
             cnpj: it.favorecidoCnpj,
-            situacao: it.situacao || 'CB',
+            situacao: it.situacaoPp || '',
             fonteRecurso: it.fonteRecurso,
             source: 'Ordem Bancária',
           });

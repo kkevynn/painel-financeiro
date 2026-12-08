@@ -1,6 +1,7 @@
 import { ConciliacaoNlPpItem, RegraRetencaoCredor, FileData } from '../types';
 import { parseCurrencyValue, parseFavorecidoField, formatBRL } from './excelParser';
 import { OrdemBancariaItem, isFonte600OuDerivada, findFonteRecursoInRow } from './ordemBancariaParser';
+import { linkOrdensBancariasToBasePps } from './obPpStatus';
 import {
   extractRealNlFromRow,
   resolveCnpj,
@@ -488,9 +489,18 @@ class ConciliacaoNlPpService {
       }> = [];
 
       if (ordensBancariasList && ordensBancariasList.length > 0) {
+        const linkedObs = linkOrdensBancariasToBasePps(ordensBancariasList, files || []);
         const seenObKeys = new Set<string>();
-        ordensBancariasList.forEach((it) => {
+        linkedObs.items.forEach((it) => {
           if (!it || it.valor <= 0) return;
+          if (
+            linkedObs.hasBasePps &&
+            (it.grupoSituacaoPp === 'encerrada' ||
+              it.grupoSituacaoPp === 'desconhecida' ||
+              it.grupoSituacaoPp === 'problema_banco')
+          ) {
+            return;
+          }
           const cDigits = (it.favorecidoCnpj || '').replace(/\D/g, '');
           if (cDigits.length === 11 || (cDigits.length > 0 && cDigits.length !== 14)) return;
           const dedupeKey = `${cDigits}_${it.pp || it.ob || ''}_${it.valor}`;
@@ -504,7 +514,7 @@ class ConciliacaoNlPpService {
             cnpj: it.favorecidoCnpj || '',
             cnpjDigits: cDigits,
             valor: it.valor,
-            situacao: it.situacao || 'CB',
+            situacao: it.situacaoPp || '',
             fileName: 'Listar Ordem Bancária',
           });
         });

@@ -20,7 +20,7 @@ import {
   ChevronRight,
   Loader2,
 } from 'lucide-react';
-import * as XLSX from 'xlsx';
+import { loadXlsx } from '../../utils/lazyLibs';
 import {
   FileData,
   DashboardMetrics,
@@ -231,7 +231,11 @@ export const RecorrenciaView: React.FC<RecorrenciaViewProps> = ({ metrics, files
       setManualList(updatedList);
       setSelectedCreditorKeys(new Set());
       setIsAddModalOpen(false);
-      showToast(`${addedCount} fornecedor(es) adicionado(s) aos recorrentes com sucesso!`);
+      showToast(
+        addedCount === 1
+          ? '1 fornecedor adicionado aos recorrentes com sucesso!'
+          : `${addedCount} fornecedores adicionados aos recorrentes com sucesso!`
+      );
     }
   };
 
@@ -324,33 +328,32 @@ export const RecorrenciaView: React.FC<RecorrenciaViewProps> = ({ metrics, files
   const [isExporting, setIsExporting] = useState(false);
 
   // Export to Excel
-  const handleExportExcel = () => {
+  const handleExportExcel = async () => {
     if (!displaySuppliers.length || isExporting) return;
 
     setIsExporting(true);
-    setTimeout(() => {
-      try {
-        const dataToExport = displaySuppliers.map((s) => ({
-          FORNECEDOR: s.name,
-          CNPJ: s.cnpj,
-          OBSERVAÇÕES: s.notes || '-',
-          'BASE DE PPS (R$)': (s.basePpsValue || s.ppProntasValue || 0),
-          'LIQUIDAÇÃO OBEDECE (R$)': s.liqObedeceValue || 0,
-          'LIQUIDAÇÃO NÃO OBEDECE (R$)': s.liqNaoObedeceValue || 0,
-          'VALOR TOTAL (R$)': s.totalValue,
-        }));
+    try {
+      const XLSX = await loadXlsx();
+      const dataToExport = displaySuppliers.map((s) => ({
+        FORNECEDOR: s.name,
+        CNPJ: s.cnpj,
+        OBSERVAÇÕES: s.notes || '-',
+        'BASE DE PPS (R$)': (s.basePpsValue || s.ppProntasValue || 0),
+        'LIQUIDAÇÃO OBEDECE (R$)': s.liqObedeceValue || 0,
+        'LIQUIDAÇÃO NÃO OBEDECE (R$)': s.liqNaoObedeceValue || 0,
+        'VALOR TOTAL (R$)': s.totalValue,
+      }));
 
-        const worksheet = XLSX.utils.json_to_sheet(dataToExport);
-        const workbook = XLSX.utils.book_new();
-        XLSX.utils.book_append_sheet(workbook, worksheet, 'Fornecedores_Recorrentes');
-        XLSX.writeFile(
-          workbook,
-          `Fornecedores_Recorrentes_${new Date().toISOString().slice(0, 10)}.xlsx`
-        );
-      } finally {
-        setIsExporting(false);
-      }
-    }, 200);
+      const worksheet = XLSX.utils.json_to_sheet(dataToExport);
+      const workbook = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(workbook, worksheet, 'Fornecedores_Recorrentes');
+      XLSX.writeFile(
+        workbook,
+        `Fornecedores_Recorrentes_${new Date().toISOString().slice(0, 10)}.xlsx`
+      );
+    } finally {
+      setIsExporting(false);
+    }
   };
 
   const isAllFilteredSelected =
@@ -936,7 +939,8 @@ export const RecorrenciaView: React.FC<RecorrenciaViewProps> = ({ metrics, files
                     {/* Bottom Status & Multi-Add Action */}
                     <div className="flex items-center justify-between pt-2 border-t border-slate-100">
                       <span className="text-xs font-semibold text-slate-600">
-                        <strong>{selectedCreditorKeys.size}</strong> fornecedor(es) selecionado(s)
+                        <strong>{selectedCreditorKeys.size}</strong>{' '}
+                        {selectedCreditorKeys.size === 1 ? 'fornecedor selecionado' : 'fornecedores selecionados'}
                       </span>
 
                       <div className="flex items-center gap-2">

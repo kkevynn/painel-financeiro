@@ -18,10 +18,10 @@ import {
   ChevronsUpDown,
   Settings2,
   FileText,
+  Filter,
+  AlertTriangle,
 } from 'lucide-react';
-import * as XLSX from 'xlsx';
-import jsPDF from 'jspdf';
-import autoTable from 'jspdf-autotable';
+import { loadXlsx, loadJsPdf } from '../../utils/lazyLibs';
 import {
   OrdemBancariaItem,
   parseListarOrdemBancariaMatrixAsync,
@@ -30,7 +30,14 @@ import {
   isValidFonteRecursoCode,
 } from '../../utils/ordemBancariaParser';
 import { readSpreadsheetAsMatrix, formatBRL, parseCurrencyValue } from '../../utils/excelParser';
-import { extractSigefSituacaoSigla } from '../../utils/sigefUtils';
+import {
+  linkOrdensBancariasToBasePps,
+  filterLinkedObsBySelector,
+  LinkedOrdemBancariaItem,
+  PAGAMENTOS_FONTE_SITUACAO_OPTIONS,
+  PagamentosPorFonteSituacaoFiltro,
+} from '../../utils/obPpStatus';
+import { extractFileExtractionTimestamp } from '../../utils/sourceDateUtils';
 import { FileData } from '../../types';
 import { isAdmin } from '../../utils/authService';
 
@@ -39,7 +46,11 @@ interface PagamentosPorFonteViewProps {
   ordensBancariasList?: OrdemBancariaItem[] | null;
   ordensBancariasFileName?: string;
   onUpdateOrdensBancariasList?: (list: OrdemBancariaItem[] | null, fileName?: string) => void;
-  onOpenCompanyAudit?: (supplier: { name: string; cnpj: string }) => void;
+  onOpenCompanyAudit?: (supplier: {
+    name: string;
+    cnpj: string;
+    initialSituacaoFiltro?: PagamentosPorFonteSituacaoFiltro;
+  }) => void;
   onNavigateToImportacoes?: () => void;
   onOpenColumnMapModal?: (fileId: string) => void;
   onFileUpload?: (file: File) => void;
@@ -52,8 +63,10 @@ interface SupplierFonteRow {
   qtdOrdens: number;
   totalGeral: number;
   pagoNoMes: number;
+  aguardandoPpValor: number;
+  aguardandoPpCount: number;
   fontesValues: Record<string, number>;
-  despesas: OrdemBancariaItem[];
+  despesas: LinkedOrdemBancariaItem[];
 }
 
 interface FonteColorStyle {
@@ -178,6 +191,8 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
 }) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedMes, setSelectedMes] = useState<string>('all');
+  const [situacaoFiltro, setSituacaoFiltro] =
+    useState<PagamentosPorFonteSituacaoFiltro>('pago_confirmado');
   const [sortField, setSortField] = useState<string>('pagoNoMes');
   const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('desc');
   const [isUploading, setIsUploading] = useState(false);
@@ -371,20 +386,43 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
     );
   }, [files, ordensBancariasFileName]);
 
-  // Distinct list of Available Fontes de Recurso
+  // Vincula cada linha de OB à situação real da sua PP na Base de PPs mais recente (autorizada).
+  // Cada linha é uma PP com seu próprio valor; nenhuma linha é descartada por número de OB repetido.
+  const linkedResult = useMemo(() => {
+    return linkOrdensBancariasToBasePps(items, files);
+  }, [items, files]);
+
+  // Itens filtrados pelo seletor "Situação das PPs" (C, PPRJ, REPP, RENE, REE ficam sempre fora)
+  const activeLinkedItems = useMemo(() => {
+    return filterLinkedObsBySelector(linkedResult.items, situacaoFiltro);
+  }, [linkedResult.items, situacaoFiltro]);
+
+  const selectedSituacaoOption = useMemo(() => {
+    return (
+      PAGAMENTOS_FONTE_SITUACAO_OPTIONS.find((o) => o.value === situacaoFiltro) ||
+      PAGAMENTOS_FONTE_SITUACAO_OPTIONS[0]
+    );
+  }, [situacaoFiltro]);
+
+  const obFileDateDisplay = useMemo(() => {
+    if (!activeObFile) return '';
+    return extractFileExtractionTimestamp(activeObFile)?.displayShort || '';
+  }, [activeObFile]);
+
+  // Distinct list of Available Fontes de Recurso (respeitando o seletor de situação)
   const availableFontes = useMemo(() => {
     const fontesSet = new Set<string>();
-    items.forEach((it) => {
+    activeLinkedItems.forEach((it) => {
       const f = (it.fonteRecurso || '').trim();
       if (f && f !== '-' && f !== '0') fontesSet.add(f);
     });
     return Array.from(fontesSet).sort();
-  }, [items]);
+  }, [activeLinkedItems]);
 
-  // Distinct list of Months
+  // Distinct list of Months (mantém todos os meses disponíveis na planilha de OBs)
   const availableMonths = useMemo(() => {
     const map = new Map<string, string>();
-    items.forEach((it) => {
+    linkedResult.items.forEach((it) => {
       if (it.mesAnoKey && it.mesAnoLabel) {
         map.set(it.mesAnoKey, it.mesAnoLabel);
       }
@@ -392,7 +430,7 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
     return Array.from(map.entries())
       .map(([key, label]) => ({ key, label }))
       .sort((a, b) => b.key.localeCompare(a.key));
-  }, [items]);
+  }, [linkedResult.items]);
 
   // Active Month Label for headers
   const activeMonthLabel = useMemo(() => {
@@ -401,14 +439,52 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
     return found ? found.label : selectedMes;
   }, [selectedMes, availableMonths]);
 
-  // Aggregated Supplier rows: single fast O(N) pass
+  // Contagens e valores auxiliares para o período selecionado (Rejeitadas RJ e OBs sem vínculo)
+  const periodNotices = useMemo(() => {
+    const query = searchTerm.toLowerCase().trim();
+    const cleanQuery = query.replace(/\D/g, '');
+    let rejeitadasCount = 0;
+    let rejeitadasValue = 0;
+    let semVinculoCount = 0;
+    let semVinculoValue = 0;
+
+    for (let i = 0; i < linkedResult.items.length; i++) {
+      const it = linkedResult.items[i];
+      if (selectedMes !== 'all' && it.mesAnoKey !== selectedMes) continue;
+      if (query) {
+        const cleanCnpj = (it.favorecidoCnpj || '').replace(/\D/g, '');
+        const matchesSearch =
+          (it.favorecidoName || '').toLowerCase().includes(query) ||
+          (it.favorecidoCnpj || '').toLowerCase().includes(query) ||
+          (cleanQuery.length >= 3 && cleanCnpj.includes(cleanQuery));
+        if (!matchesSearch) continue;
+      }
+
+      if (it.grupoSituacaoPp === 'problema_banco') {
+        rejeitadasCount += 1;
+        rejeitadasValue += it.valor;
+      } else if (it.grupoSituacaoPp === 'sem_vinculo') {
+        semVinculoCount += 1;
+        semVinculoValue += it.valor;
+      }
+    }
+
+    return {
+      rejeitadasCount,
+      rejeitadasValue,
+      semVinculoCount,
+      semVinculoValue,
+    };
+  }, [linkedResult.items, selectedMes, searchTerm]);
+
+  // Aggregated Supplier rows: single fast O(N) pass respeitando situacaoFiltro
   const supplierRows = useMemo<SupplierFonteRow[]>(() => {
-    if (items.length === 0) return [];
+    if (activeLinkedItems.length === 0) return [];
 
     const map = new Map<string, SupplierFonteRow>();
 
-    for (let i = 0; i < items.length; i++) {
-      const it = items[i];
+    for (let i = 0; i < activeLinkedItems.length; i++) {
+      const it = activeLinkedItems[i];
       const cnpjDigits = it.favorecidoCnpj.replace(/\D/g, '');
       const rawName = it.favorecidoName.trim().toUpperCase();
 
@@ -423,6 +499,8 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
           qtdOrdens: 0,
           totalGeral: 0,
           pagoNoMes: 0,
+          aguardandoPpValor: 0,
+          aguardandoPpCount: 0,
           fontesValues: {},
           despesas: [],
         };
@@ -444,13 +522,17 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
       if (belongsToSelectedMonth) {
         row.pagoNoMes += it.valor;
         row.qtdOrdens += 1;
+        if (it.grupoSituacaoPp === 'pago_aguardando_pp') {
+          row.aguardandoPpValor += it.valor;
+          row.aguardandoPpCount += 1;
+        }
         row.fontesValues[f] = (row.fontesValues[f] || 0) + it.valor;
         row.despesas.push(it);
       }
     }
 
     return Array.from(map.values());
-  }, [items, selectedMes]);
+  }, [activeLinkedItems, selectedMes]);
 
   // Filter suppliers by search query (name or CNPJ) and only show suppliers active in period
   const filteredSuppliers = useMemo(() => {
@@ -501,6 +583,8 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
     let totalPagoNoMes = 0;
     let totalGeral = 0;
     let totalOrdens = 0;
+    let aguardandoPpNoMesValue = 0;
+    let aguardandoPpNoMesCount = 0;
     const fonteTotalsMap = new Map<string, { fonte: string; total: number; qtdOrdens: number }>();
 
     for (let i = 0; i < filteredSuppliers.length; i++) {
@@ -508,6 +592,8 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
       totalPagoNoMes += s.pagoNoMes;
       totalGeral += s.totalGeral;
       totalOrdens += s.qtdOrdens;
+      aguardandoPpNoMesValue += s.aguardandoPpValor;
+      aguardandoPpNoMesCount += s.aguardandoPpCount;
       for (const d of s.despesas) {
         const fKey = d.fonteRecurso || 'Fonte Não Identificada';
         const cur = fonteTotalsMap.get(fKey) || { fonte: fKey, total: 0, qtdOrdens: 0 };
@@ -523,6 +609,8 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
       totalPagoNoMes,
       totalGeral,
       totalOrdens,
+      aguardandoPpNoMesValue,
+      aguardandoPpNoMesCount,
       fornecedoresCount: filteredSuppliers.length,
       fonteBreakdown,
     };
@@ -569,17 +657,57 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
     setCurrentPage(1);
   };
 
-  // Export to Excel: Matrix with each Fonte in a column + Pago no Mês (situações estritamente em siglas SIGEF)
-  const handleExportExcel = () => {
+  // Export to Excel: inclui opção selecionada + datas da Base de PPs e do relatório de OBs
+  const handleExportExcel = async () => {
     if (filteredSuppliers.length === 0) return;
 
-    // Sheet 1: Main Supplier summary with Fonte breakdown (todas as fontes completas, sem omissão)
+    const XLSX = await loadXlsx();
+    const wb = XLSX.utils.book_new();
+
+    // Sheet 1: Metadados e resumo do filtro aplicado
+    const metaRows = [
+      { Campo: 'Situação das PPs selecionada', Valor: selectedSituacaoOption.label },
+      { Campo: 'Período selecionado', Valor: activeMonthLabel },
+      {
+        Campo: 'Base de PPs utilizada',
+        Valor: linkedResult.hasBasePps
+          ? `${linkedResult.basePpsFileName || 'Base de PPs'}${
+              linkedResult.basePpsExtractedDisplay ? ` (${linkedResult.basePpsExtractedDisplay})` : ''
+            }`
+          : 'Nenhuma Base de PPs carregada',
+      },
+      {
+        Campo: 'Relatório de Ordens Bancárias',
+        Valor: `${ordensBancariasFileName || activeObFile?.fileName || 'OBs - sigef - Principal'}${
+          obFileDateDisplay ? ` (${obFileDateDisplay})` : ''
+        }`,
+      },
+      { Campo: 'Fornecedores no filtro', Valor: filteredSuppliers.length },
+      { Campo: 'Total de PPs/OBs no filtro', Valor: columnTotals.totalOrdens },
+      { Campo: 'Total no período (R$)', Valor: columnTotals.totalPagoNoMes },
+      {
+        Campo: 'Inclui aguardando confirmação (PPNC/CBNC) (R$)',
+        Valor: columnTotals.aguardandoPpNoMesValue,
+      },
+      {
+        Campo: 'Rejeitadas pelo banco (RJ) no período',
+        Valor: `${periodNotices.rejeitadasCount} PPs — ${formatBRL(periodNotices.rejeitadasValue)}`,
+      },
+      {
+        Campo: 'OBs sem PP na Base de PPs no período',
+        Valor: `${periodNotices.semVinculoCount} OBs — ${formatBRL(periodNotices.semVinculoValue)}`,
+      },
+    ];
+    const wsMeta = XLSX.utils.json_to_sheet(metaRows);
+    XLSX.utils.book_append_sheet(wb, wsMeta, 'Resumo e Filtros');
+
+    // Sheet 2: Main Supplier summary with Fonte breakdown (respeitando situacaoFiltro)
     const matrixRows = filteredSuppliers.map((s, idx) => {
       const row: any = {
         '#': idx + 1,
         'Fornecedor / Favorecido': s.name,
         'CNPJ / CPF': s.cnpj,
-        'Qtd de Ordens': s.qtdOrdens,
+        'Qtd de PPs/OBs': s.qtdOrdens,
         'Fontes Utilizadas': Object.keys(s.fontesValues).join(', '),
       };
 
@@ -587,15 +715,14 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
         row[`Fonte ${fonte} (R$)`] = s.fontesValues[fonte] || 0;
       });
 
-      row[`Pago no Mês (${activeMonthLabel})`] = s.pagoNoMes;
+      row[`Total (${activeMonthLabel})`] = s.pagoNoMes;
       return row;
     });
 
-    const wb = XLSX.utils.book_new();
     const wsMatrix = XLSX.utils.json_to_sheet(matrixRows);
     XLSX.utils.book_append_sheet(wb, wsMatrix, 'Fornecedores por Fonte');
 
-    // Sheet 2: Detailed expenses
+    // Sheet 3: Detailed expenses (com situação real da PP vinda da Base de PPs)
     const detailRows: any[] = [];
     filteredSuppliers.forEach((s) => {
       s.despesas.forEach((d) => {
@@ -607,8 +734,9 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
           'Data': d.dataReferencia || '',
           'Mês': d.mesAnoLabel || '',
           'Fonte de Recursos': d.fonteRecurso || '',
-          'Situação': extractSigefSituacaoSigla(d.situacao),
-          'Valor Pago (R$)': d.valor,
+          'Situação PP': d.situacaoPp || 'Sem vínculo',
+          'Descrição Situação PP': d.situacaoPpDescricao || '',
+          'Valor (R$)': d.valor,
         });
       });
     });
@@ -621,11 +749,12 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
     XLSX.writeFile(wb, `Pagamentos_Fornecedores_Por_Fonte_${new Date().toISOString().slice(0, 10)}.xlsx`);
   };
 
-  // Export structured, clear and objective PDF report for searched supplier(s)
-  const handleExportSupplierPdf = (specificSuppliers?: SupplierFonteRow[]) => {
+  // Export structured, clear and objective PDF report for searched suppliers
+  const handleExportSupplierPdf = async (specificSuppliers?: SupplierFonteRow[]) => {
     const targetList = specificSuppliers && specificSuppliers.length > 0 ? specificSuppliers : filteredSuppliers;
     if (targetList.length === 0) return;
 
+    const { jsPDF, autoTable } = await loadJsPdf();
     const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
     const pageWidth = doc.internal.pageSize.getWidth();
     const margin = 14;
@@ -638,30 +767,39 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
       minute: '2-digit',
     });
     const periodLabel = selectedMes === 'all' ? 'Todos os Meses (Acumulado)' : activeMonthLabel;
+    const basePpsDateLabel = linkedResult.hasBasePps
+      ? linkedResult.basePpsExtractedDisplay || linkedResult.basePpsFileName || 'carregada'
+      : 'não carregada';
+    const obDateLabel = obFileDateDisplay || ordensBancariasFileName || 'OBs - sigef';
 
     const drawHeader = (isFirst: boolean) => {
       doc.setFillColor(6, 29, 21);
-      doc.rect(0, 0, pageWidth, 28, 'F');
+      doc.rect(0, 0, pageWidth, 32, 'F');
       doc.setFillColor(16, 185, 129);
-      doc.rect(0, 28, pageWidth, 1.2, 'F');
+      doc.rect(0, 32, pageWidth, 1.2, 'F');
 
       doc.setTextColor(110, 231, 183);
       doc.setFont('helvetica', 'bold');
       doc.setFontSize(7.5);
-      doc.text('FUNDO ESTADUAL DE SAÚDE • SESAP / RN', margin, 9);
+      doc.text('FUNDO ESTADUAL DE SAÚDE • SESAP / RN', margin, 8.5);
 
       doc.setTextColor(255, 255, 255);
       doc.setFont('helvetica', 'bold');
       doc.setFontSize(13.5);
-      doc.text('RELATÓRIO DE PAGAMENTOS POR FONTE — FORNECEDOR', margin, 16.5);
+      doc.text('RELATÓRIO DE PAGAMENTOS POR FONTE — FORNECEDOR', margin, 15.5);
 
       doc.setTextColor(209, 250, 229);
       doc.setFont('helvetica', 'normal');
-      doc.setFontSize(8);
-      const subtitleText = `Período: ${periodLabel}  |  Emissão: ${nowStr}${
+      doc.setFontSize(7.6);
+      const subtitleText = `Período: ${periodLabel}  |  Situação: ${selectedSituacaoOption.label}  |  Emissão: ${nowStr}${
         isFirst && !specificSuppliers && searchTerm.trim() ? `  |  Pesquisa: "${searchTerm.trim()}"` : ''
       }`;
-      doc.text(subtitleText, margin, 23.5);
+      doc.text(subtitleText, margin, 22);
+      doc.text(
+        `Base de PPs: ${basePpsDateLabel}  |  Relatório de OBs: ${obDateLabel}`,
+        margin,
+        28
+      );
     };
 
     targetList.forEach((supplier, supIdx) => {
@@ -670,7 +808,7 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
       }
       drawHeader(supIdx === 0);
 
-      let y = 35;
+      let y = 38;
 
       // Bloco de Identificação do Fornecedor
       doc.setFillColor(248, 250, 252);
@@ -864,17 +1002,17 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
       autoTable(doc, {
         startY: y,
         margin: { left: margin, right: margin },
-        head: [['#', 'Data', 'Ordem Bancária (OB)', 'PP', 'Fonte de Recursos', 'Situação', 'Valor (R$)']],
+        head: [['#', 'Data', 'Ordem Bancária (OB)', 'PP', 'Fonte de Recursos', 'Situação PP', 'Valor (R$)']],
         body: sortedDespesas.map((d, dIdx) => [
           String(dIdx + 1),
           d.dataReferencia || '-',
           d.ob || '-',
           d.pp || '-',
           d.fonteRecurso || '-',
-          extractSigefSituacaoSigla(d.situacao),
+          d.situacaoPp || 'S/V',
           formatBRL(d.valor),
         ]),
-        foot: [['', '', `TOTAL (${sortedDespesas.length} OBs)`, '', '', '', formatBRL(supplier.pagoNoMes)]],
+        foot: [['', '', `TOTAL (${sortedDespesas.length} PPs/OBs)`, '', '', '', formatBRL(supplier.pagoNoMes)]],
         theme: 'striped',
         styles: { font: 'helvetica', fontSize: 7.4, cellPadding: 2, textColor: [30, 41, 59] },
         headStyles: { fillColor: [30, 41, 59], textColor: 255, fontStyle: 'bold', fontSize: 7.2 },
@@ -992,7 +1130,9 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
             }`}
             title={
               searchTerm.trim() && filteredSuppliers.length > 0
-                ? `Extrair relatório em PDF para ${filteredSuppliers.length} fornecedor(es) pesquisado(s)`
+                ? filteredSuppliers.length === 1
+                  ? 'Extrair relatório em PDF para 1 fornecedor pesquisado'
+                  : `Extrair relatório em PDF para ${filteredSuppliers.length} fornecedores pesquisados`
                 : 'Pesquise um fornecedor abaixo para habilitar a extração do relatório em PDF'
             }
           >
@@ -1082,13 +1222,18 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
       <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
         {/* Total Pago no Mês */}
         <div className="bg-white rounded-2xl p-5 border border-slate-200/80 shadow-sm flex items-center justify-between">
-          <div>
+          <div className="min-w-0 pr-2">
             <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block">
-              {selectedMes === 'all' ? 'Total Pago (Acumulado)' : `Total Pago no Mês (${activeMonthLabel})`}
+              {selectedMes === 'all' ? 'Total no Filtro (Acumulado)' : `Total no Mês (${activeMonthLabel})`}
             </span>
-            <span className="text-xl sm:text-2xl font-black text-slate-900 tracking-tight block mt-1">
+            <span className="text-xl sm:text-2xl font-black text-slate-900 tracking-tight block mt-1 tabular-nums">
               {formatBRL(columnTotals.totalPagoNoMes)}
             </span>
+            {columnTotals.aguardandoPpNoMesCount > 0 && situacaoFiltro !== 'somente_pp_confirmada' && (
+              <span className="text-[11px] text-slate-500 block mt-1 leading-snug tabular-nums">
+                inclui {formatBRL(columnTotals.aguardandoPpNoMesValue)} de PPs aguardando confirmação (PPNC e CBNC)
+              </span>
+            )}
           </div>
           <div className="w-12 h-12 rounded-2xl bg-emerald-50 border border-emerald-200 text-emerald-700 flex items-center justify-center shrink-0">
             <Receipt className="w-6 h-6" />
@@ -1101,7 +1246,7 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
             <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block">
               Fornecedores Atendidos
             </span>
-            <span className="text-xl sm:text-2xl font-black text-slate-900 tracking-tight block mt-1">
+            <span className="text-xl sm:text-2xl font-black text-slate-900 tracking-tight block mt-1 tabular-nums">
               {columnTotals.fornecedoresCount.toLocaleString('pt-BR')}
             </span>
           </div>
@@ -1116,7 +1261,7 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
             <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block">
               Fontes em Operação
             </span>
-            <span className="text-xl sm:text-2xl font-black text-slate-900 tracking-tight block mt-1">
+            <span className="text-xl sm:text-2xl font-black text-slate-900 tracking-tight block mt-1 tabular-nums">
               {availableFontes.length}
             </span>
           </div>
@@ -1131,8 +1276,11 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
             <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block">
               Total Geral Acumulado
             </span>
-            <span className="text-xl sm:text-2xl font-black text-slate-900 tracking-tight block mt-1">
+            <span className="text-xl sm:text-2xl font-black text-slate-900 tracking-tight block mt-1 tabular-nums">
               {formatBRL(columnTotals.totalGeral)}
+            </span>
+            <span className="text-[11px] text-slate-500 block mt-0.5 truncate" title={selectedSituacaoOption.label}>
+              {selectedSituacaoOption.label}
             </span>
           </div>
           <div className="w-12 h-12 rounded-2xl bg-slate-100 border border-slate-200 text-slate-700 flex items-center justify-center shrink-0">
@@ -1141,9 +1289,48 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
         </div>
       </div>
 
-      {/* Control Bar: Search Input, Month Selector & View Controls */}
+      {/* Avisos discretos: Rejeitadas pelo banco (RJ) e OBs sem vínculo na Base de PPs */}
+      {(periodNotices.rejeitadasCount > 0 || periodNotices.semVinculoCount > 0) && (
+        <div className="bg-white border border-slate-200/90 rounded-2xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+          <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5">
+            {periodNotices.rejeitadasCount > 0 && (
+              <div className="inline-flex items-center gap-1.5 text-rose-800">
+                <span className="w-2 h-2 rounded-full bg-rose-500 shrink-0" />
+                <span className="font-semibold">
+                  Rejeitadas pelo banco: {periodNotices.rejeitadasCount.toLocaleString('pt-BR')}{' '}
+                  {periodNotices.rejeitadasCount === 1 ? 'PP' : 'PPs'},{' '}
+                  {formatBRL(periodNotices.rejeitadasValue)}
+                </span>
+                {situacaoFiltro !== 'todas_exceto_encerradas' && (
+                  <span className="text-[11px] text-slate-500">(fora dos totais)</span>
+                )}
+              </div>
+            )}
+            {periodNotices.semVinculoCount > 0 && (
+              <div className="inline-flex items-center gap-1.5 text-amber-800">
+                <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                <span>
+                  {periodNotices.semVinculoCount.toLocaleString('pt-BR')}{' '}
+                  {periodNotices.semVinculoCount === 1 ? 'OB sem PP' : 'OBs sem PP'} na Base de PPs (
+                  {linkedResult.hasBasePps
+                    ? `Base de PPs de ${linkedResult.basePpsExtractedDisplay || linkedResult.basePpsFileName}`
+                    : 'nenhuma Base de PPs carregada'}
+                  )
+                </span>
+              </div>
+            )}
+          </div>
+          {linkedResult.hasBasePps && linkedResult.basePpsExtractedDisplay && (
+            <span className="text-[11px] text-slate-400 shrink-0">
+              Situação real via Base de PPs ({linkedResult.basePpsExtractedDisplay})
+            </span>
+          )}
+        </div>
+      )}
+
+      {/* Control Bar: Search Input, Situação das PPs Selector, Month Selector & View Controls */}
       <div className="bg-white rounded-2xl p-4 border border-slate-200/80 shadow-sm space-y-4">
-        <div className="flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3">
+        <div className="flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-3">
           {/* Search Box - Matches Supplier Name & CNPJ */}
           <div className="relative flex-1 max-w-lg">
             <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
@@ -1168,8 +1355,27 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
             )}
           </div>
 
-          {/* Month Selector Filter */}
+          {/* Situação das PPs + Month Selector Filters */}
           <div className="flex flex-wrap items-center gap-2">
+            <div className="flex items-center gap-2 bg-emerald-50/80 border border-emerald-200 px-3 py-2 rounded-xl text-xs font-bold text-emerald-950">
+              <Filter className="w-4 h-4 text-emerald-700 shrink-0" />
+              <span className="text-[11px] text-emerald-800 whitespace-nowrap">Situação das PPs:</span>
+              <select
+                value={situacaoFiltro}
+                onChange={(e) => {
+                  setSituacaoFiltro(e.target.value as PagamentosPorFonteSituacaoFiltro);
+                  setCurrentPage(1);
+                }}
+                className="bg-transparent border-none font-black text-emerald-950 text-xs cursor-pointer focus:outline-none"
+              >
+                {PAGAMENTOS_FONTE_SITUACAO_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
             <div className="flex items-center gap-2 bg-teal-50/80 border border-teal-200 px-3.5 py-2 rounded-xl text-xs font-bold text-teal-950">
               <Calendar className="w-4 h-4 text-teal-700 shrink-0" />
               <span className="text-[11px] text-teal-800">Mês de Referência:</span>
@@ -1331,7 +1537,11 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
                             type="button"
                             onClick={() =>
                               onOpenCompanyAudit &&
-                              onOpenCompanyAudit({ name: supplier.name, cnpj: supplier.cnpj })
+                              onOpenCompanyAudit({
+                                name: supplier.name,
+                                cnpj: supplier.cnpj,
+                                initialSituacaoFiltro: situacaoFiltro,
+                              })
                             }
                             className="flex items-center gap-2 text-left hover:text-emerald-700 transition cursor-pointer group"
                             title="Abrir Extrato de Auditoria do Fornecedor"
@@ -1500,8 +1710,21 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
                                                 </span>
                                               </td>
                                               <td className="py-2.5 px-3 text-center">
-                                                <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-blue-50 text-blue-800 border border-blue-200">
-                                                  {despesa.situacao || 'CB'}
+                                                <span
+                                                  title={despesa.situacaoPpDescricao || 'Sem vínculo na Base de PPs'}
+                                                  className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold border ${
+                                                    despesa.grupoSituacaoPp === 'pago'
+                                                      ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                                      : despesa.grupoSituacaoPp === 'pago_aguardando_pp'
+                                                      ? 'bg-teal-50 text-teal-800 border-teal-200'
+                                                      : despesa.grupoSituacaoPp === 'em_andamento'
+                                                      ? 'bg-sky-50 text-sky-800 border-sky-200'
+                                                      : despesa.grupoSituacaoPp === 'problema_banco'
+                                                      ? 'bg-rose-50 text-rose-800 border-rose-200'
+                                                      : 'bg-slate-100 text-slate-600 border-slate-200'
+                                                  }`}
+                                                >
+                                                  {despesa.situacaoPp || 'S/V'}
                                                 </span>
                                               </td>
                                               <td className="py-2.5 px-3 text-right font-mono font-bold text-emerald-950 tabular-nums">

@@ -3,10 +3,13 @@ import {
   parseFavorecidoField,
   parseCurrencyValue,
   detectStageFromFileName,
-  isSituacaoAO,
-  isPPProntaAOValida,
   isTotalizadorRow,
+  resolveEffectiveFavorecidoCol,
 } from './excelParser';
+import { classifySituacaoSigef, evaluatePPInProgress } from './situacoesSigef';
+import { selectAuthoritativeBasePps, isManualPpsXlsx } from './sourceDateUtils';
+import { buildGeneratedPpNlIndex, checkNlAlreadyConvertedToPp } from './nlQueueDedupe';
+import { extractRealNlFromRow } from './appKnowledgeDirectory';
 
 const RECURRING_STORAGE_KEY = 'finance_manual_recurring_suppliers';
 
@@ -338,14 +341,25 @@ export function calculateManualRecurringMetrics(
     rowData: Record<string, any>;
   }[] = [];
 
+  const basePpsSel = selectAuthoritativeBasePps(files);
+  const latestBasePpsId = basePpsSel.latestFile?.id || null;
+  const nlQueueIndex = buildGeneratedPpNlIndex(files);
+
   files.forEach((file) => {
-    const favCol = file.detectedFavorecidoCol;
+    if (file.isIgnoredManualFile || isManualPpsXlsx(file.fileName)) return;
+    const stage: StageKey = file.stage || detectStageFromFileName(file.fileName);
+    if (stage === 'ordem_bancaria' || stage === 'natureza_despesa' || stage === 'publicacao') return;
+    if ((stage === 'base_pps' || stage === 'pp_prontas') && latestBasePpsId && file.id !== latestBasePpsId) {
+      return;
+    }
+
+    const favCol = resolveEffectiveFavorecidoCol(file);
     const valCol = file.detectedValorCol;
-    const sitCol = file.detectedSituacaoCol;
-    const numCol = file.detectedNumeroCol;
+    const sitCol = file.detectedSituacaoCol || file.detectedSituacaoObCol;
+    const numCol = file.detectedPpCol || file.detectedNumeroCol;
     const obCol = file.detectedObCol;
     const neCol = file.detectedNotaEmpenhoCol;
-    const stage: StageKey = file.stage || detectStageFromFileName(file.fileName);
+    const fonteCol = file.detectedFonteCol;
 
     file.rows.forEach((row, rowIndex) => {
       let rawFav = row[favCol];
@@ -375,6 +389,7 @@ export function calculateManualRecurringMetrics(
       const rawNumero = numCol ? String(row[numCol] || '').trim() : '';
       const rawOB = obCol ? String(row[obCol] || '').trim() : '';
       const rawNE = neCol ? String(row[neCol] || '').trim() : '';
+      const rawFonte = fonteCol ? String(row[fonteCol] || '').trim() : '';
       let rawSit = sitCol ? row[sitCol] : undefined;
       if (rawSit === undefined || rawSit === null || String(rawSit).trim() === '') {
         for (const k of Object.keys(row)) {
@@ -388,21 +403,32 @@ export function calculateManualRecurringMetrics(
         }
       }
 
-      const isAO = isSituacaoAO(rawSit);
-
-      const isPPPronta = isPPProntaAOValida({
-        situacaoRaw: rawSit,
-        numeroRaw: rawNumero,
-        obRaw: rawOB,
-        favorecidoRaw: rawFav,
-        notaEmpenhoRaw: rawNE,
-        valor: val,
-      });
-
-      const effectiveStage: StageKey =
-        stage === 'base_pps' || stage === 'pp_prontas'
-          ? (isAO || !sitCol ? 'base_pps' : 'outros')
-          : (isPPPronta ? 'base_pps' : stage);
+      let effectiveStage: StageKey = stage;
+      if (stage === 'base_pps' || stage === 'pp_prontas') {
+        const sitInfo = classifySituacaoSigef(rawSit, 'PP');
+        // Exclui encerradas, problema no banco, desconhecidas, pagas e AP (a pagar sem OB) da soma em andamento
+        if (sitInfo.grupo !== 'em_andamento' && sitCol) {
+          return;
+        }
+        const evalRes = evaluatePPInProgress({
+          situacaoRaw: rawSit || (!sitCol ? 'AO' : ''),
+          numeroPP: rawNumero,
+          ordemBancaria: rawOB,
+          favorecido: rawFav,
+          notaEmpenho: rawNE,
+          fonteRecurso: rawFonte,
+          valor: val,
+        });
+        if (!evalRes.countsAsEmAndamento) {
+          return;
+        }
+        effectiveStage = 'base_pps';
+      } else if (stage === 'obedece' || stage === 'nao_obedece') {
+        const realNl = extractRealNlFromRow(row, file.detectedNumeroCol || file.detectedPpCol) || rawNumero;
+        if (checkNlAlreadyConvertedToPp(realNl, nlQueueIndex)) {
+          return;
+        }
+      }
 
       const { cnpj, name } = parseFavorecidoField(rawFav);
       const cleanCnpjDigits = cnpj.replace(/\D/g, '');

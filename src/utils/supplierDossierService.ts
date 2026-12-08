@@ -1,19 +1,38 @@
 /**
  * Serviço central de:
- * 1. Ficha Completa do Fornecedor (Dossiê unificado cruzando Liquidações, Publicação, Base de PPs, OBs, Para Publicar e Conciliação NL/PP)
- * 2. Histórico dos Últimos 6 Meses + Meta Mensal (por fornecedor e visão geral consolidada por Grupo Gerencial)
- * 3. Exportação para Excel (.xlsx) do Dossiê e da Visão Geral de 6 Meses & Metas
+ * 1. Documentos do fornecedor (cruzando Liquidações, Publicação, Base de PPs, OBs, Para Publicar e Conciliação NL/PP)
+ * 2. Histórico dos últimos 6 meses e metas mensais (por fornecedor e visão geral por Categoria)
+ * 3. Exportação para Excel (.xlsx)
  */
 
-import * as XLSX from 'xlsx';
 import { ConsolidatedSupplier, DashboardMetrics, FileData } from '../types';
 import {
   parseCurrencyValue,
   parseFavorecidoField,
   isTotalizadorRow,
-  isSituacaoConclusivaPagamento,
+  resolveEffectiveFavorecidoCol,
   formatBRL,
 } from './excelParser';
+import {
+  classifySituacaoSigef,
+  contaComoPago,
+  evaluatePPInProgress,
+  PPNC_ALERTA_DIAS,
+  SituacaoSigefGrupo as SituacaoGrupo,
+} from './situacoesSigef';
+import {
+  buildBasePpsStatusIndex,
+  computeObAgeDays,
+} from './obPpStatus';
+import {
+  selectAuthoritativeBasePps,
+  isManualPpsXlsx,
+} from './sourceDateUtils';
+import {
+  buildGeneratedPpNlIndex,
+  checkNlAlreadyConvertedToPp,
+} from './nlQueueDedupe';
+import { loadXlsx } from './lazyLibs';
 import {
   OrdemBancariaItem,
   loadOrdensBancariasFromStorage,
@@ -35,8 +54,8 @@ import {
   normalizeCeCode,
   normalizeNlCode,
   normalizeIdJustificativa,
-  normalizeCnpj14,
-  formatCnpj14,
+  normalizeCpfCnpj,
+  formatCpfCnpj,
   normalizeSupplierNameForMatching,
   formatSpreadsheetDate,
 } from './documentNormalization';
@@ -45,27 +64,26 @@ import {
   ResolvedSupplierMeta,
   getMetasStore,
   findMetaForSupplier,
-  GRUPOS_GERENCIAIS,
 } from './metasMensaisService';
+import {
+  computeSuggestedMeta,
+  computeProportionalMetaStatus,
+  ProportionalMetaStatus,
+} from './metaCalculation';
+import {
+  getCategories,
+  getSupplierOverrides,
+  categorizeSupplier,
+} from './categoryService';
 
 // ============================================================================
 // TIPOS — HISTÓRICO 6 MESES + META MENSAL
 // ============================================================================
 
-/**
- * 'pago_confirmado' (padrão): OBs confirmadas nos meses em questão (PPCB, CB, CM, LI, LD, PAGA, etc.),
- *   priorizando as confirmações mais atualizadas da Base de PPs e complementando com a planilha de OBs.
- * 'enviado': todas as OBs emitidas/enviadas (confirmadas + AO).
- */
 export type PaymentBasis = 'pago_confirmado' | 'enviado';
-
-/**
- * 'pagamento' (padrão): agrupa pelo mês de pagamento/confirmação da OB.
- * 'competencia': agrupa pela competência (YYYY-MM) obtida das Liquidações/Publicação vinculadas.
- */
 export type DateBasis = 'pagamento' | 'competencia';
-
-export type MetaProgressStatus = 'green' | 'yellow' | 'red' | 'none';
+export type MetaOriginType = 'definida' | 'sugerida' | 'sem_meta';
+export type MetaProgressStatus = ProportionalMetaStatus;
 
 export interface MonthColumnMeta {
   key: string; // YYYY-MM
@@ -77,31 +95,44 @@ export interface MonthColumnMeta {
 export interface SupplierSixMonthRow {
   supplierName: string;
   cnpj: string;
-  cnpj14: string;
-  grupoGerencial: string;
-  categoriaMeta: string;
+  cnpj14: string; // 14 dígitos CNPJ ou 11 dígitos CPF ou ''
+  docType: 'cnpj' | 'cpf' | '';
+  categoryId: string;
+  categoryName: string;
+  categoryColor: string;
   metaMensal: number | null;
+  metaOrigin: MetaOriginType;
   origemValor: string;
+  suggestedMeta: number | null;
+  suggestedBaseMonthsCount: number;
   isAutoCalculatedMeta: boolean;
   mediaBaseMesesCount: number;
   vinculoPorNome: boolean;
   isManualOverride: boolean;
   hasDuplicateMeta: boolean;
   duplicateMetaCount: number;
-  valoresPorMes: Record<string, number>; // chave YYYY-MM -> sempre >= 0 (nunca vazio)
+  valoresPorMes: Record<string, number>;
   media6Meses: number;
   total6Meses: number;
   valorMesAtual: number;
-  faltaMeta: number | null; // Math.max(0, meta - valorMesAtual) ou null se Sem meta
-  percentualAtingido: number | null; // (valorMesAtual / meta) * 100 ou null se Sem meta
+  esperadoAteHoje: number | null;
+  faltaMeta: number | null;
+  percentualAtingido: number | null;
   statusMeta: MetaProgressStatus;
+  statusMetaLabel: string;
+  isCurrentMonthRef: boolean;
+  matchedFiliais: string[];
   unmappedCompetenciaValue: number;
   unmappedCompetenciaCount: number;
+  semDataCount: number;
+  semDataTotal: number;
   supplierRef?: ConsolidatedSupplier;
 }
 
-export interface GroupGoalSummary {
-  grupoGerencial: string;
+export interface CategoryGoalSummary {
+  categoryId: string;
+  categoryName: string;
+  categoryColor: string;
   fornecedoresCount: number;
   fornecedoresComMetaCount: number;
   somaMetas: number;
@@ -116,17 +147,20 @@ export interface SixMonthOverviewResult {
   currentMonthKey: string;
   paymentBasis: PaymentBasis;
   dateBasis: DateBasis;
+  countZeroMonths: boolean;
   rows: SupplierSixMonthRow[];
-  groupTotals: GroupGoalSummary[];
+  categoryTotals: CategoryGoalSummary[];
   grandTotalMetas: number;
   grandTotalEnviadoMesAtual: number;
   grandTotalFalta: number;
   totalComMetaCount: number;
   totalSemMetaCount: number;
+  semDataCount: number;
+  semDataTotal: number;
 }
 
 // ============================================================================
-// TIPOS — FICHA COMPLETA (DOSSIÊ UNIFICADO DO FORNECEDOR)
+// TIPOS — DOCUMENTOS DO FORNECEDOR
 // ============================================================================
 
 export interface DossierRawSource {
@@ -146,6 +180,9 @@ export interface SupplierDossierItem {
   dataAceite: string;
   dataVencimento: string;
   dataPagamento: string;
+  dateDisplay: string;
+  periodYear: string;
+  periodMonthKey: string;
   competencia: string; // YYYY-MM
   competenciaLabel: string; // ex.: "set./26"
   processoSei: string;
@@ -156,6 +193,22 @@ export interface SupplierDossierItem {
   fonteRecurso: string;
   categorizacao: string;
   status: string;
+  situacaoSigla?: string;
+  situacaoDescricao?: string;
+  situacaoGrupo?: SituacaoGrupo;
+  warnings?: string[];
+  isEncerrada?: boolean;
+  isProblemaBanco?: boolean;
+  isPagoAguardandoPp?: boolean;
+  ppncIdadeDias?: number | null;
+  isPpncAntiga?: boolean;
+  isPpncSemData?: boolean;
+  isStaleQueueNl?: boolean;
+  staleQueueLinkedPp?: string;
+  sourceStage: string;
+  canMarkParaPublicar: boolean;
+  isIncompleteAO: boolean;
+  incompleteAOReason: string;
   origens: string[];
   semNl: boolean;
   vinculoPorNome: boolean;
@@ -184,6 +237,18 @@ export interface SupplierDossierSummary {
   semCeCount: number;
   semNlCount: number;
   vinculoPorNomeCount: number;
+  incompleteAOCount: number;
+  encerradasCount: number;
+  problemaBancoCount: number;
+  pagoAguardandoPpCount: number;
+  pagoAguardandoPpValue: number;
+  ppncAntigasCount: number;
+  ppncAntigasValue: number;
+  ppncSemDataCount: number;
+  ppncSemDataValue: number;
+  staleQueueNlCount: number;
+  matchedFiliais: string[];
+  needsReimportForCeOrComp: boolean;
 }
 
 // ============================================================================
@@ -198,6 +263,7 @@ export function getLast6MonthKeys(referenceMonthKey?: string): MonthColumnMeta[]
   const [yStr, mStr] = currentKey.split('-');
   const baseYear = parseInt(yStr, 10) || new Date().getFullYear();
   const baseMonth = parseInt(mStr, 10) || new Date().getMonth() + 1;
+  const systemCurrentKey = getCurrentMonthKey();
 
   const list: MonthColumnMeta[] = [];
   for (let offset = 5; offset >= 0; offset--) {
@@ -209,10 +275,27 @@ export function getLast6MonthKeys(referenceMonthKey?: string): MonthColumnMeta[]
       key,
       shortLabel: formatMonthShort(key),
       fullLabel: formatMonthFull(key),
-      isCurrentMonth: offset === 0,
+      isCurrentMonth: key === systemCurrentKey,
     });
   }
   return list;
+}
+
+/**
+ * Retorna os 6 meses fechados imediatamente anteriores ao mês de referência (sem incluir o mês atual).
+ */
+export function getPrevious6ClosedMonthKeys(referenceMonthKey: string): string[] {
+  const [yStr, mStr] = referenceMonthKey.split('-');
+  const baseYear = parseInt(yStr, 10) || new Date().getFullYear();
+  const baseMonth = parseInt(mStr, 10) || new Date().getMonth() + 1;
+  const keys: string[] = [];
+  for (let offset = 6; offset >= 1; offset--) {
+    const d = new Date(baseYear, baseMonth - 1 - offset, 1);
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    keys.push(`${y}-${m}`);
+  }
+  return keys;
 }
 
 function normKey(s?: any): string {
@@ -225,53 +308,15 @@ function normKey(s?: any): string {
     .trim();
 }
 
-function isConfirmedPaidStatus(rawSituacao?: string): boolean {
-  const s = String(rawSituacao || '')
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .trim()
-    .toUpperCase();
-  if (!s) return false;
-  if (
-    s === 'AO' ||
-    s.startsWith('AO ') ||
-    s.startsWith('AO-') ||
-    s === 'PPNC' ||
-    s.startsWith('PPNC') ||
-    s === 'CBNC' ||
-    s.startsWith('CBNC') ||
-    s.includes('NAO CONFIRM') ||
-    s.includes('AGUARDANDO') ||
-    s.includes('PENDENTE') ||
-    s.includes('CANCELAD') ||
-    s.includes('ESTORN') ||
-    s.includes('REJEITAD') ||
-    s.includes('DEVOLVID') ||
-    s.includes('ANULAD')
-  ) {
-    return false;
-  }
-  return isSituacaoConclusivaPagamento(s);
+function isConfirmedPaidStatus(rawSituacao?: string, tipo: 'PP' | 'OB' = 'PP'): boolean {
+  if (!rawSituacao) return false;
+  return contaComoPago(classifySituacaoSigef(rawSituacao, tipo));
 }
 
-function isCanceledStatus(rawSituacao?: string): boolean {
-  const s = String(rawSituacao || '')
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .trim()
-    .toUpperCase();
-  return (
-    s === 'RJ' ||
-    s.startsWith('RJ ') ||
-    s.startsWith('RJ-') ||
-    s === 'PPRJ' ||
-    s.startsWith('PPRJ') ||
-    s.includes('CANCEL') ||
-    s.includes('ESTORN') ||
-    s.includes('ANULAD') ||
-    s.includes('REJEITAD') ||
-    s.includes('DEVOLVID')
-  );
+function isCanceledOrBankProblemStatus(rawSituacao?: string, tipo: 'PP' | 'OB' = 'PP'): boolean {
+  if (!rawSituacao) return false;
+  const info = classifySituacaoSigef(rawSituacao, tipo);
+  return info.grupo === 'encerrada' || info.grupo === 'problema_banco' || info.grupo === 'desconhecida';
 }
 
 const PT_MONTH_NAME_MAP: Record<string, string> = {
@@ -549,17 +594,17 @@ function buildGlobalNameToCnpjMap(
   metasStore?: MetasMensaisStore
 ): Map<string, string> {
   const map = new Map<string, string>();
-  const register = (name: string, cnpj: string) => {
+  const register = (name: string, docRaw: string) => {
     const n = normalizeSupplierNameForMatching(name);
-    const c = normalizeCnpj14(cnpj);
-    if (n.length >= 3 && c && !map.has(n)) {
-      map.set(n, c);
+    const doc = normalizeCpfCnpj(docRaw);
+    if (n.length >= 3 && doc.digits && !map.has(n)) {
+      map.set(n, doc.digits);
     }
   };
 
   for (const file of files || []) {
     if (file.stage === 'publicacao') continue;
-    const favCol = file.detectedFavorecidoCol;
+    const favCol = resolveEffectiveFavorecidoCol(file);
     const cnpjCol = file.detectedCnpjCol;
     if (!favCol) continue;
     for (const row of file.rows || []) {
@@ -652,7 +697,8 @@ interface NormalizedPaymentEvent {
   obKey: string;
   ppKey: string;
   nlKey: string;
-  cnpj14: string;
+  cnpj14: string; // 14 dígitos CNPJ ou 11 dígitos CPF ou ''
+  docType: 'cnpj' | 'cpf' | '';
   normName: string;
   valor: number;
   situacao: string;
@@ -663,13 +709,15 @@ interface NormalizedPaymentEvent {
 }
 
 /**
- * Coleta eventos de pagamento/confirmação deduplicados por número da OB (ou PP quando sem OB).
+ * Coleta eventos de pagamento/confirmação usando a PP como unidade de valor
+ * (uma OB pode pagar várias PPs de fornecedores iguais ou diferentes).
  *
  * REGRA DE PRECEDÊNCIA:
- * 1. Base de PPs (base_pps / pp_prontas) PRIMEIRO — contém as confirmações bancárias mais atualizadas.
- * 2. Planilha de OBs (ordensBancariasList e arquivos ordem_bancaria) DEPOIS — complementa meses/OBs
- *    que não constam na Base de PPs atual e enriquece datas/CNPJ/NL faltantes sem nunca rebaixar
- *    a confirmação mais recente registrada na Base de PPs.
+ * 1. APENAS a Base de PPs mais recente (base_pps) — fonte oficial de situação das PPs.
+ * 2. Planilha de OBs (ordensBancariasList e ordem_bancaria) — enriquece data real e campos faltantes
+ *    nas PPs existentes sem alterar situação nem somar valor duplicado; adiciona OBs históricas que não
+ *    estejam na Base de PPs atual.
+ * 3. NUNCA inventa data a partir do nome do arquivo da Base de PPs (itens sem data ficam em "Sem data").
  */
 function collectDeduplicatedPaymentEvents(
   files: FileData[],
@@ -678,10 +726,20 @@ function collectDeduplicatedPaymentEvents(
   ppOrObToNl: Map<string, string>
 ): NormalizedPaymentEvent[] {
   const events: NormalizedPaymentEvent[] = [];
-  const eventByObKey = new Map<string, NormalizedPaymentEvent>();
+  const eventsByObKey = new Map<string, NormalizedPaymentEvent[]>();
   const eventByPpKey = new Map<string, NormalizedPaymentEvent>();
+  const excludedPpKeys = new Set<string>();
   const canceledObKeys = new Set<string>();
   const detailedSupplierMonths = new Set<string>();
+
+  const addObIndex = (obKey: string, ev: NormalizedPaymentEvent) => {
+    if (!obKey) return;
+    const list = eventsByObKey.get(obKey) || [];
+    if (!list.includes(ev)) {
+      list.push(ev);
+      eventsByObKey.set(obKey, list);
+    }
+  };
 
   const registerDetailedKey = (ev: NormalizedPaymentEvent) => {
     if (!ev.paymentMonthKey) return;
@@ -689,61 +747,49 @@ function collectDeduplicatedPaymentEvents(
     if (ev.normName) detailedSupplierMonths.add(`N:${ev.normName}_${ev.paymentMonthKey}`);
   };
 
-  // Helper para mesclar 2 arquivos da própria Base de PPs (sempre priorizando confirmação)
+  // Helper para inserir PPs da Base de PPs mais recente (chave primária = PP!)
   const upsertFromBasePps = (ev: NormalizedPaymentEvent) => {
-    if (ev.obKey && eventByObKey.has(ev.obKey)) {
-      const existing = eventByObKey.get(ev.obKey)!;
-      if (ev.isPaidConfirmed && !existing.isPaidConfirmed) {
-        existing.isPaidConfirmed = true;
-        existing.situacao = ev.situacao;
-      }
-      if (!existing.paymentMonthKey && ev.paymentMonthKey) existing.paymentMonthKey = ev.paymentMonthKey;
-      if (!existing.fallbackFileMonthKey && ev.fallbackFileMonthKey) {
-        existing.fallbackFileMonthKey = ev.fallbackFileMonthKey;
-      }
-      if (!existing.cnpj14 && ev.cnpj14) existing.cnpj14 = ev.cnpj14;
-      if (!existing.normName && ev.normName) existing.normName = ev.normName;
-      if (!existing.nlKey && ev.nlKey) existing.nlKey = ev.nlKey;
-      if (!existing.competenciaMonthKey && ev.competenciaMonthKey) {
-        existing.competenciaMonthKey = ev.competenciaMonthKey;
-      }
-      if (!existing.ppKey && ev.ppKey) existing.ppKey = ev.ppKey;
-      registerDetailedKey(existing);
-      return;
-    }
-
-    if (!ev.obKey && ev.ppKey && eventByPpKey.has(ev.ppKey)) {
+    if (ev.ppKey && eventByPpKey.has(ev.ppKey)) {
       const existing = eventByPpKey.get(ev.ppKey)!;
       if (ev.isPaidConfirmed && !existing.isPaidConfirmed) {
         existing.isPaidConfirmed = true;
         existing.situacao = ev.situacao;
       }
+      if (!existing.obKey && ev.obKey) {
+        existing.obKey = ev.obKey;
+        addObIndex(ev.obKey, existing);
+      }
       if (!existing.paymentMonthKey && ev.paymentMonthKey) existing.paymentMonthKey = ev.paymentMonthKey;
-      if (!existing.fallbackFileMonthKey && ev.fallbackFileMonthKey) {
-        existing.fallbackFileMonthKey = ev.fallbackFileMonthKey;
+      if (!existing.cnpj14 && ev.cnpj14) existing.cnpj14 = ev.cnpj14;
+      if (!existing.normName && ev.normName) existing.normName = ev.normName;
+      if (!existing.nlKey && ev.nlKey) existing.nlKey = ev.nlKey;
+      if (!existing.competenciaMonthKey && ev.competenciaMonthKey) {
+        existing.competenciaMonthKey = ev.competenciaMonthKey;
       }
       registerDetailedKey(existing);
       return;
     }
 
     events.push(ev);
-    if (ev.obKey) eventByObKey.set(ev.obKey, ev);
-    if (ev.ppKey && !eventByPpKey.has(ev.ppKey)) eventByPpKey.set(ev.ppKey, ev);
+    if (ev.ppKey) eventByPpKey.set(ev.ppKey, ev);
+    if (ev.obKey) addObIndex(ev.obKey, ev);
     registerDetailedKey(ev);
   };
 
-  // Helper para complementar com registros vindos das planilhas de OBs (nunca rebaixa Base de PPs)
+  // Helper para complementar com registros vindos das planilhas de OBs (nunca rebaixa Base de PPs nem descarta múltiplas PPs de 1 OB)
   const mergeFromObSource = (ev: NormalizedPaymentEvent, isCompact = false) => {
-    if (ev.obKey && canceledObKeys.has(ev.obKey)) return;
+    if (ev.ppKey && excludedPpKeys.has(ev.ppKey)) return;
+    if (!ev.ppKey && ev.obKey && canceledObKeys.has(ev.obKey)) return;
 
-    // Caso 1: OB já existe vinda da Base de PPs -> mantém status da Base de PPs e apenas enriquece campos ausentes
-    if (!isCompact && ev.obKey && eventByObKey.has(ev.obKey)) {
-      const existing = eventByObKey.get(ev.obKey)!;
+    // Caso 1: PP já existe na Base de PPs -> mantém situação e valor da Base de PPs; enriquece apenas data/metadados
+    if (!isCompact && ev.ppKey && eventByPpKey.has(ev.ppKey)) {
+      const existing = eventByPpKey.get(ev.ppKey)!;
+      if (!existing.obKey && ev.obKey) {
+        existing.obKey = ev.obKey;
+        addObIndex(ev.obKey, existing);
+      }
       if (!existing.paymentMonthKey && ev.paymentMonthKey) {
         existing.paymentMonthKey = ev.paymentMonthKey;
-      }
-      if (!existing.fallbackFileMonthKey && ev.fallbackFileMonthKey) {
-        existing.fallbackFileMonthKey = ev.fallbackFileMonthKey;
       }
       if (!existing.cnpj14 && ev.cnpj14) existing.cnpj14 = ev.cnpj14;
       if (!existing.normName && ev.normName) existing.normName = ev.normName;
@@ -751,32 +797,43 @@ function collectDeduplicatedPaymentEvents(
       if (!existing.competenciaMonthKey && ev.competenciaMonthKey) {
         existing.competenciaMonthKey = ev.competenciaMonthKey;
       }
-      if (!existing.ppKey && ev.ppKey) existing.ppKey = ev.ppKey;
-      // Nota: NÃO altera existing.isPaidConfirmed nem existing.situacao (Base de PPs é a mais atualizada)
       registerDetailedKey(existing);
       return;
     }
 
-    // Caso 2: PP já existe na Base de PPs sem OB preenchida -> vincula a OB e data sem rebaixar status
-    if (!isCompact && ev.ppKey && eventByPpKey.has(ev.ppKey)) {
-      const existing = eventByPpKey.get(ev.ppKey)!;
-      if (!existing.obKey && ev.obKey) {
-        existing.obKey = ev.obKey;
-        eventByObKey.set(ev.obKey, existing);
+    // Caso 2: OB existe na Base de PPs (1 OB pode pagar várias PPs!)
+    if (!isCompact && ev.obKey && eventsByObKey.has(ev.obKey)) {
+      const linkedPps = eventsByObKey.get(ev.obKey)!;
+      // Enriquecer data real da OB em TODAS as PPs vinculadas a esta OB que estejam sem data
+      if (ev.paymentMonthKey) {
+        for (const p of linkedPps) {
+          if (!p.paymentMonthKey) {
+            p.paymentMonthKey = ev.paymentMonthKey;
+            registerDetailedKey(p);
+          }
+        }
       }
-      if (!existing.paymentMonthKey && ev.paymentMonthKey) {
-        existing.paymentMonthKey = ev.paymentMonthKey;
+      // Se a linha de OB não traz um número de PP distinto, NÃO adiciona valor duplicado sobre as PPs já lidas da Base de PPs
+      if (!ev.ppKey) {
+        return;
       }
-      if (!existing.fallbackFileMonthKey && ev.fallbackFileMonthKey) {
-        existing.fallbackFileMonthKey = ev.fallbackFileMonthKey;
+      // Se traz PP distinta mas o mesmo fornecedor+valor já existe nessa OB sem PP preenchida, evita duplicar
+      const sameSupplierVal = linkedPps.find(
+        (p) =>
+          !p.ppKey &&
+          Math.abs(p.valor - ev.valor) < 0.01 &&
+          ((p.cnpj14 && ev.cnpj14 && p.cnpj14 === ev.cnpj14) ||
+            (p.normName && ev.normName && p.normName === ev.normName))
+      );
+      if (sameSupplierVal) {
+        sameSupplierVal.ppKey = ev.ppKey;
+        eventByPpKey.set(ev.ppKey, sameSupplierVal);
+        if (!sameSupplierVal.paymentMonthKey && ev.paymentMonthKey) {
+          sameSupplierVal.paymentMonthKey = ev.paymentMonthKey;
+          registerDetailedKey(sameSupplierVal);
+        }
+        return;
       }
-      if (!existing.cnpj14 && ev.cnpj14) existing.cnpj14 = ev.cnpj14;
-      if (!existing.nlKey && ev.nlKey) existing.nlKey = ev.nlKey;
-      if (!existing.competenciaMonthKey && ev.competenciaMonthKey) {
-        existing.competenciaMonthKey = ev.competenciaMonthKey;
-      }
-      registerDetailedKey(existing);
-      return;
     }
 
     // Caso 3: Registro compacto legado -> só adiciona se não houver registros detalhados no mesmo fornecedor+mês
@@ -789,27 +846,31 @@ function collectDeduplicatedPaymentEvents(
       }
     }
 
-    // Caso 4: OB presente apenas na planilha de OBs (ex.: meses anteriores) -> adiciona normalmente
+    // Caso 4: OB/PP histórica presente apenas na planilha de OBs -> adiciona normalmente
     events.push(ev);
-    if (!isCompact && ev.obKey) eventByObKey.set(ev.obKey, ev);
     if (!isCompact && ev.ppKey && !eventByPpKey.has(ev.ppKey)) eventByPpKey.set(ev.ppKey, ev);
+    if (!isCompact && ev.obKey) addObIndex(ev.obKey, ev);
     if (!isCompact) registerDetailedKey(ev);
   };
 
   // ============================================================================
-  // PASSO 1 (PRIORITÁRIO): Planilhas Base de PPs / PP Prontas (confirmações mais atualizadas)
+  // PASSO 1 (PRIORITÁRIO): Somente a Base de PPs mais recente (ignora antigas e PPs.xlsx)
   // ============================================================================
-  for (const file of files || []) {
-    if (file.stage !== 'base_pps' && file.stage !== 'pp_prontas') continue;
+  const basePpsSel = selectAuthoritativeBasePps(files || []);
+  const hasAuthoritativeBasePps = Boolean(basePpsSel.latestFile);
+  const authoritativeBasePpsFiles = basePpsSel.latestFile ? [basePpsSel.latestFile] : [];
+
+  for (const file of authoritativeBasePpsFiles) {
+    if (file.isIgnoredManualFile || isManualPpsXlsx(file.fileName)) continue;
 
     const headers = getFileHeaders(file);
-    const favCol = file.detectedFavorecidoCol;
+    const favCol = resolveEffectiveFavorecidoCol(file);
     const cnpjCol = file.detectedCnpjCol;
     const valCol = file.detectedValorCol;
     const obCol = file.detectedObCol;
     const ppCol = file.detectedPpCol || file.detectedNumeroCol;
-    const sitCol = file.detectedSituacaoObCol || file.detectedSituacaoCol;
-    const fallbackSitCol = file.detectedSituacaoCol;
+    const sitCol = file.detectedSituacaoCol || file.detectedSituacaoObCol;
+    const fallbackSitCol = file.detectedSituacaoObCol || file.detectedSituacaoCol;
     const dataCol = file.detectedDataCol;
     const compCol =
       file.detectedCompetenciaCol ||
@@ -825,32 +886,48 @@ function collectDeduplicatedPaymentEvents(
       const obCode = extractObCodeFromRow(row, obCol);
       const ppCode = cleanDocCode(rawPp);
       const rawSit = extractSituacaoFromRow(row, sitCol, fallbackSitCol);
+      const sitInfo = classifySituacaoSigef(rawSit, 'PP');
 
-      if (isCanceledStatus(rawSit)) {
-        if (obCode) canceledObKeys.add(obCode);
+      // Encerradas, problema no banco (RJ) e desconhecidas ficam fora de todos os históricos
+      if (
+        sitInfo.grupo === 'encerrada' ||
+        sitInfo.grupo === 'problema_banco' ||
+        sitInfo.grupo === 'desconhecida'
+      ) {
+        if (ppCode) excludedPpKeys.add(ppCode);
+        if (!ppCode && obCode) canceledObKeys.add(obCode);
         continue;
       }
 
-      const isConfirmed = isConfirmedPaidStatus(rawSit);
-      const isAo = rawSit === 'AO' || rawSit.startsWith('AO ') || rawSit.startsWith('AO-');
-      const hasObOrSentStatus = Boolean(obCode) || isAo || isConfirmed;
-      if (!hasObOrSentStatus) continue;
+      // AP (A pagar sem OB) não é pagamento enviado nem pago
+      if (sitInfo.grupo === 'a_pagar') {
+        if (ppCode) excludedPpKeys.add(ppCode);
+        continue;
+      }
+
+      const isConfirmed = contaComoPago(sitInfo);
+      const isInProgress = sitInfo.grupo === 'em_andamento';
+      if (!isConfirmed && !isInProgress) {
+        if (ppCode) excludedPpKeys.add(ppCode);
+        continue;
+      }
 
       const valor = parseCurrencyValue(row[valCol]);
       if (valor <= 0) continue;
 
       const parsed = parseFavorecidoField(rawFav);
-      const cnpj14 = normalizeCnpj14((cnpjCol && row[cnpjCol] ? String(row[cnpjCol]) : '') || parsed.cnpj);
+      const parsedDoc = normalizeCpfCnpj((cnpjCol && row[cnpjCol] ? String(row[cnpjCol]) : '') || parsed.cnpj);
+      const cnpj14 = parsedDoc.digits;
       const normName = normalizeSupplierNameForMatching(parsed.name);
 
       const rowNl = normalizeNlCode(extractRealNlFromRow(row));
       const nlKey =
         rowNl ||
-        (obCode ? ppOrObToNl.get(obCode) || '' : '') ||
-        (ppCode ? ppOrObToNl.get(ppCode) || '' : '');
-      const docYearHint = extractDocYearHint(obCode, ppCode, nlKey, file.fileName);
+        (ppCode ? ppOrObToNl.get(ppCode) || '' : '') ||
+        (obCode ? ppOrObToNl.get(obCode) || '' : '');
+      const docYearHint = extractDocYearHint(obCode, ppCode, nlKey);
+      // Nunca fabrica data a partir do nome do arquivo da Base de PPs
       const payMonth = extractRowPaymentMonthKey(row, headers, dataCol, docYearHint);
-      const fallbackFileMonthKey = extractMonthKeyFromFileName(file.fileName, docYearHint);
       const compMonth =
         (compCol ? normalizeCompetencia(row[compCol]) : '') ||
         (nlKey ? nlToComp.get(nlKey) || '' : '');
@@ -860,19 +937,19 @@ function collectDeduplicatedPaymentEvents(
         ppKey: ppCode,
         nlKey,
         cnpj14,
+        docType: parsedDoc.type,
         normName,
         valor,
-        situacao: rawSit || (obCode ? 'AO' : ''),
+        situacao: sitInfo.sigla || rawSit,
         isPaidConfirmed: isConfirmed,
         paymentMonthKey: payMonth,
-        fallbackFileMonthKey,
         competenciaMonthKey: compMonth,
       });
     }
   }
 
   // ============================================================================
-  // PASSO 2 (COMPLEMENTAR): ordensBancariasList (OBs - SIGEF - Principal / storage)
+  // PASSO 2 (COMPLEMENTAR): ordensBancariasList (OBs - SIGEF - Principal / compactObIndex)
   // ============================================================================
   const effectiveObList: OrdemBancariaItem[] =
     Array.isArray(ordensBancariasList) && ordensBancariasList.length > 0
@@ -887,7 +964,6 @@ function collectDeduplicatedPaymentEvents(
 
   if (effectiveObList.length > 0) {
     for (const item of effectiveObList) {
-      if (isCanceledStatus(item.situacao)) continue;
       const valor = Number(item.valor || 0);
       if (valor <= 0) continue;
 
@@ -895,11 +971,12 @@ function collectDeduplicatedPaymentEvents(
       const ppCode = cleanDocCode(item.pp);
       const isCompact = String(item.id || '').startsWith('compact_');
 
-      const cnpj14 = normalizeCnpj14(item.favorecidoCnpj || item.favorecidoRaw || '');
+      const parsedDoc = normalizeCpfCnpj(item.favorecidoCnpj || item.favorecidoRaw || '');
+      const cnpj14 = parsedDoc.digits;
       const normName = normalizeSupplierNameForMatching(item.favorecidoName || item.favorecidoRaw || '');
       let nlKey = '';
-      if (obCode && ppOrObToNl.has(obCode)) nlKey = ppOrObToNl.get(obCode)!;
-      else if (ppCode && ppOrObToNl.has(ppCode)) nlKey = ppOrObToNl.get(ppCode)!;
+      if (ppCode && ppOrObToNl.has(ppCode)) nlKey = ppOrObToNl.get(ppCode)!;
+      else if (obCode && ppOrObToNl.has(obCode)) nlKey = ppOrObToNl.get(obCode)!;
       else {
         const anyItem = item as any;
         const fromText =
@@ -917,16 +994,51 @@ function collectDeduplicatedPaymentEvents(
 
       const compMonth = nlKey ? nlToComp.get(nlKey) || '' : '';
 
+      // Quando existe Base de PPs carregada, a coluna "Situação" da planilha de OBs NUNCA decide nada:
+      // a OB apenas enriquece data/metadados das PPs existentes na Base de PPs; OBs sem vínculo não somam.
+      if (hasAuthoritativeBasePps) {
+        if (ppCode && excludedPpKeys.has(ppCode)) continue;
+        if (!isCompact && ((ppCode && eventByPpKey.has(ppCode)) || (obCode && eventsByObKey.has(obCode)))) {
+          mergeFromObSource(
+            {
+              obKey: obCode,
+              ppKey: ppCode,
+              nlKey,
+              cnpj14,
+              docType: parsedDoc.type,
+              normName,
+              valor,
+              situacao: '',
+              isPaidConfirmed: false,
+              paymentMonthKey: payMonth,
+              competenciaMonthKey: compMonth,
+            },
+            false
+          );
+        }
+        continue;
+      }
+
+      const sitInfo = classifySituacaoSigef(item.situacao, 'OB');
+      if (
+        sitInfo.grupo === 'encerrada' ||
+        sitInfo.grupo === 'problema_banco' ||
+        sitInfo.grupo === 'desconhecida'
+      ) {
+        continue;
+      }
+
       mergeFromObSource(
         {
           obKey: obCode,
           ppKey: ppCode,
           nlKey,
           cnpj14,
+          docType: parsedDoc.type,
           normName,
           valor,
-          situacao: String(item.situacao || '').trim().toUpperCase() || 'AO',
-          isPaidConfirmed: isConfirmedPaidStatus(item.situacao),
+          situacao: sitInfo.sigla || String(item.situacao || '').trim().toUpperCase(),
+          isPaidConfirmed: contaComoPago(sitInfo),
           paymentMonthKey: payMonth,
           competenciaMonthKey: compMonth,
         },
@@ -942,7 +1054,7 @@ function collectDeduplicatedPaymentEvents(
     if (file.stage !== 'ordem_bancaria') continue;
 
     const headers = getFileHeaders(file);
-    const favCol = file.detectedFavorecidoCol;
+    const favCol = resolveEffectiveFavorecidoCol(file);
     const cnpjCol = file.detectedCnpjCol;
     const valCol = file.detectedValorCol;
     const obCol = file.detectedObCol;
@@ -963,56 +1075,72 @@ function collectDeduplicatedPaymentEvents(
 
       const obCode = extractObCodeFromRow(row, obCol);
       const ppCode = cleanDocCode(rawPp);
-      const rawSit = extractSituacaoFromRow(row, sitCol, fallbackSitCol);
-      if (isCanceledStatus(rawSit)) continue;
-
-      const isConfirmed = isConfirmedPaidStatus(rawSit);
-      const isAo = rawSit === 'AO' || rawSit.startsWith('AO ') || rawSit.startsWith('AO-');
-      const hasObOrSentStatus = Boolean(obCode) || isAo || isConfirmed;
-      if (!hasObOrSentStatus) continue;
-
       const valor = parseCurrencyValue(row[valCol]);
       if (valor <= 0) continue;
 
       const parsed = parseFavorecidoField(rawFav);
-      const cnpj14 = normalizeCnpj14((cnpjCol && row[cnpjCol] ? String(row[cnpjCol]) : '') || parsed.cnpj);
+      const parsedDoc = normalizeCpfCnpj((cnpjCol && row[cnpjCol] ? String(row[cnpjCol]) : '') || parsed.cnpj);
+      const cnpj14 = parsedDoc.digits;
       const normName = normalizeSupplierNameForMatching(parsed.name);
 
       const rowNl = normalizeNlCode(extractRealNlFromRow(row));
       const nlKey =
         rowNl ||
-        (obCode ? ppOrObToNl.get(obCode) || '' : '') ||
-        (ppCode ? ppOrObToNl.get(ppCode) || '' : '');
-      const docYearHint = extractDocYearHint(obCode, ppCode, nlKey, file.fileName);
+        (ppCode ? ppOrObToNl.get(ppCode) || '' : '') ||
+        (obCode ? ppOrObToNl.get(obCode) || '' : '');
+      const docYearHint = extractDocYearHint(obCode, ppCode, nlKey);
       const payMonth = extractRowPaymentMonthKey(row, headers, dataCol, docYearHint);
-      const fallbackFileMonthKey = extractMonthKeyFromFileName(file.fileName, docYearHint);
       const compMonth =
         (compCol ? normalizeCompetencia(row[compCol]) : '') ||
         (nlKey ? nlToComp.get(nlKey) || '' : '');
+
+      if (hasAuthoritativeBasePps) {
+        if (ppCode && excludedPpKeys.has(ppCode)) continue;
+        if ((ppCode && eventByPpKey.has(ppCode)) || (obCode && eventsByObKey.has(obCode))) {
+          mergeFromObSource({
+            obKey: obCode,
+            ppKey: ppCode,
+            nlKey,
+            cnpj14,
+            docType: parsedDoc.type,
+            normName,
+            valor,
+            situacao: '',
+            isPaidConfirmed: false,
+            paymentMonthKey: payMonth,
+            competenciaMonthKey: compMonth,
+          });
+        }
+        continue;
+      }
+
+      const rawSit = extractSituacaoFromRow(row, sitCol, fallbackSitCol);
+      const sitInfo = classifySituacaoSigef(rawSit, 'OB');
+      if (
+        sitInfo.grupo === 'encerrada' ||
+        sitInfo.grupo === 'problema_banco' ||
+        sitInfo.grupo === 'desconhecida'
+      ) {
+        continue;
+      }
+
+      const isConfirmed = contaComoPago(sitInfo);
+      const isInProgress = sitInfo.grupo === 'em_andamento';
+      if (!isConfirmed && !isInProgress) continue;
 
       mergeFromObSource({
         obKey: obCode,
         ppKey: ppCode,
         nlKey,
         cnpj14,
+        docType: parsedDoc.type,
         normName,
         valor,
-        situacao: rawSit || (obCode ? 'AO' : ''),
+        situacao: sitInfo.sigla || rawSit,
         isPaidConfirmed: isConfirmed,
         paymentMonthKey: payMonth,
-        fallbackFileMonthKey,
         competenciaMonthKey: compMonth,
       });
-    }
-  }
-
-  // ============================================================================
-  // PASSO 4 (FINAL): Aplicar mês do nome do arquivo APENAS para eventos que ainda
-  // ficaram sem data própria após o cruzamento entre Base de PPs e planilhas de OBs.
-  // ============================================================================
-  for (const ev of events) {
-    if (!ev.paymentMonthKey && ev.fallbackFileMonthKey && isValidMonthKey(ev.fallbackFileMonthKey)) {
-      ev.paymentMonthKey = ev.fallbackFileMonthKey;
     }
   }
 
@@ -1094,62 +1222,72 @@ function resolveEffective6MonthWindow(
 }
 
 /**
- * Calcula a média mensal de pagamento a partir das OBs confirmadas nos meses em questão
- * e define a meta mensal efetiva (priorizando edição manual / planilha importada quando existir,
- * e usando automaticamente a média calculada das OBs confirmadas como padrão).
+ * Calcula a meta sugerida (últimos 6 meses fechados) e resolve a meta efetiva (Definida vs Sugerida vs Sem meta).
  */
-function computeAverageAndEffectiveMeta(params: {
-  months: MonthColumnMeta[];
-  valoresPorMes: Record<string, number>;
-  currentMonthKey: string;
-  paymentBasis: PaymentBasis;
+function resolveEffectiveGoalAndAverage(params: {
+  closedMonthValues: number[];
+  countZeroMonths: boolean;
   resolvedMeta: ResolvedSupplierMeta | null;
 }): {
   media6Meses: number;
   mediaBaseMesesCount: number;
+  suggestedMeta: number | null;
+  suggestedBaseMonthsCount: number;
   metaMensal: number | null;
+  metaOrigin: MetaOriginType;
   origemValor: string;
   isAutoCalculatedMeta: boolean;
 } {
-  const { months, valoresPorMes, currentMonthKey, paymentBasis, resolvedMeta } = params;
+  const { closedMonthValues, countZeroMonths, resolvedMeta } = params;
 
-  // Prioriza os meses anteriores (fechados) com pagamento na janela para que a meta do mês atual
-  // não oscile enquanto o mês atual ainda está em andamento.
-  const prevMonthsWithPayment = months.filter(
-    (m) => m.key !== currentMonthKey && (valoresPorMes[m.key] || 0) > 0
-  );
-  const allMonthsWithPayment = months.filter((m) => (valoresPorMes[m.key] || 0) > 0);
-  const baseMonths =
-    prevMonthsWithPayment.length > 0 ? prevMonthsWithPayment : allMonthsWithPayment;
+  const suggestion = computeSuggestedMeta({
+    closedMonthValues,
+    countZeroMonths,
+  });
 
-  const mediaBaseMesesCount = baseMonths.length;
-  const baseSum = baseMonths.reduce((acc, m) => acc + (valoresPorMes[m.key] || 0), 0);
-  const media6Meses =
-    mediaBaseMesesCount > 0 ? Math.round((baseSum / mediaBaseMesesCount) * 100) / 100 : 0;
+  const media6Meses = suggestion.suggestedMeta ?? 0;
+  const mediaBaseMesesCount = suggestion.baseMonthsCount;
 
-  // Se houver edição manual (inclusive marcação explícita de "Sem meta") ou meta explícita importada, respeita
-  if (
-    resolvedMeta &&
-    (resolvedMeta.isManualOverride || (resolvedMeta.metaMensal !== null && resolvedMeta.metaMensal > 0))
-  ) {
+  // 1. Se o administrador definiu manualmente (inclusive "Sem meta") ou importou valor definido
+  if (resolvedMeta && (resolvedMeta.isManualOverride || resolvedMeta.isDefined)) {
+    if (resolvedMeta.metaMensal !== null && resolvedMeta.metaMensal > 0) {
+      return {
+        media6Meses,
+        mediaBaseMesesCount,
+        suggestedMeta: suggestion.suggestedMeta,
+        suggestedBaseMonthsCount: suggestion.baseMonthsCount,
+        metaMensal: resolvedMeta.metaMensal,
+        metaOrigin: 'definida',
+        origemValor: 'Definida',
+        isAutoCalculatedMeta: false,
+      };
+    }
     return {
       media6Meses,
       mediaBaseMesesCount,
-      metaMensal: resolvedMeta.metaMensal,
-      origemValor: resolvedMeta.origemValor || 'Meta definida',
+      suggestedMeta: suggestion.suggestedMeta,
+      suggestedBaseMonthsCount: suggestion.baseMonthsCount,
+      metaMensal: null,
+      metaOrigin: 'sem_meta',
+      origemValor: 'Sem meta',
       isAutoCalculatedMeta: false,
     };
   }
 
-  // Sem arquivo oficial ou edição manual: usa a média calculada automaticamente a partir das OBs confirmadas
-  if (media6Meses > 0) {
-    const basisTag = paymentBasis === 'pago_confirmado' ? 'OBs conf.' : 'OBs emit.';
-    const mesLabel = mediaBaseMesesCount === 1 ? '1 mês' : `${mediaBaseMesesCount} meses`;
+  // 2. Sem meta definida -> usa a sugestão calculada dos últimos 6 meses fechados
+  if (suggestion.suggestedMeta !== null && suggestion.suggestedMeta > 0) {
+    const mesLabel =
+      suggestion.baseMonthsCount === 1
+        ? 'último mês'
+        : `últimos ${suggestion.baseMonthsCount} meses`;
     return {
       media6Meses,
       mediaBaseMesesCount,
-      metaMensal: media6Meses,
-      origemValor: `Média calculada (${basisTag} · ${mesLabel})`,
+      suggestedMeta: suggestion.suggestedMeta,
+      suggestedBaseMonthsCount: suggestion.baseMonthsCount,
+      metaMensal: suggestion.suggestedMeta,
+      metaOrigin: 'sugerida',
+      origemValor: `Sugerida: média dos ${mesLabel}`,
       isAutoCalculatedMeta: true,
     };
   }
@@ -1157,21 +1295,31 @@ function computeAverageAndEffectiveMeta(params: {
   return {
     media6Meses: 0,
     mediaBaseMesesCount: 0,
+    suggestedMeta: null,
+    suggestedBaseMonthsCount: 0,
     metaMensal: null,
-    origemValor: 'Sem OBs confirmadas no período',
+    metaOrigin: 'sem_meta',
+    origemValor: 'Sem meta',
     isAutoCalculatedMeta: false,
   };
 }
 
 function eventMatchesSupplier(
   ev: NormalizedPaymentEvent,
-  targetCnpj14: string,
-  targetCnpjRoot: string,
+  targetDoc: ReturnType<typeof normalizeCpfCnpj>,
   targetNormName: string
 ): boolean {
-  if (targetCnpj14 && ev.cnpj14) {
-    if (ev.cnpj14 === targetCnpj14) return true;
-    if (targetCnpjRoot && ev.cnpj14.slice(0, 8) === targetCnpjRoot) return true;
+  if (targetDoc.digits && ev.cnpj14) {
+    if (ev.cnpj14 === targetDoc.digits) return true;
+    // Raiz de 8 dígitos SOMENTE para CNPJ (14 dígitos). CPF (11 dígitos) exige correspondência exata.
+    if (
+      targetDoc.type === 'cnpj' &&
+      ev.docType === 'cnpj' &&
+      targetDoc.root8 &&
+      ev.cnpj14.slice(0, 8) === targetDoc.root8
+    ) {
+      return true;
+    }
     return false;
   }
   if (targetNormName && ev.normName) {
@@ -1182,21 +1330,6 @@ function eventMatchesSupplier(
     );
   }
   return false;
-}
-
-function computeMetaStatus(
-  metaMensal: number | null,
-  valorMesAtual: number
-): { faltaMeta: number | null; percentualAtingido: number | null; statusMeta: MetaProgressStatus } {
-  if (metaMensal === null || metaMensal <= 0) {
-    return { faltaMeta: null, percentualAtingido: null, statusMeta: 'none' };
-  }
-  const faltaMeta = Math.max(0, Math.round((metaMensal - valorMesAtual) * 100) / 100);
-  const percentualAtingido = (valorMesAtual / metaMensal) * 100;
-  let statusMeta: MetaProgressStatus = 'red';
-  if (percentualAtingido >= 100) statusMeta = 'green';
-  else if (percentualAtingido >= 50) statusMeta = 'yellow';
-  return { faltaMeta, percentualAtingido, statusMeta };
 }
 
 /**
@@ -1212,6 +1345,8 @@ export function buildSupplierSixMonthHistory(params: {
   dateBasis?: DateBasis;
   metasStore?: MetasMensaisStore;
   referenceMonthKey?: string;
+  countZeroMonths?: boolean;
+  referenceDate?: Date;
 }): {
   months: MonthColumnMeta[];
   availableReferenceMonths: MonthColumnMeta[];
@@ -1219,7 +1354,10 @@ export function buildSupplierSixMonthHistory(params: {
 } {
   const paymentBasis = params.paymentBasis || 'pago_confirmado';
   const dateBasis = params.dateBasis || 'pagamento';
+  const countZeroMonths = params.countZeroMonths ?? true;
   const metasStore = params.metasStore || getMetasStore();
+  const categories = getCategories();
+  const categoryOverrides = getSupplierOverrides();
 
   const { nlToComp, ppOrObToNl } = buildCompetenciaBridgeIndexes(params.files || []);
   const events = collectDeduplicatedPaymentEvents(
@@ -1235,35 +1373,48 @@ export function buildSupplierSixMonthHistory(params: {
     dateBasis,
     params.referenceMonthKey
   );
-  const monthSet = new Set(months.map((m) => m.key));
   const currentMonthKey = months[months.length - 1].key;
+  const closed6Keys = getPrevious6ClosedMonthKeys(currentMonthKey);
+  const allRelevantMonthsSet = new Set<string>([...months.map((m) => m.key), ...closed6Keys]);
 
-  const cnpj14 = normalizeCnpj14(params.supplierCnpj || params.supplierRef?.cnpj || '');
-  const cnpjRoot = cnpj14 ? cnpj14.slice(0, 8) : '';
+  const targetDoc = normalizeCpfCnpj(params.supplierCnpj || params.supplierRef?.cnpj || '');
   const normName = normalizeSupplierNameForMatching(params.supplierName);
 
-  const valoresPorMes: Record<string, number> = {};
-  months.forEach((m) => {
-    valoresPorMes[m.key] = 0;
+  const valoresAllMonths: Record<string, number> = {};
+  allRelevantMonthsSet.forEach((k) => {
+    valoresAllMonths[k] = 0;
   });
+
+  const matchedCnpj14Set = new Set<string>();
+  if (targetDoc.type === 'cnpj' && targetDoc.digits) {
+    matchedCnpj14Set.add(targetDoc.digits);
+  }
 
   let matchedEventsCount = 0;
   let unmappedCompetenciaValue = 0;
   let unmappedCompetenciaCount = 0;
+  let semDataCount = 0;
+  let semDataTotal = 0;
 
   for (const ev of events) {
     if (paymentBasis === 'pago_confirmado' && !ev.isPaidConfirmed) continue;
-    if (!eventMatchesSupplier(ev, cnpj14, cnpjRoot, normName)) continue;
+    if (!eventMatchesSupplier(ev, targetDoc, normName)) continue;
     matchedEventsCount++;
+    if (ev.docType === 'cnpj' && ev.cnpj14) {
+      matchedCnpj14Set.add(ev.cnpj14);
+    }
 
     if (dateBasis === 'pagamento') {
-      if (ev.paymentMonthKey && monthSet.has(ev.paymentMonthKey)) {
-        valoresPorMes[ev.paymentMonthKey] += ev.valor;
+      if (!ev.paymentMonthKey) {
+        semDataCount++;
+        semDataTotal += ev.valor;
+      } else if (allRelevantMonthsSet.has(ev.paymentMonthKey)) {
+        valoresAllMonths[ev.paymentMonthKey] += ev.valor;
       }
     } else {
       if (ev.competenciaMonthKey) {
-        if (monthSet.has(ev.competenciaMonthKey)) {
-          valoresPorMes[ev.competenciaMonthKey] += ev.valor;
+        if (allRelevantMonthsSet.has(ev.competenciaMonthKey)) {
+          valoresAllMonths[ev.competenciaMonthKey] += ev.valor;
         }
       } else {
         unmappedCompetenciaValue += ev.valor;
@@ -1272,76 +1423,100 @@ export function buildSupplierSixMonthHistory(params: {
     }
   }
 
-  // Fallback para pagamentosPorMes já consolidado quando não houver eventos brutos carregados
   if (
     dateBasis === 'pagamento' &&
     matchedEventsCount === 0 &&
     params.supplierRef?.pagamentosPorMes
   ) {
-    for (const m of months) {
-      const entry = params.supplierRef.pagamentosPorMes[m.key];
+    for (const k of allRelevantMonthsSet) {
+      const entry = params.supplierRef.pagamentosPorMes[k];
       const val = typeof entry === 'number' ? entry : Number(entry?.total || 0);
-      if (val > 0) valoresPorMes[m.key] = val;
+      if (val > 0) valoresAllMonths[k] = val;
     }
   }
 
-  // Arredonda valores para 2 casas decimais
+  const valoresPorMes: Record<string, number> = {};
   let total6Meses = 0;
   for (const m of months) {
-    valoresPorMes[m.key] = Math.round((valoresPorMes[m.key] || 0) * 100) / 100;
-    total6Meses += valoresPorMes[m.key];
+    const rounded = Math.round((valoresAllMonths[m.key] || 0) * 100) / 100;
+    valoresPorMes[m.key] = rounded;
+    total6Meses += rounded;
   }
   total6Meses = Math.round(total6Meses * 100) / 100;
   const valorMesAtual = valoresPorMes[currentMonthKey] || 0;
 
+  const closedMonthValues = closed6Keys.map(
+    (k) => Math.round((valoresAllMonths[k] || 0) * 100) / 100
+  );
+
   const resolvedMeta: ResolvedSupplierMeta | null = findMetaForSupplier(
     params.supplierName,
-    cnpj14 || params.supplierCnpj,
+    targetDoc.digits || params.supplierCnpj,
     metasStore
   );
 
-  const {
-    media6Meses,
-    mediaBaseMesesCount,
-    metaMensal,
-    origemValor,
-    isAutoCalculatedMeta,
-  } = computeAverageAndEffectiveMeta({
-    months,
-    valoresPorMes,
-    currentMonthKey,
-    paymentBasis,
+  const goalInfo = resolveEffectiveGoalAndAverage({
+    closedMonthValues,
+    countZeroMonths,
     resolvedMeta,
   });
 
-  const { faltaMeta, percentualAtingido, statusMeta } = computeMetaStatus(
-    metaMensal,
-    valorMesAtual
+  const propStatus = computeProportionalMetaStatus({
+    metaMensal: goalInfo.metaMensal,
+    valorPagoMes: valorMesAtual,
+    monthKey: currentMonthKey,
+    referenceDate: params.referenceDate,
+  });
+
+  const displayDoc = targetDoc.formatted || params.supplierCnpj || 'Sem CNPJ';
+  const matchedCat = categorizeSupplier(
+    params.supplierName,
+    displayDoc,
+    categories,
+    categoryOverrides
   );
+
+  const matchedFiliais =
+    matchedCnpj14Set.size > 1
+      ? Array.from(matchedCnpj14Set)
+          .sort()
+          .map((d) => formatCpfCnpj(d))
+      : [];
 
   const row: SupplierSixMonthRow = {
     supplierName: params.supplierName,
-    cnpj: cnpj14 ? formatCnpj14(cnpj14) : params.supplierCnpj || 'N/I',
-    cnpj14,
-    grupoGerencial: resolvedMeta?.grupoGerencial || 'Sem grupo definido',
-    categoriaMeta: resolvedMeta?.categoria || '',
-    metaMensal,
-    origemValor,
-    isAutoCalculatedMeta,
-    mediaBaseMesesCount,
+    cnpj: displayDoc,
+    cnpj14: targetDoc.digits,
+    docType: targetDoc.type,
+    categoryId: matchedCat.id,
+    categoryName: matchedCat.name,
+    categoryColor: matchedCat.color,
+    metaMensal: goalInfo.metaMensal,
+    metaOrigin: goalInfo.metaOrigin,
+    origemValor: goalInfo.origemValor,
+    suggestedMeta: goalInfo.suggestedMeta,
+    suggestedBaseMonthsCount: goalInfo.suggestedBaseMonthsCount,
+    isAutoCalculatedMeta: goalInfo.isAutoCalculatedMeta,
+    mediaBaseMesesCount: goalInfo.mediaBaseMesesCount,
     vinculoPorNome: Boolean(resolvedMeta?.vinculoPorNome),
     isManualOverride: Boolean(resolvedMeta?.isManualOverride),
     hasDuplicateMeta: Boolean(resolvedMeta?.hasDuplicate),
     duplicateMetaCount: resolvedMeta?.duplicateCount || 1,
     valoresPorMes,
-    media6Meses,
+    media6Meses: goalInfo.media6Meses,
     total6Meses,
     valorMesAtual,
-    faltaMeta,
-    percentualAtingido,
-    statusMeta,
+    esperadoAteHoje: propStatus.esperadoAteHoje,
+    faltaMeta: propStatus.faltaMeta,
+    percentualAtingido: propStatus.percentualAtingido,
+    statusMeta: propStatus.status,
+    statusMetaLabel: propStatus.statusLabel,
+    isCurrentMonthRef: propStatus.isCurrentMonth,
+    matchedFiliais,
     unmappedCompetenciaValue: Math.round(unmappedCompetenciaValue * 100) / 100,
     unmappedCompetenciaCount,
+    semDataCount,
+    semDataTotal: Math.round(semDataTotal * 100) / 100,
     supplierRef: params.supplierRef,
   };
 
@@ -1349,7 +1524,7 @@ export function buildSupplierSixMonthHistory(params: {
 }
 
 /**
- * Calcula a visão geral de 6 meses + metas mensais + totais por Grupo Gerencial para TODOS os fornecedores.
+ * Calcula a visão geral de 6 meses + metas mensais + totais por Categoria para TODOS os fornecedores.
  */
 export function buildAllSuppliersSixMonthOverview(params: {
   metrics: DashboardMetrics;
@@ -1359,10 +1534,15 @@ export function buildAllSuppliersSixMonthOverview(params: {
   dateBasis?: DateBasis;
   metasStore?: MetasMensaisStore;
   referenceMonthKey?: string;
+  countZeroMonths?: boolean;
+  referenceDate?: Date;
 }): SixMonthOverviewResult {
   const paymentBasis = params.paymentBasis || 'pago_confirmado';
   const dateBasis = params.dateBasis || 'pagamento';
+  const countZeroMonths = params.countZeroMonths ?? true;
   const metasStore = params.metasStore || getMetasStore();
+  const categories = getCategories();
+  const categoryOverrides = getSupplierOverrides();
 
   const { nlToComp, ppOrObToNl } = buildCompetenciaBridgeIndexes(params.files || []);
   const events = collectDeduplicatedPaymentEvents(
@@ -1378,25 +1558,28 @@ export function buildAllSuppliersSixMonthOverview(params: {
     dateBasis,
     params.referenceMonthKey
   );
-  const monthSet = new Set(months.map((m) => m.key));
   const currentMonthKey = months[months.length - 1].key;
+  const closed6Keys = getPrevious6ClosedMonthKeys(currentMonthKey);
+  const allRelevantMonthsSet = new Set<string>([...months.map((m) => m.key), ...closed6Keys]);
 
-  // Indexar eventos por CNPJ 14, raiz 8 e nome normalizado para performance O(N)
-  const eventsByCnpj14 = new Map<string, NormalizedPaymentEvent[]>();
-  const eventsByRoot8 = new Map<string, NormalizedPaymentEvent[]>();
+  // Indexar eventos por documento exato, raiz 8 (SOMENTE CNPJ!) e nome normalizado
+  const eventsByDoc = new Map<string, NormalizedPaymentEvent[]>();
+  const eventsByCnpjRoot8 = new Map<string, NormalizedPaymentEvent[]>();
   const eventsByName = new Map<string, NormalizedPaymentEvent[]>();
 
   for (const ev of events) {
     if (paymentBasis === 'pago_confirmado' && !ev.isPaidConfirmed) continue;
     if (ev.cnpj14) {
-      const list = eventsByCnpj14.get(ev.cnpj14) || [];
+      const list = eventsByDoc.get(ev.cnpj14) || [];
       list.push(ev);
-      eventsByCnpj14.set(ev.cnpj14, list);
+      eventsByDoc.set(ev.cnpj14, list);
 
-      const r8 = ev.cnpj14.slice(0, 8);
-      const rList = eventsByRoot8.get(r8) || [];
-      rList.push(ev);
-      eventsByRoot8.set(r8, rList);
+      if (ev.docType === 'cnpj') {
+        const r8 = ev.cnpj14.slice(0, 8);
+        const rList = eventsByCnpjRoot8.get(r8) || [];
+        rList.push(ev);
+        eventsByCnpjRoot8.set(r8, rList);
+      }
     }
     if (ev.normName) {
       const nList = eventsByName.get(ev.normName) || [];
@@ -1405,38 +1588,40 @@ export function buildAllSuppliersSixMonthOverview(params: {
     }
   }
 
-  // Universo de fornecedores: união de consolidatedSuppliers + entradas de metas que ainda não tiveram movimentação
   const supplierMap = new Map<
     string,
-    { name: string; cnpjRaw: string; cnpj14: string; supplierRef?: ConsolidatedSupplier }
+    {
+      name: string;
+      cnpjRaw: string;
+      doc: ReturnType<typeof normalizeCpfCnpj>;
+      supplierRef?: ConsolidatedSupplier;
+    }
   >();
 
   for (const s of params.metrics?.consolidatedSuppliers || []) {
-    const c14 = normalizeCnpj14(s.cnpj || '');
-    const key = c14 || `NAME:${normalizeSupplierNameForMatching(s.name)}`;
+    const doc = normalizeCpfCnpj(s.cnpj || '');
+    const key = doc.digits || `NAME:${normalizeSupplierNameForMatching(s.name)}`;
     if (!key || key === 'NAME:') continue;
     if (!supplierMap.has(key)) {
       supplierMap.set(key, {
         name: s.name,
         cnpjRaw: s.cnpj || '',
-        cnpj14: c14,
+        doc,
         supplierRef: s,
       });
     }
   }
 
-  // Incluir fornecedores da planilha de metas que ainda não apareceram em consolidatedSuppliers
   for (const entry of metasStore.entries || []) {
-    const c14 = entry.cnpj14 || '';
+    const doc = normalizeCpfCnpj(entry.cnpj14 || entry.cnpjFormatted || '');
     const normN = normalizeSupplierNameForMatching(entry.empresa);
-    const key = c14 || `NAME:${normN}`;
+    const key = doc.digits || `NAME:${normN}`;
     if (!key || key === 'NAME:') continue;
 
     let alreadyPresent = supplierMap.has(key);
-    if (!alreadyPresent && c14) {
-      // Verifica se algum fornecedor existente tem o mesmo nome normalizado (caso sem CNPJ)
+    if (!alreadyPresent && doc.digits) {
       alreadyPresent = supplierMap.has(`NAME:${normN}`);
-    } else if (!alreadyPresent && !c14 && normN) {
+    } else if (!alreadyPresent && !doc.digits && normN) {
       for (const existing of supplierMap.values()) {
         if (normalizeSupplierNameForMatching(existing.name) === normN) {
           alreadyPresent = true;
@@ -1449,44 +1634,75 @@ export function buildAllSuppliersSixMonthOverview(params: {
       supplierMap.set(key, {
         name: entry.empresa,
         cnpjRaw: entry.cnpjFormatted || 'Sem CNPJ',
-        cnpj14: c14,
+        doc,
       });
     }
+  }
+
+  for (const ev of events) {
+    if (paymentBasis === 'pago_confirmado' && !ev.isPaidConfirmed) continue;
+    const doc = normalizeCpfCnpj(ev.cnpj14 || '');
+    const normN = ev.normName || '';
+    const key = doc.digits || (normN ? `NAME:${normN}` : '');
+    if (!key) continue;
+    if (supplierMap.has(key)) continue;
+    if (doc.digits && normN && supplierMap.has(`NAME:${normN}`)) continue;
+    supplierMap.set(key, {
+      name: normN || doc.formatted || key,
+      cnpjRaw: doc.formatted || ev.cnpj14 || 'Sem CNPJ',
+      doc,
+    });
   }
 
   const rows: SupplierSixMonthRow[] = [];
 
   for (const item of supplierMap.values()) {
-    const cnpj14 = item.cnpj14;
+    const { doc } = item;
     const normName = normalizeSupplierNameForMatching(item.name);
 
-    const valoresPorMes: Record<string, number> = {};
-    months.forEach((m) => {
-      valoresPorMes[m.key] = 0;
+    const valoresAllMonths: Record<string, number> = {};
+    allRelevantMonthsSet.forEach((k) => {
+      valoresAllMonths[k] = 0;
     });
 
     let matchedEvents: NormalizedPaymentEvent[] = [];
-    if (cnpj14) {
-      matchedEvents = eventsByCnpj14.get(cnpj14) || [];
-      if (matchedEvents.length === 0) {
-        matchedEvents = eventsByRoot8.get(cnpj14.slice(0, 8)) || [];
+    if (doc.digits) {
+      if (doc.type === 'cnpj' && doc.root8) {
+        const rootEvents = eventsByCnpjRoot8.get(doc.root8) || [];
+        matchedEvents = rootEvents.length > 0 ? rootEvents : eventsByDoc.get(doc.digits) || [];
+      } else {
+        // CPF: sempre correspondência exata
+        matchedEvents = eventsByDoc.get(doc.digits) || [];
       }
     } else if (normName) {
       matchedEvents = eventsByName.get(normName) || [];
     }
 
+    const matchedCnpj14Set = new Set<string>();
+    if (doc.type === 'cnpj' && doc.digits) {
+      matchedCnpj14Set.add(doc.digits);
+    }
+
     let unmappedCompetenciaValue = 0;
     let unmappedCompetenciaCount = 0;
+    let semDataCount = 0;
+    let semDataTotal = 0;
 
     for (const ev of matchedEvents) {
+      if (ev.docType === 'cnpj' && ev.cnpj14) {
+        matchedCnpj14Set.add(ev.cnpj14);
+      }
       if (dateBasis === 'pagamento') {
-        if (ev.paymentMonthKey && monthSet.has(ev.paymentMonthKey)) {
-          valoresPorMes[ev.paymentMonthKey] += ev.valor;
+        if (!ev.paymentMonthKey) {
+          semDataCount++;
+          semDataTotal += ev.valor;
+        } else if (allRelevantMonthsSet.has(ev.paymentMonthKey)) {
+          valoresAllMonths[ev.paymentMonthKey] += ev.valor;
         }
       } else {
         if (ev.competenciaMonthKey) {
-          if (monthSet.has(ev.competenciaMonthKey)) {
-            valoresPorMes[ev.competenciaMonthKey] += ev.valor;
+          if (allRelevantMonthsSet.has(ev.competenciaMonthKey)) {
+            valoresAllMonths[ev.competenciaMonthKey] += ev.valor;
           }
         } else {
           unmappedCompetenciaValue += ev.valor;
@@ -1500,68 +1716,88 @@ export function buildAllSuppliersSixMonthOverview(params: {
       matchedEvents.length === 0 &&
       item.supplierRef?.pagamentosPorMes
     ) {
-      for (const m of months) {
-        const entry = item.supplierRef.pagamentosPorMes[m.key];
+      for (const k of allRelevantMonthsSet) {
+        const entry = item.supplierRef.pagamentosPorMes[k];
         const val = typeof entry === 'number' ? entry : Number(entry?.total || 0);
-        if (val > 0) valoresPorMes[m.key] = val;
+        if (val > 0) valoresAllMonths[k] = val;
       }
     }
 
+    const valoresPorMes: Record<string, number> = {};
     let total6Meses = 0;
     for (const m of months) {
-      valoresPorMes[m.key] = Math.round((valoresPorMes[m.key] || 0) * 100) / 100;
-      total6Meses += valoresPorMes[m.key];
+      const rounded = Math.round((valoresAllMonths[m.key] || 0) * 100) / 100;
+      valoresPorMes[m.key] = rounded;
+      total6Meses += rounded;
     }
     total6Meses = Math.round(total6Meses * 100) / 100;
     const valorMesAtual = valoresPorMes[currentMonthKey] || 0;
 
-    const resolvedMeta = findMetaForSupplier(item.name, cnpj14 || item.cnpjRaw, metasStore);
-    const {
-      media6Meses,
-      mediaBaseMesesCount,
-      metaMensal,
-      origemValor,
-      isAutoCalculatedMeta,
-    } = computeAverageAndEffectiveMeta({
-      months,
-      valoresPorMes,
-      currentMonthKey,
-      paymentBasis,
+    const closedMonthValues = closed6Keys.map(
+      (k) => Math.round((valoresAllMonths[k] || 0) * 100) / 100
+    );
+
+    const resolvedMeta = findMetaForSupplier(item.name, doc.digits || item.cnpjRaw, metasStore);
+    const goalInfo = resolveEffectiveGoalAndAverage({
+      closedMonthValues,
+      countZeroMonths,
       resolvedMeta,
     });
-    const { faltaMeta, percentualAtingido, statusMeta } = computeMetaStatus(
-      metaMensal,
-      valorMesAtual
-    );
+
+    const propStatus = computeProportionalMetaStatus({
+      metaMensal: goalInfo.metaMensal,
+      valorPagoMes: valorMesAtual,
+      monthKey: currentMonthKey,
+      referenceDate: params.referenceDate,
+    });
+
+    const displayDoc = doc.formatted || item.cnpjRaw || 'Sem CNPJ';
+    const matchedCat = categorizeSupplier(item.name, displayDoc, categories, categoryOverrides);
+    const matchedFiliais =
+      matchedCnpj14Set.size > 1
+        ? Array.from(matchedCnpj14Set)
+            .sort()
+            .map((d) => formatCpfCnpj(d))
+        : [];
 
     rows.push({
       supplierName: item.name,
-      cnpj: cnpj14 ? formatCnpj14(cnpj14) : item.cnpjRaw || 'Sem CNPJ',
-      cnpj14,
-      grupoGerencial: resolvedMeta?.grupoGerencial || 'Sem grupo definido',
-      categoriaMeta: resolvedMeta?.categoria || '',
-      metaMensal,
-      origemValor,
-      isAutoCalculatedMeta,
-      mediaBaseMesesCount,
+      cnpj: displayDoc,
+      cnpj14: doc.digits,
+      docType: doc.type,
+      categoryId: matchedCat.id,
+      categoryName: matchedCat.name,
+      categoryColor: matchedCat.color,
+      metaMensal: goalInfo.metaMensal,
+      metaOrigin: goalInfo.metaOrigin,
+      origemValor: goalInfo.origemValor,
+      suggestedMeta: goalInfo.suggestedMeta,
+      suggestedBaseMonthsCount: goalInfo.suggestedBaseMonthsCount,
+      isAutoCalculatedMeta: goalInfo.isAutoCalculatedMeta,
+      mediaBaseMesesCount: goalInfo.mediaBaseMesesCount,
       vinculoPorNome: Boolean(resolvedMeta?.vinculoPorNome),
       isManualOverride: Boolean(resolvedMeta?.isManualOverride),
       hasDuplicateMeta: Boolean(resolvedMeta?.hasDuplicate),
       duplicateMetaCount: resolvedMeta?.duplicateCount || 1,
       valoresPorMes,
-      media6Meses,
+      media6Meses: goalInfo.media6Meses,
       total6Meses,
       valorMesAtual,
-      faltaMeta,
-      percentualAtingido,
-      statusMeta,
+      esperadoAteHoje: propStatus.esperadoAteHoje,
+      faltaMeta: propStatus.faltaMeta,
+      percentualAtingido: propStatus.percentualAtingido,
+      statusMeta: propStatus.status,
+      statusMetaLabel: propStatus.statusLabel,
+      isCurrentMonthRef: propStatus.isCurrentMonth,
+      matchedFiliais,
       unmappedCompetenciaValue: Math.round(unmappedCompetenciaValue * 100) / 100,
       unmappedCompetenciaCount,
+      semDataCount,
+      semDataTotal: Math.round(semDataTotal * 100) / 100,
       supplierRef: item.supplierRef,
     });
   }
 
-  // Ordenação padrão: maior falta para a meta primeiro, depois maior meta, depois maior média
   rows.sort((a, b) => {
     const aFalta = a.faltaMeta ?? -1;
     const bFalta = b.faltaMeta ?? -1;
@@ -1572,11 +1808,13 @@ export function buildAllSuppliersSixMonthOverview(params: {
     return b.media6Meses - a.media6Meses;
   });
 
-  // Calcular totais por Grupo Gerencial (excluindo "Sem meta" dos totais de meta/falta)
-  const groupMap = new Map<string, GroupGoalSummary>();
-  for (const g of GRUPOS_GERENCIAIS) {
-    groupMap.set(g, {
-      grupoGerencial: g,
+  // Totais por Categoria do app (substituindo Grupo Gerencial)
+  const catMap = new Map<string, CategoryGoalSummary>();
+  for (const cat of categories) {
+    catMap.set(cat.id, {
+      categoryId: cat.id,
+      categoryName: cat.name,
+      categoryColor: cat.color,
       fornecedoresCount: 0,
       fornecedoresComMetaCount: 0,
       somaMetas: 0,
@@ -1593,11 +1831,12 @@ export function buildAllSuppliersSixMonthOverview(params: {
   let totalSemMetaCount = 0;
 
   for (const r of rows) {
-    const gName = r.grupoGerencial || 'Sem grupo definido';
-    let grp = groupMap.get(gName);
+    let grp = catMap.get(r.categoryId);
     if (!grp) {
       grp = {
-        grupoGerencial: gName,
+        categoryId: r.categoryId,
+        categoryName: r.categoryName,
+        categoryColor: r.categoryColor,
         fornecedoresCount: 0,
         fornecedoresComMetaCount: 0,
         somaMetas: 0,
@@ -1605,7 +1844,7 @@ export function buildAllSuppliersSixMonthOverview(params: {
         somaFalta: 0,
         percentualMedio: null,
       };
-      groupMap.set(gName, grp);
+      catMap.set(r.categoryId, grp);
     }
 
     grp.fornecedoresCount++;
@@ -1624,7 +1863,7 @@ export function buildAllSuppliersSixMonthOverview(params: {
     }
   }
 
-  const groupTotals = Array.from(groupMap.values())
+  const categoryTotals = Array.from(catMap.values())
     .filter((g) => g.fornecedoresCount > 0)
     .map((g) => ({
       ...g,
@@ -1635,37 +1874,82 @@ export function buildAllSuppliersSixMonthOverview(params: {
         g.somaMetas > 0 ? Math.min(999, (g.somaEnviadoMesAtual / g.somaMetas) * 100) : null,
     }));
 
+  let totalSemDataCount = 0;
+  let totalSemDataValue = 0;
+  for (const ev of events) {
+    if (paymentBasis === 'pago_confirmado' && !ev.isPaidConfirmed) continue;
+    if (dateBasis === 'pagamento' && !ev.paymentMonthKey) {
+      totalSemDataCount++;
+      totalSemDataValue += ev.valor;
+    }
+  }
+
   return {
     months,
     availableReferenceMonths,
     currentMonthKey,
     paymentBasis,
     dateBasis,
+    countZeroMonths,
     rows,
-    groupTotals,
+    categoryTotals,
     grandTotalMetas: Math.round(grandTotalMetas * 100) / 100,
     grandTotalEnviadoMesAtual: Math.round(grandTotalEnviadoMesAtual * 100) / 100,
     grandTotalFalta: Math.round(grandTotalFalta * 100) / 100,
     totalComMetaCount,
     totalSemMetaCount,
+    semDataCount: totalSemDataCount,
+    semDataTotal: Math.round(totalSemDataValue * 100) / 100,
   };
 }
 
 // ============================================================================
-// FUNÇÃO CENTRAL — FICHA COMPLETA (DOSSIÊ UNIFICADO DO FORNECEDOR)
+// FUNÇÃO CENTRAL — DOCUMENTOS DO FORNECEDOR
 // ============================================================================
 
+function findCeCodeInRow(row: Record<string, any>, ceCol?: string): string {
+  if (ceCol && row[ceCol] !== undefined && row[ceCol] !== null) {
+    const direct = normalizeCeCode(row[ceCol]);
+    if (direct) return direct;
+  }
+  for (const [k, v] of Object.entries(row)) {
+    if (v === null || v === undefined) continue;
+    const s = String(v).trim();
+    if (!s || s === '-' || s === '0') continue;
+    const m = s.match(/\b\d{4}CE\d+\b/i);
+    if (m) return m[0].toUpperCase();
+    const nk = normKey(k);
+    if (nk.includes('despesa certificada') || nk.includes('desp certificada') || nk === 'ce' || nk === 'c e') {
+      const norm = normalizeCeCode(s);
+      if (norm) return norm;
+    }
+  }
+  return '';
+}
+
+function inferPeriodFromDates(
+  dates: Array<string | undefined>,
+  docIds: Array<string | undefined>,
+  fileName?: string
+): { periodYear: string; periodMonthKey: string } {
+  const docYearHint = extractDocYearHint(...docIds, fileName);
+  for (const dt of dates) {
+    if (!dt) continue;
+    const mk = extractMonthKeyFromDate(dt, undefined, docYearHint);
+    if (mk && isValidMonthKey(mk)) {
+      return { periodYear: mk.slice(0, 4), periodMonthKey: mk };
+    }
+  }
+  const fileMk = extractMonthKeyFromFileName(fileName, docYearHint);
+  if (fileMk && isValidMonthKey(fileMk)) {
+    return { periodYear: fileMk.slice(0, 4), periodMonthKey: fileMk };
+  }
+  return { periodYear: docYearHint || '', periodMonthKey: '' };
+}
+
 /**
- * Dado CNPJ (normalizado) + nome do fornecedor, retorna TODAS as despesas unificadas
- * cruzando Liquidações (Obedece / Não Obedece), Publicação, Base de PPs, Ordens Bancárias,
- * fila Para Publicar e vínculos de Conciliação NL/PP.
- *
- * Regras:
- * - Ponte principal: NL (mescla Publicação + Liquidação + PP/OB em uma única linha).
- * - Publicação sem NL: vinculada por nome normalizado (flag `vinculoPorNome` + `semNl`), sem descartar.
- * - CE (Despesa Certificada) NUNCA é chave única: várias NLs com mesma CE permanecem linhas separadas.
- * - Mesmo documento em arquivos diferentes: mesclado em uma única linha com `origens: string[]`.
- * - Preserva `rawSources` com todas as colunas brutas originais para consulta via "Ver dados brutos".
+ * Monta a lista completa de documentos do fornecedor cruzando Liquidações (Obedece / Não Obedece),
+ * Publicação, Base de PPs, Ordens Bancárias, fila Para Publicar e Conciliação NL/PP.
  */
 export function buildSupplierCompleteDossier(params: {
   supplierName: string;
@@ -1673,11 +1957,17 @@ export function buildSupplierCompleteDossier(params: {
   files: FileData[];
   ordensBancariasList?: OrdemBancariaItem[] | null;
   metasStore?: MetasMensaisStore;
+  referenceDate?: Date;
 }): SupplierDossierSummary {
-  const targetCnpj14 = normalizeCnpj14(params.supplierCnpj || '');
-  const targetCnpjRoot = targetCnpj14 ? targetCnpj14.slice(0, 8) : '';
+  const referenceDate = params.referenceDate || new Date();
+  const targetDoc = normalizeCpfCnpj(params.supplierCnpj || '');
   const targetNormName = normalizeSupplierNameForMatching(params.supplierName);
   const metasStore = params.metasStore || getMetasStore();
+
+  const matchedCnpj14Set = new Set<string>();
+  if (targetDoc.type === 'cnpj' && targetDoc.digits) {
+    matchedCnpj14Set.add(targetDoc.digits);
+  }
 
   const nameToCnpj = buildGlobalNameToCnpjMap(
     params.files || [],
@@ -1690,46 +1980,122 @@ export function buildSupplierCompleteDossier(params: {
     rawName: string,
     rawCnpj: string
   ): { matched: boolean; byName: boolean } => {
-    const rowCnpj14 = normalizeCnpj14(rawCnpj);
+    const rowDoc = normalizeCpfCnpj(rawCnpj || rawName);
+    const rawDigits = String(rawCnpj || '').replace(/\D/g, '');
     const rowNormName = normalizeSupplierNameForMatching(rawName);
 
-    if (targetCnpj14 && rowCnpj14) {
-      if (rowCnpj14 === targetCnpj14) return { matched: true, byName: false };
-      if (targetCnpjRoot && rowCnpj14.slice(0, 8) === targetCnpjRoot) {
+    if (targetDoc.digits && rowDoc.digits) {
+      if (rowDoc.digits === targetDoc.digits) {
+        if (rowDoc.type === 'cnpj') matchedCnpj14Set.add(rowDoc.digits);
+        return { matched: true, byName: false };
+      }
+      // Raiz de 8 dígitos SOMENTE para CNPJ (14 dígitos). CPF (11 dígitos) exige correspondência exata.
+      if (
+        targetDoc.type === 'cnpj' &&
+        rowDoc.type === 'cnpj' &&
+        targetDoc.root8 &&
+        rowDoc.root8 &&
+        rowDoc.root8 === targetDoc.root8
+      ) {
+        matchedCnpj14Set.add(rowDoc.digits);
         return { matched: true, byName: false };
       }
       return { matched: false, byName: false };
     }
 
-    // Se a linha não tem CNPJ, tenta resolver via mapa global de nomes
-    if (!rowCnpj14 && rowNormName && targetCnpj14) {
-      const resolvedCnpj = nameToCnpj.get(rowNormName);
-      if (resolvedCnpj && (resolvedCnpj === targetCnpj14 || resolvedCnpj.slice(0, 8) === targetCnpjRoot)) {
-        return { matched: true, byName: true };
+    // CNPJ encurtado de 8 dígitos (comum em relatórios de liquidação SIGEF)
+    if (
+      targetDoc.type === 'cnpj' &&
+      targetDoc.root8 &&
+      !rowDoc.digits &&
+      rawDigits.length === 8 &&
+      rawDigits === targetDoc.root8
+    ) {
+      return { matched: true, byName: false };
+    }
+
+    if (!rowDoc.digits && rowNormName && targetDoc.digits) {
+      const resolvedDigits = nameToCnpj.get(rowNormName);
+      if (resolvedDigits) {
+        if (resolvedDigits === targetDoc.digits) {
+          return { matched: true, byName: true };
+        }
+        if (
+          targetDoc.type === 'cnpj' &&
+          resolvedDigits.length === 14 &&
+          targetDoc.root8 &&
+          resolvedDigits.slice(0, 8) === targetDoc.root8
+        ) {
+          matchedCnpj14Set.add(resolvedDigits);
+          return { matched: true, byName: true };
+        }
       }
     }
 
-    // Correspondência direta por nome normalizado
     if (targetNormName && rowNormName) {
       if (rowNormName === targetNormName) {
-        return { matched: true, byName: !rowCnpj14 };
+        return { matched: true, byName: !rowDoc.digits };
       }
       if (
         rowNormName.length >= 8 &&
         targetNormName.length >= 8 &&
         (rowNormName.includes(targetNormName) || targetNormName.includes(rowNormName))
       ) {
-        return { matched: true, byName: !rowCnpj14 };
+        return { matched: true, byName: !rowDoc.digits };
       }
     }
 
     return { matched: false, byName: false };
   };
 
-  // Mapa unificado por chave de documento (NL é chave primária; nunca usar CE como chave!)
+  // Detecta se há planilhas de liquidação carregadas sem colunas de CE ou Competência nos dados salvos
+  let needsReimportForCeOrComp = false;
+  for (const file of params.files || []) {
+    if (file.stage !== 'obedece' && file.stage !== 'nao_obedece') continue;
+    if (!file.rows || file.rows.length === 0) continue;
+    const headers = getFileHeaders(file);
+    const hasCeHeader = Boolean(
+      file.detectedCeCol ||
+        findHeaderByPredicate(
+          headers,
+          (n) =>
+            n.includes('despesa certificada') ||
+            n.includes('desp certificada') ||
+            n.includes('certificad') ||
+            n === 'ce' ||
+            n === 'c e'
+        )
+    );
+    const hasCompHeader = Boolean(
+      file.detectedCompetenciaCol ||
+        findHeaderByPredicate(headers, (n) => n.includes('competenc') || n === 'compet' || n === 'comp')
+    );
+    if (!hasCeHeader) {
+      const sampleHasCeCode = file.rows.slice(0, 40).some((r) => Boolean(findCeCodeInRow(r)));
+      if (!sampleHasCeCode) {
+        needsReimportForCeOrComp = true;
+      }
+    }
+    if (!hasCompHeader) {
+      needsReimportForCeOrComp = true;
+    }
+  }
+
   const itemsByKey = new Map<string, SupplierDossierItem>();
   const ppToItemKey = new Map<string, string>();
-  const obToItemKey = new Map<string, string>();
+  const obToItemKeys = new Map<string, string[]>();
+  const nlQueueIndex = buildGeneratedPpNlIndex(params.files || [], params.ordensBancariasList);
+  const basePpsSel = selectAuthoritativeBasePps(params.files || []);
+  const latestBasePpsId = basePpsSel.latestFile?.id || null;
+
+  const registerObKeyLink = (obCode: string, key: string) => {
+    if (!obCode) return;
+    const arr = obToItemKeys.get(obCode) || [];
+    if (!arr.includes(key)) {
+      arr.push(key);
+      obToItemKeys.set(obCode, arr);
+    }
+  };
 
   const upsertItem = (
     key: string,
@@ -1740,7 +2106,7 @@ export function buildSupplierCompleteDossier(params: {
       existing = {
         id: key,
         documentoPrincipal:
-          patch.nlNumero || patch.obNumero || patch.ppNumero || (patch.semNl ? 'Sem NL' : 'S/N'),
+          patch.nlNumero || patch.ppNumero || patch.obNumero || (patch.semNl ? 'Sem NL' : 'S/N'),
         nlNumero: patch.nlNumero || '',
         ppNumero: patch.ppNumero || '',
         obNumero: patch.obNumero || '',
@@ -1748,6 +2114,9 @@ export function buildSupplierCompleteDossier(params: {
         dataAceite: patch.dataAceite || '',
         dataVencimento: patch.dataVencimento || '',
         dataPagamento: patch.dataPagamento || '',
+        dateDisplay: patch.dateDisplay || patch.dataPagamento || patch.dataAceite || patch.dataVencimento || '',
+        periodYear: patch.periodYear || '',
+        periodMonthKey: patch.periodMonthKey || '',
         competencia: patch.competencia || '',
         competenciaLabel: patch.competenciaLabel || '',
         processoSei: patch.processoSei || '',
@@ -1758,6 +2127,19 @@ export function buildSupplierCompleteDossier(params: {
         fonteRecurso: patch.fonteRecurso || '',
         categorizacao: patch.categorizacao || '',
         status: patch.status || '',
+        situacaoSigla: patch.situacaoSigla,
+        situacaoDescricao: patch.situacaoDescricao,
+        situacaoGrupo: patch.situacaoGrupo,
+        warnings: patch.warnings ? [...patch.warnings] : undefined,
+        isEncerrada: Boolean(patch.isEncerrada),
+        isProblemaBanco: Boolean(patch.isProblemaBanco),
+        isPagoAguardandoPp: Boolean(patch.isPagoAguardandoPp),
+        isStaleQueueNl: Boolean(patch.isStaleQueueNl),
+        staleQueueLinkedPp: patch.staleQueueLinkedPp,
+        sourceStage: patch.sourceStage || '',
+        canMarkParaPublicar: Boolean(patch.canMarkParaPublicar),
+        isIncompleteAO: Boolean(patch.isIncompleteAO),
+        incompleteAOReason: patch.incompleteAOReason || '',
         origens: patch.origemLabel ? [patch.origemLabel] : [],
         semNl: Boolean(patch.semNl),
         vinculoPorNome: Boolean(patch.vinculoPorNome),
@@ -1772,6 +2154,14 @@ export function buildSupplierCompleteDossier(params: {
       if (patch.dataAceite && !existing.dataAceite) existing.dataAceite = patch.dataAceite;
       if (patch.dataVencimento && !existing.dataVencimento) existing.dataVencimento = patch.dataVencimento;
       if (patch.dataPagamento && !existing.dataPagamento) existing.dataPagamento = patch.dataPagamento;
+      if (!existing.dateDisplay && patch.dateDisplay) existing.dateDisplay = patch.dateDisplay;
+      if (existing.dataPagamento) existing.dateDisplay = existing.dataPagamento;
+      if (!existing.periodMonthKey && patch.periodMonthKey) {
+        existing.periodMonthKey = patch.periodMonthKey;
+        existing.periodYear = patch.periodYear || patch.periodMonthKey.slice(0, 4);
+      } else if (!existing.periodYear && patch.periodYear) {
+        existing.periodYear = patch.periodYear;
+      }
       if (patch.competencia && !existing.competencia) existing.competencia = patch.competencia;
       if (patch.competenciaLabel && !existing.competenciaLabel) existing.competenciaLabel = patch.competenciaLabel;
       if (patch.processoSei && !existing.processoSei) existing.processoSei = patch.processoSei;
@@ -1780,8 +2170,14 @@ export function buildSupplierCompleteDossier(params: {
       if (patch.notaEmpenho && !existing.notaEmpenho) existing.notaEmpenho = patch.notaEmpenho;
       if (patch.fonteRecurso && !existing.fonteRecurso) existing.fonteRecurso = patch.fonteRecurso;
       if (patch.categorizacao && !existing.categorizacao) existing.categorizacao = patch.categorizacao;
+      if (patch.canMarkParaPublicar) existing.canMarkParaPublicar = true;
 
-      // Mesclar lista de NFs sem duplicatas
+      if (patch.warnings && patch.warnings.length > 0) {
+        const wSet = new Set(existing.warnings || []);
+        for (const w of patch.warnings) wSet.add(w);
+        existing.warnings = Array.from(wSet);
+      }
+
       if (patch.nfs && patch.nfs.length > 0) {
         const nfSet = new Set(existing.nfs);
         for (const nf of patch.nfs) {
@@ -1792,12 +2188,27 @@ export function buildSupplierCompleteDossier(params: {
         }
       }
 
-      // Status mais avançado prevalece (Pago > AO > Publicação > Liquidação)
-      if (patch.status) {
-        const curPaid = isConfirmedPaidStatus(existing.status);
-        const nextPaid = isConfirmedPaidStatus(patch.status);
-        if (!existing.status || (!curPaid && nextPaid) || (existing.status === 'Publicação' && patch.status !== 'Publicação')) {
+      // Base de PPs é autoritativa sobre OB; nunca permite OB rebaixar situação já lida da Base de PPs
+      const isFromBasePps = patch.sourceStage === 'base_pps' || patch.sourceStage === 'pp_prontas';
+      const existingFromBasePps = existing.sourceStage === 'base_pps' || existing.sourceStage === 'pp_prontas';
+      if (patch.status && (isFromBasePps || !existingFromBasePps)) {
+        const curPaid = contaComoPago(existing.situacaoGrupo ? { grupo: existing.situacaoGrupo } : null);
+        const nextPaid = contaComoPago(patch.situacaoGrupo ? { grupo: patch.situacaoGrupo } : null);
+        if (
+          isFromBasePps ||
+          !existing.status ||
+          (!curPaid && nextPaid) ||
+          (existing.status === 'Publicação' && patch.status !== 'Publicação')
+        ) {
           existing.status = patch.status;
+          existing.situacaoSigla = patch.situacaoSigla ?? existing.situacaoSigla;
+          existing.situacaoDescricao = patch.situacaoDescricao ?? existing.situacaoDescricao;
+          existing.situacaoGrupo = patch.situacaoGrupo ?? existing.situacaoGrupo;
+          existing.isEncerrada = Boolean(patch.isEncerrada);
+          existing.isProblemaBanco = Boolean(patch.isProblemaBanco);
+          existing.isPagoAguardandoPp = Boolean(patch.isPagoAguardandoPp);
+          existing.isIncompleteAO = Boolean(patch.isIncompleteAO);
+          existing.incompleteAOReason = patch.incompleteAOReason || '';
         }
       }
 
@@ -1811,25 +2222,22 @@ export function buildSupplierCompleteDossier(params: {
         existing.semNl = false;
       }
       if (!patch.vinculoPorNome) {
-        // Se alguma origem confirmou por CNPJ, remove flag de apenas vínculo por nome
         existing.vinculoPorNome = false;
       }
 
-      // Atualiza documentoPrincipal priorizando NL / PP / OB combinados
       const parts = [existing.nlNumero, existing.ppNumero, existing.obNumero].filter(Boolean);
       existing.documentoPrincipal = parts.length > 0 ? parts.join(' / ') : existing.semNl ? 'Sem NL' : 'S/N';
     }
 
-    // Indexar pontes PP e OB -> key deste item
     if (existing.ppNumero) ppToItemKey.set(cleanDocCode(existing.ppNumero), key);
-    if (existing.obNumero) obToItemKey.set(cleanDocCode(existing.obNumero), key);
+    if (existing.obNumero) registerObKeyLink(cleanDocCode(existing.obNumero), key);
   };
 
-  // Passo 1: Processar Liquidações (Obedece e Não Obedece) — trazem NL, CE, Fonte, Categorização, Data Aceite, Data Vencimento, Competência, CNPJ
+  // Passo 1: Liquidações (Obedece e Não Obedece)
   for (const file of params.files || []) {
     if (file.stage !== 'obedece' && file.stage !== 'nao_obedece') continue;
     const headers = getFileHeaders(file);
-    const favCol = file.detectedFavorecidoCol;
+    const favCol = resolveEffectiveFavorecidoCol(file);
     const cnpjCol = file.detectedCnpjCol;
     const valCol = file.detectedValorCol;
     const numCol = file.detectedNumeroCol || file.detectedPpCol;
@@ -1843,7 +2251,15 @@ export function buildSupplierCompleteDossier(params: {
       findHeaderByPredicate(headers, (n) => n.includes('competenc') || n === 'compet' || n === 'comp');
     const ceCol =
       file.detectedCeCol ||
-      findHeaderByPredicate(headers, (n) => n.includes('despesa certificada') || n.includes('certificad') || n === 'ce');
+      findHeaderByPredicate(
+        headers,
+        (n) =>
+          n.includes('despesa certificada') ||
+          n.includes('desp certificada') ||
+          n.includes('certificad') ||
+          n === 'ce' ||
+          n === 'c e'
+      );
     const catCol =
       file.detectedCategorizacaoCol ||
       findHeaderByPredicate(headers, (n) => n.includes('categoriz') || n === 'categoria');
@@ -1855,7 +2271,7 @@ export function buildSupplierCompleteDossier(params: {
       findHeaderByPredicate(headers, (n) => n.includes('vencimento') || n.includes('vencto'));
     const nfCol =
       file.detectedNfCol ||
-      findHeaderByPredicate(headers, (n) => !n.includes('cnpj') && (n === 'nf' || n === 'nfs' || n.includes('nota fiscal')));
+      findHeaderByPredicate(headers, (n) => !n.includes('cnpj') && !n.includes('cpf') && (n === 'nf' || n === 'nfs' || n.includes('nota fiscal')));
     const sitCol = file.detectedSituacaoCol;
 
     const origemLabel = `${stageDisplayLabel(file.stage)} (${file.fileName})`;
@@ -1872,11 +2288,17 @@ export function buildSupplierCompleteDossier(params: {
 
       const valor = valCol ? parseCurrencyValue(row[valCol]) : 0;
       const nlNorm = normalizeNlCode(extractRealNlFromRow(row, numCol) || rawNum);
-      const ceCode = normalizeCeCode(ceCol ? row[ceCol] : '');
+      const ceCode = findCeCodeInRow(row, ceCol);
       const compNorm = normalizeCompetencia(compCol ? row[compCol] : '');
       const compLabel = formatCompetenciaLabel(compNorm, compCol ? row[compCol] : '');
       const processoSei = normalizeProcessoSei(procCol ? row[procCol] : '');
       const nfs = parseNfList(nfCol ? row[nfCol] : '');
+      const dataAceite = formatSpreadsheetDate(aceiteCol ? row[aceiteCol] : '');
+      const dataVencimento = formatSpreadsheetDate(vencCol ? row[vencCol] : '');
+      const period = inferPeriodFromDates([dataAceite, dataVencimento], [nlNorm], file.fileName);
+
+      const rawSitText = sitCol && row[sitCol] ? String(row[sitCol]).trim() : '';
+      const staleCheck = checkNlAlreadyConvertedToPp(nlNorm, nlQueueIndex);
 
       const key = nlNorm
         ? `NL:${nlNorm}`
@@ -1885,8 +2307,11 @@ export function buildSupplierCompleteDossier(params: {
       upsertItem(key, {
         nlNumero: nlNorm,
         valor,
-        dataAceite: formatSpreadsheetDate(aceiteCol ? row[aceiteCol] : ''),
-        dataVencimento: formatSpreadsheetDate(vencCol ? row[vencCol] : ''),
+        dataAceite,
+        dataVencimento,
+        dateDisplay: dataAceite || dataVencimento,
+        periodYear: period.periodYear,
+        periodMonthKey: period.periodMonthKey,
         competencia: compNorm,
         competenciaLabel: compLabel,
         processoSei,
@@ -1895,9 +2320,20 @@ export function buildSupplierCompleteDossier(params: {
         notaEmpenho: neCol ? String(row[neCol] || '').trim() : '',
         fonteRecurso: fonteCol ? String(row[fonteCol] || '').trim() : '',
         categorizacao: catCol ? String(row[catCol] || '').trim() : '',
-        status:
-          (sitCol && row[sitCol] ? String(row[sitCol]).trim() : '') ||
-          (file.stage === 'obedece' ? 'Liquidado - Obedece' : 'Liquidado - Não Obedece'),
+        status: staleCheck
+          ? 'NL já com PP gerada (fila desatualizada)'
+          : rawSitText || stageDisplayLabel(file.stage),
+        isStaleQueueNl: Boolean(staleCheck),
+        staleQueueLinkedPp: staleCheck?.ppNumber || staleCheck?.obNumber,
+        warnings: staleCheck
+          ? [
+              staleCheck.ppNumber || staleCheck.obNumber
+                ? `NL já convertida em ${staleCheck.ppNumber || staleCheck.obNumber} (fila desatualizada)`
+                : 'NL já com PP gerada (fila desatualizada)',
+            ]
+          : undefined,
+        sourceStage: file.stage,
+        canMarkParaPublicar: !staleCheck,
         semNl: !nlNorm,
         vinculoPorNome: m.byName,
         origemLabel,
@@ -1911,7 +2347,7 @@ export function buildSupplierCompleteDossier(params: {
     });
   }
 
-  // Passo 2: Processar Publicação (mescla pela NL com Liquidação; linhas SEM NL vinculadas por nome)
+  // Passo 2: Publicação (mescla pela NL com Liquidação; linhas sem NL vinculadas por nome)
   for (const file of params.files || []) {
     const isPub =
       file.stage === 'publicacao' ||
@@ -1940,6 +2376,8 @@ export function buildSupplierCompleteDossier(params: {
         headers,
         (n) => !n.includes('cnpj') && !n.includes('cpf') && (n === 'nf' || n === 'nfs' || n.includes('nota fiscal'))
       );
+    const sitCol = file.detectedSituacaoCol;
+    const dataCol = file.detectedDataCol;
 
     const origemLabel = `Publicação (${file.fileName})`;
 
@@ -1960,6 +2398,9 @@ export function buildSupplierCompleteDossier(params: {
       const nfs = parseNfList(nfCol ? row[nfCol] : '');
       const compNorm = normalizeCompetencia(compCol ? row[compCol] : '');
       const compLabel = formatCompetenciaLabel(compNorm, compCol ? row[compCol] : '');
+      const rowDate = formatSpreadsheetDate(dataCol ? row[dataCol] : '');
+      const period = inferPeriodFromDates([rowDate], [nlNorm], file.fileName);
+      const rawSitText = sitCol && row[sitCol] ? String(row[sitCol]).trim() : '';
 
       if (valor <= 0 && !nlNorm && !processoSei && !idJustificativa && nfs.length === 0) {
         return;
@@ -1972,12 +2413,17 @@ export function buildSupplierCompleteDossier(params: {
       upsertItem(key, {
         nlNumero: nlNorm,
         valor,
+        dateDisplay: rowDate,
+        periodYear: period.periodYear,
+        periodMonthKey: period.periodMonthKey,
         competencia: compNorm,
         competenciaLabel: compLabel,
         processoSei,
         idJustificativa,
         nfs,
-        status: nlNorm ? 'Publicação' : 'Publicação (sem NL)',
+        status: rawSitText || 'Publicação',
+        sourceStage: 'publicacao',
+        canMarkParaPublicar: true,
         semNl: !nlNorm,
         vinculoPorNome: m.byName,
         origemLabel,
@@ -1991,7 +2437,7 @@ export function buildSupplierCompleteDossier(params: {
     });
   }
 
-  // Passo 3: Processar fila "Para Publicar" (paraPublicarService)
+  // Passo 3: Fila "Para Publicar"
   try {
     const paraPubItems = paraPublicarService.getItems() || [];
     for (const item of paraPubItems) {
@@ -1999,12 +2445,19 @@ export function buildSupplierCompleteDossier(params: {
       if (!m.matched) continue;
       const nlNorm = normalizeNlCode(item.nlNumero || item.documentNumber);
       const key = nlNorm ? `NL:${nlNorm}` : `PARAPUB:${item.id}`;
+      const itemDateRaw = item.dataReferencia || item.date || item.dataSelecao;
+      const period = inferPeriodFromDates([itemDateRaw], [nlNorm]);
       upsertItem(key, {
         nlNumero: nlNorm,
         valor: Number(item.valor ?? item.value ?? 0),
+        dateDisplay: formatSpreadsheetDate(itemDateRaw),
+        periodYear: period.periodYear,
+        periodMonthKey: period.periodMonthKey,
         processoSei: normalizeProcessoSei(item.observacao),
         fonteRecurso: item.fonteRecurso || '',
         status: item.status === 'publicado' ? 'Publicado' : 'Para Publicar',
+        sourceStage: 'para_publicar',
+        canMarkParaPublicar: true,
         semNl: !nlNorm,
         vinculoPorNome: m.byName,
         origemLabel: 'Fila Para Publicar',
@@ -2020,22 +2473,20 @@ export function buildSupplierCompleteDossier(params: {
     // ignore
   }
 
-  // Passo 4: Processar Base de PPs / PP Prontas / Planilhas de Ordem Bancária
+  // Passo 4: Somente a Base de PPs mais recente (chave primária = PP; nunca colapsa várias PPs da mesma OB!)
   for (const file of params.files || []) {
-    if (
-      file.stage !== 'base_pps' &&
-      file.stage !== 'pp_prontas' &&
-      file.stage !== 'ordem_bancaria'
-    ) {
-      continue;
-    }
+    if (file.isIgnoredManualFile || isManualPpsXlsx(file.fileName)) continue;
+    if (file.stage !== 'base_pps' && file.stage !== 'pp_prontas') continue;
+    if (latestBasePpsId && file.id !== latestBasePpsId) continue;
+
     const headers = getFileHeaders(file);
-    const favCol = file.detectedFavorecidoCol;
+    const favCol = resolveEffectiveFavorecidoCol(file);
     const cnpjCol = file.detectedCnpjCol;
     const valCol = file.detectedValorCol;
     const ppCol = file.detectedPpCol || file.detectedNumeroCol;
     const obCol = file.detectedObCol;
-    const sitCol = file.detectedSituacaoObCol || file.detectedSituacaoCol;
+    const sitCol = file.detectedSituacaoCol || file.detectedSituacaoObCol;
+    const fallbackSitCol = file.detectedSituacaoObCol || file.detectedSituacaoCol;
     const neCol = file.detectedNotaEmpenhoCol;
     const fonteCol = file.detectedFonteCol;
     const dataCol = file.detectedDataCol;
@@ -2049,6 +2500,8 @@ export function buildSupplierCompleteDossier(params: {
     (file.rows || []).forEach((row, idx) => {
       const rawFav = favCol ? row[favCol] : '';
       const rawPp = ppCol ? String(row[ppCol] || '').trim() : '';
+      const rawOb = obCol ? String(row[obCol] || '').trim() : '';
+      if (!rawPp && !rawOb) return;
       if (isTotalizadorRow(row, rawFav, rawPp)) return;
 
       const parsed = parseFavorecidoField(rawFav);
@@ -2057,50 +2510,83 @@ export function buildSupplierCompleteDossier(params: {
       if (!m.matched) return;
 
       const valor = valCol ? parseCurrencyValue(row[valCol]) : 0;
-      const rawOb = obCol ? String(row[obCol] || '').trim() : '';
       const ppCode = cleanDocCode(rawPp);
       const obCode = cleanDocCode(rawOb);
-      const rawSit = sitCol ? String(row[sitCol] || '').trim().toUpperCase() : '';
-      if (isCanceledStatus(rawSit)) return;
+      const rawSit = extractSituacaoFromRow(row, sitCol, fallbackSitCol);
+      const sitInfo = classifySituacaoSigef(rawSit, 'PP');
+
+      const neVal = neCol ? String(row[neCol] || '').trim() : '';
+      const fonteVal = fonteCol ? String(row[fonteCol] || '').trim() : '';
+      const ppEval =
+        sitInfo.grupo === 'em_andamento'
+          ? evaluatePPInProgress({
+              situacaoRaw: rawSit,
+              numeroPP: rawPp,
+              ordemBancaria: rawOb,
+              favorecido: rawFav,
+              notaEmpenho: neVal,
+              fonteRecurso: fonteVal,
+              valor,
+            })
+          : null;
+      const isIncompleteAO = Boolean(ppEval && !ppEval.valid);
 
       const nlFromRow = normalizeNlCode(extractRealNlFromRow(row));
       const nlBridged =
         nlFromRow ||
-        (obCode ? ppOrObToNl.get(obCode) || '' : '') ||
-        (ppCode ? ppOrObToNl.get(ppCode) || '' : '');
+        (ppCode ? ppOrObToNl.get(ppCode) || '' : '') ||
+        (obCode ? ppOrObToNl.get(obCode) || '' : '');
 
+      // Chave primária = NL (se houver) ou PP (nunca colapsa várias PPs da mesma OB!)
       let key = '';
       if (nlBridged && itemsByKey.has(`NL:${nlBridged}`)) {
         key = `NL:${nlBridged}`;
-      } else if (obCode && obToItemKey.has(obCode)) {
-        key = obToItemKey.get(obCode)!;
       } else if (ppCode && ppToItemKey.has(ppCode)) {
         key = ppToItemKey.get(ppCode)!;
+      } else if (ppCode) {
+        key = `PP:${ppCode}`;
       } else if (nlBridged) {
         key = `NL:${nlBridged}`;
       } else if (obCode) {
-        key = `OB:${obCode}`;
-      } else if (ppCode) {
-        key = `PP:${ppCode}`;
+        key = `OB:${obCode}:${idx}`;
       } else {
         key = `PAY:${file.id}:${idx}`;
       }
 
       const compNorm = normalizeCompetencia(compCol ? row[compCol] : '');
       const compLabel = formatCompetenciaLabel(compNorm, compCol ? row[compCol] : '');
+      const dataPagamento = formatSpreadsheetDate(dataCol ? row[dataCol] : '');
+      // Não fabrica data pelo nome do arquivo da Base de PPs
+      const period = dataPagamento
+        ? inferPeriodFromDates([dataPagamento], [rawOb, rawPp, nlBridged])
+        : { periodYear: extractDocYearHint(rawOb, rawPp, nlBridged), periodMonthKey: '' };
 
       upsertItem(key, {
         nlNumero: nlBridged,
         ppNumero: rawPp,
         obNumero: rawOb,
         valor,
-        dataPagamento: formatSpreadsheetDate(dataCol ? row[dataCol] : ''),
+        dataPagamento,
+        dateDisplay: dataPagamento,
+        periodYear: period.periodYear,
+        periodMonthKey: period.periodMonthKey,
         competencia: compNorm,
         competenciaLabel: compLabel,
         processoSei: normalizeProcessoSei(procCol ? row[procCol] : ''),
-        notaEmpenho: neCol ? String(row[neCol] || '').trim() : '',
-        fonteRecurso: fonteCol ? String(row[fonteCol] || '').trim() : '',
-        status: rawSit || (rawOb ? 'AO' : stageDisplayLabel(file.stage)),
+        notaEmpenho: neVal,
+        fonteRecurso: fonteVal,
+        status: isIncompleteAO ? ppEval!.reason : sitInfo.descricao,
+        situacaoSigla: sitInfo.sigla || undefined,
+        situacaoDescricao: sitInfo.descricao,
+        situacaoGrupo: sitInfo.grupo,
+        warnings: ppEval && ppEval.warnings.length > 0 ? ppEval.warnings : undefined,
+        isEncerrada: sitInfo.grupo === 'encerrada',
+        isProblemaBanco: sitInfo.grupo === 'problema_banco',
+        isPagoAguardandoPp: sitInfo.grupo === 'pago_aguardando_pp',
+        sourceStage: file.stage,
+        canMarkParaPublicar: false,
+        isIncompleteAO,
+        incompleteAOReason: isIncompleteAO ? ppEval!.reason : '',
         semNl: !nlBridged,
         vinculoPorNome: m.byName,
         origemLabel,
@@ -2114,50 +2600,108 @@ export function buildSupplierCompleteDossier(params: {
     });
   }
 
-  // Passo 5: Processar ordensBancariasList (OBs - sigef - Principal)
+  // Passo 5: ordensBancariasList (OBs - sigef - Principal) — enriquece data e fonte em TODAS as PPs da OB, sem duplicar valor
   if (Array.isArray(params.ordensBancariasList) && params.ordensBancariasList.length > 0) {
     params.ordensBancariasList.forEach((ob, idx) => {
-      if (isCanceledStatus(ob.situacao)) return;
       const m = matchSupplier(ob.favorecidoName || ob.favorecidoRaw || '', ob.favorecidoCnpj || '');
       if (!m.matched) return;
 
       const obCode = cleanDocCode(ob.ob);
       const ppCode = cleanDocCode(ob.pp);
+      const sitInfo = classifySituacaoSigef(ob.situacao, 'OB');
+      const dataPagamento = formatSpreadsheetDate(ob.dataReferencia || ob.dataIso);
+      const period =
+        ob.mesAnoKey && isValidMonthKey(ob.mesAnoKey)
+          ? { periodYear: ob.mesAnoKey.slice(0, 4), periodMonthKey: ob.mesAnoKey }
+          : inferPeriodFromDates([dataPagamento], [ob.ob, ob.pp]);
+
+      // Se a PP já existe no dossiê (vinda da Base de PPs), apenas enriquece data, fonte e OB
+      if (ppCode && ppToItemKey.has(ppCode)) {
+        const existingKey = ppToItemKey.get(ppCode)!;
+        upsertItem(existingKey, {
+          obNumero: ob.ob || '',
+          dataPagamento,
+          dateDisplay: dataPagamento,
+          periodYear: period.periodYear,
+          periodMonthKey: period.periodMonthKey,
+          fonteRecurso: ob.fonteRecurso || '',
+          sourceStage: 'ordem_bancaria',
+          origemLabel: 'Ordens Bancárias (SIGEF)',
+          rawSource: {
+            origem: 'Ordens Bancárias (SIGEF)',
+            fileName: 'OBs - sigef - Principal',
+            stage: 'ordem_bancaria',
+            rawData: { ...ob },
+          },
+        });
+        return;
+      }
+
+      // Se a OB já está vinculada a 1+ PPs da Base de PPs, enriquece data e fonte em TODAS essas PPs e não duplica
+      if (obCode && obToItemKeys.has(obCode)) {
+        const linkedKeys = obToItemKeys.get(obCode)!;
+        for (const lk of linkedKeys) {
+          upsertItem(lk, {
+            dataPagamento,
+            dateDisplay: dataPagamento,
+            periodYear: period.periodYear,
+            periodMonthKey: period.periodMonthKey,
+            fonteRecurso: ob.fonteRecurso || '',
+            sourceStage: 'ordem_bancaria',
+            origemLabel: 'Ordens Bancárias (SIGEF)',
+          });
+        }
+        if (!ppCode) return;
+      }
+
       const anyOb = ob as any;
       const nlBridged =
         normalizeNlCode(anyOb.documento) ||
         normalizeNlCode(anyOb.processo) ||
-        (obCode ? ppOrObToNl.get(obCode) || '' : '') ||
-        (ppCode ? ppOrObToNl.get(ppCode) || '' : '');
+        (ppCode ? ppOrObToNl.get(ppCode) || '' : '') ||
+        (obCode ? ppOrObToNl.get(obCode) || '' : '');
 
       let key = '';
       if (nlBridged && itemsByKey.has(`NL:${nlBridged}`)) {
         key = `NL:${nlBridged}`;
-      } else if (obCode && obToItemKey.has(obCode)) {
-        key = obToItemKey.get(obCode)!;
-      } else if (ppCode && ppToItemKey.has(ppCode)) {
-        key = ppToItemKey.get(ppCode)!;
-      } else if (obCode) {
-        key = `OB:${obCode}`;
       } else if (ppCode) {
         key = `PP:${ppCode}`;
+      } else if (obCode) {
+        key = `OB:${obCode}:${Math.round(Number(ob.valor || 0) * 100)}`;
       } else {
         key = `OBLIST:${ob.id || idx}`;
       }
+
+      // Quando há Base de PPs carregada, uma OB cuja PP não consta nela é "sem_vinculo"
+      // e a coluna "Situação" da planilha de OB nunca decide status nem soma em totais.
+      const basePpsHasData = Boolean(latestBasePpsId);
+      const effectiveSitInfo = basePpsHasData ? null : sitInfo;
 
       upsertItem(key, {
         nlNumero: nlBridged,
         ppNumero: ob.pp || '',
         obNumero: ob.ob || '',
         valor: Number(ob.valor || 0),
-        dataPagamento: formatSpreadsheetDate(ob.dataReferencia || ob.dataIso),
+        dataPagamento,
+        dateDisplay: dataPagamento,
+        periodYear: period.periodYear,
+        periodMonthKey: period.periodMonthKey,
         fonteRecurso: ob.fonteRecurso || '',
-        status: String(ob.situacao || '').trim().toUpperCase() || 'OB Emitida',
+        status: effectiveSitInfo ? effectiveSitInfo.descricao : 'OB sem vínculo na Base de PPs',
+        situacaoSigla: effectiveSitInfo ? effectiveSitInfo.sigla || undefined : undefined,
+        situacaoDescricao: effectiveSitInfo ? effectiveSitInfo.descricao : 'OB sem vínculo na Base de PPs',
+        situacaoGrupo: effectiveSitInfo ? effectiveSitInfo.grupo : undefined,
+        warnings: basePpsHasData ? ['PP não encontrada na Base de PPs mais recente'] : undefined,
+        isEncerrada: effectiveSitInfo ? effectiveSitInfo.grupo === 'encerrada' : false,
+        isProblemaBanco: effectiveSitInfo ? effectiveSitInfo.grupo === 'problema_banco' : false,
+        isPagoAguardandoPp: effectiveSitInfo ? effectiveSitInfo.grupo === 'pago_aguardando_pp' : false,
+        sourceStage: 'ordem_bancaria',
+        canMarkParaPublicar: false,
         semNl: !nlBridged,
         vinculoPorNome: m.byName,
-        origemLabel: 'Ordens Bancárias (OBs - SIGEF)',
+        origemLabel: 'Ordens Bancárias (SIGEF)',
         rawSource: {
-          origem: 'Ordens Bancárias (OBs - SIGEF)',
+          origem: 'Ordens Bancárias (SIGEF)',
           fileName: 'OBs - sigef - Principal',
           stage: 'ordem_bancaria',
           rawData: { ...ob },
@@ -2166,15 +2710,53 @@ export function buildSupplierCompleteDossier(params: {
     });
   }
 
+  // Após enriquecer fonte e data nas PPs a partir do relatório de OB, remove aviso de fonte quando preenchida
+  // e calcula idade em dias das PPs em PPNC/CBNC (pago_aguardando_pp) para o alerta de > 15 dias
+  let pagoAguardandoPpCount = 0;
+  let pagoAguardandoPpValue = 0;
+  let ppncAntigasCount = 0;
+  let ppncAntigasValue = 0;
+  let ppncSemDataCount = 0;
+  let ppncSemDataValue = 0;
+
+  for (const it of itemsByKey.values()) {
+    if (it.fonteRecurso && it.warnings && it.warnings.length > 0) {
+      it.warnings = it.warnings.filter((w) => w !== 'Sem fonte no relatório de OB');
+      if (it.warnings.length === 0) it.warnings = undefined;
+    }
+    if (it.situacaoGrupo === 'pago_aguardando_pp') {
+      it.isPagoAguardandoPp = true;
+      it.isPpncAntiga = false;
+      it.isPpncSemData = false;
+      pagoAguardandoPpCount++;
+      pagoAguardandoPpValue += it.valor || 0;
+      const ageDays = computeObAgeDays(it.dataPagamento, undefined, referenceDate);
+      if (ageDays === null) {
+        it.ppncIdadeDias = null;
+        it.isPpncSemData = true;
+        ppncSemDataCount++;
+        ppncSemDataValue += it.valor || 0;
+      } else {
+        it.ppncIdadeDias = ageDays;
+        if (ageDays > PPNC_ALERTA_DIAS) {
+          it.isPpncAntiga = true;
+          ppncAntigasCount++;
+          ppncAntigasValue += it.valor || 0;
+        }
+      }
+    }
+  }
+
   const items = Array.from(itemsByKey.values()).sort((a, b) => {
-    // Competência mais recente primeiro, depois maior valor
+    if (a.periodMonthKey !== b.periodMonthKey) {
+      return (b.periodMonthKey || '').localeCompare(a.periodMonthKey || '');
+    }
     if (a.competencia !== b.competencia) {
       return (b.competencia || '').localeCompare(a.competencia || '');
     }
     return b.valor - a.valor;
   });
 
-  // Estatísticas de resumo do topo
   const processosSet = new Set<string>();
   const competenciasSet = new Set<string>();
   let valorTotal = 0;
@@ -2182,21 +2764,41 @@ export function buildSupplierCompleteDossier(params: {
   let semCeCount = 0;
   let semNlCount = 0;
   let vinculoPorNomeCount = 0;
+  let incompleteAOCount = 0;
+  let encerradasCount = 0;
+  let problemaBancoCount = 0;
+  let staleQueueNlCount = 0;
 
   for (const it of items) {
-    valorTotal += it.valor || 0;
+    if (it.isEncerrada) {
+      encerradasCount++;
+    } else if (it.isProblemaBanco) {
+      problemaBancoCount++;
+    } else if (it.isStaleQueueNl) {
+      staleQueueNlCount++;
+    } else {
+      valorTotal += it.valor || 0;
+    }
     if (it.processoSei) processosSet.add(it.processoSei);
     if (it.competenciaLabel) competenciasSet.add(it.competenciaLabel);
     if (it.despesaCertificada) comCeCount++;
     else semCeCount++;
     if (it.semNl) semNlCount++;
     if (it.vinculoPorNome) vinculoPorNomeCount++;
+    if (it.isIncompleteAO) incompleteAOCount++;
   }
+
+  const matchedFiliais =
+    matchedCnpj14Set.size > 1
+      ? Array.from(matchedCnpj14Set)
+          .sort()
+          .map((d) => formatCpfCnpj(d))
+      : [];
 
   return {
     supplierName: params.supplierName,
-    cnpj: targetCnpj14 ? formatCnpj14(targetCnpj14) : params.supplierCnpj || 'N/I',
-    cnpj14: targetCnpj14,
+    cnpj: targetDoc.formatted || params.supplierCnpj || 'Sem CNPJ',
+    cnpj14: targetDoc.digits,
     items,
     totalRegistros: items.length,
     valorTotal: Math.round(valorTotal * 100) / 100,
@@ -2207,33 +2809,49 @@ export function buildSupplierCompleteDossier(params: {
     semCeCount,
     semNlCount,
     vinculoPorNomeCount,
+    incompleteAOCount,
+    encerradasCount,
+    problemaBancoCount,
+    pagoAguardandoPpCount,
+    pagoAguardandoPpValue: Math.round(pagoAguardandoPpValue * 100) / 100,
+    ppncAntigasCount,
+    ppncAntigasValue: Math.round(ppncAntigasValue * 100) / 100,
+    ppncSemDataCount,
+    ppncSemDataValue: Math.round(ppncSemDataValue * 100) / 100,
+    staleQueueNlCount,
+    matchedFiliais,
+    needsReimportForCeOrComp,
   };
 }
 
 /**
- * Agrupa itens do dossiê por CE (Despesa Certificada) ou Processo SEI, somando sem duplicar.
+ * Agrupa documentos por CE (Despesa Certificada), Processo SEI ou Ordem Bancária (OB), somando sem duplicar.
  */
 export function groupDossierItems(
   items: SupplierDossierItem[],
-  groupBy: 'ce' | 'processo'
+  groupBy: 'ce' | 'processo' | 'ob'
 ): SupplierDossierGroup[] {
   const map = new Map<string, SupplierDossierGroup>();
 
   for (const item of items) {
-    const rawKey =
-      groupBy === 'ce'
-        ? item.despesaCertificada || '__SEM_CE__'
-        : item.processoSei || '__SEM_PROCESSO__';
-    const label =
-      groupBy === 'ce'
-        ? item.despesaCertificada || 'Sem Despesa Certificada (CE)'
-        : item.processoSei || 'Sem Processo SEI';
+    let rawKey = '';
+    let baseLabel = '';
+    if (groupBy === 'ce') {
+      rawKey = item.despesaCertificada || '__SEM_CE__';
+      baseLabel = item.despesaCertificada || 'Sem Despesa Certificada (CE)';
+    } else if (groupBy === 'processo') {
+      rawKey = item.processoSei || '__SEM_PROCESSO__';
+      baseLabel = item.processoSei || 'Sem Processo SEI';
+    } else {
+      rawKey = item.obNumero || '__SEM_OB__';
+      baseLabel = item.obNumero || 'Sem Ordem Bancária (OB)';
+    }
 
     let grp = map.get(rawKey);
     if (!grp) {
       grp = {
         groupKey: rawKey,
-        groupLabel: label,
+        groupLabel: baseLabel,
         totalValue: 0,
         itemsCount: 0,
         items: [],
@@ -2245,102 +2863,116 @@ export function groupDossierItems(
     grp.totalValue = Math.round((grp.totalValue + (item.valor || 0)) * 100) / 100;
   }
 
-  return Array.from(map.values()).sort((a, b) => {
-    const aEmpty = a.groupKey.startsWith('__SEM_');
-    const bEmpty = b.groupKey.startsWith('__SEM_');
-    if (aEmpty !== bEmpty) return aEmpty ? 1 : -1;
-    return b.totalValue - a.totalValue;
-  });
+  return Array.from(map.values())
+    .map((grp) => {
+      if (groupBy === 'ob' && !grp.groupKey.startsWith('__SEM_') && grp.itemsCount > 1) {
+        return {
+          ...grp,
+          groupLabel: `OB ${grp.groupKey} paga ${grp.itemsCount} PPs`,
+        };
+      }
+      return grp;
+    })
+    .sort((a, b) => {
+      const aEmpty = a.groupKey.startsWith('__SEM_');
+      const bEmpty = b.groupKey.startsWith('__SEM_');
+      if (aEmpty !== bEmpty) return aEmpty ? 1 : -1;
+      return b.totalValue - a.totalValue;
+    });
 }
 
 // ============================================================================
 // EXPORTAÇÃO PARA EXCEL (.xlsx)
 // ============================================================================
 
-export function exportSixMonthOverviewToExcel(
+export async function exportSixMonthOverviewToExcel(
   overview: SixMonthOverviewResult,
   filteredRows?: SupplierSixMonthRow[]
-): void {
+): Promise<void> {
+  const XLSX = await loadXlsx();
   const rowsToExport = filteredRows || overview.rows;
   const wb = XLSX.utils.book_new();
 
-  // Aba 1: Fornecedores (6 meses + meta)
   const mainData = rowsToExport.map((r) => {
     const obj: Record<string, any> = {
       Fornecedor: r.supplierName,
-      CNPJ: r.cnpj,
-      'Grupo Gerencial': r.grupoGerencial,
-      'Meta Mensal (R$)': r.metaMensal !== null ? r.metaMensal : 'Sem meta',
-      'Origem do Valor': r.origemValor,
+      'CNPJ / CPF': r.cnpj,
+      Categoria: r.categoryName,
+      'Meta mensal (R$)': r.metaMensal !== null ? r.metaMensal : 'Sem meta',
+      'Origem da meta': r.origemValor,
+      'Situação no mês': r.statusMetaLabel,
     };
     for (const m of overview.months) {
       obj[m.shortLabel] = r.valoresPorMes[m.key] ?? 0;
     }
-    obj['Média 6 Meses (R$)'] = r.media6Meses;
-    obj['Falta p/ Meta Mês Atual (R$)'] = r.faltaMeta !== null ? r.faltaMeta : 'Sem meta';
-    obj['% Atingido'] =
+    obj['Média 6 meses fechados (R$)'] = r.media6Meses;
+    obj['Esperado até hoje (R$)'] = r.esperadoAteHoje !== null ? r.esperadoAteHoje : 'Sem meta';
+    obj['Falta para a meta (R$)'] = r.faltaMeta !== null ? r.faltaMeta : 'Sem meta';
+    obj['% atingido'] =
       r.percentualAtingido !== null ? `${r.percentualAtingido.toFixed(1).replace('.', ',')}%` : 'Sem meta';
-    if (r.vinculoPorNome) obj['Observação'] = 'Vínculo por nome';
+    if (r.semDataCount > 0) obj['Pagos sem data (R$)'] = r.semDataTotal;
+    if (r.vinculoPorNome) obj['Observação'] = 'Identificado pelo nome';
     return obj;
   });
 
   const wsMain = XLSX.utils.json_to_sheet(mainData);
   XLSX.utils.book_append_sheet(wb, wsMain, 'Historico 6 Meses');
 
-  // Aba 2: Totais por Grupo Gerencial
   const currentColLabel =
     overview.paymentBasis === 'pago_confirmado'
-      ? 'OBs Confirmadas Mês Atual (R$)'
-      : 'OBs Emitidas Mês Atual (R$)';
-  const groupData = overview.groupTotals.map((g) => ({
-    'Grupo Gerencial': g.grupoGerencial,
-    'Fornecedores': g.fornecedoresCount,
-    'Com Meta': g.fornecedoresComMetaCount,
-    'Soma das Metas (R$)': g.somaMetas,
+      ? 'OBs confirmadas no mês (R$)'
+      : 'OBs emitidas no mês (R$)';
+  const catData = overview.categoryTotals.map((g) => ({
+    Categoria: g.categoryName,
+    Fornecedores: g.fornecedoresCount,
+    'Com meta': g.fornecedoresComMetaCount,
+    'Soma das metas (R$)': g.somaMetas,
     [currentColLabel]: g.somaEnviadoMesAtual,
-    'Falta p/ Meta (R$)': g.somaFalta,
-    '% Atingido':
+    'Falta para a meta (R$)': g.somaFalta,
+    '% atingido':
       g.percentualMedio !== null ? `${g.percentualMedio.toFixed(1).replace('.', ',')}%` : 'Sem meta',
   }));
-  const wsGroups = XLSX.utils.json_to_sheet(groupData);
-  XLSX.utils.book_append_sheet(wb, wsGroups, 'Totais por Grupo');
+  const wsCats = XLSX.utils.json_to_sheet(catData);
+  XLSX.utils.book_append_sheet(wb, wsCats, 'Totais por Categoria');
 
   const today = new Date().toISOString().slice(0, 10);
   const basisSlug = overview.paymentBasis === 'pago_confirmado' ? 'obs_confirmadas' : 'todas_emitidas';
   XLSX.writeFile(wb, `historico_6_meses_metas_${basisSlug}_${today}.xlsx`);
 }
 
-export function exportDossierToExcel(
+export async function exportDossierToExcel(
   dossier: SupplierDossierSummary,
   filteredItems?: SupplierDossierItem[]
-): void {
+): Promise<void> {
+  const XLSX = await loadXlsx();
   const itemsToExport = filteredItems || dossier.items;
   const wb = XLSX.utils.book_new();
 
   const rows = itemsToExport.map((it) => ({
+    Data: it.dateDisplay,
     'Documento (NL/PP/OB)': it.documentoPrincipal,
-    'NL': it.nlNumero || (it.semNl ? 'Sem NL' : ''),
-    'PP': it.ppNumero,
-    'OB': it.obNumero,
+    NL: it.nlNumero || (it.semNl ? 'Sem NL' : ''),
+    PP: it.ppNumero,
+    OB: it.obNumero,
+    'Situação': it.status,
     'Valor (R$)': it.valor,
-    'Data Aceite': it.dataAceite,
-    'Data Vencimento': it.dataVencimento,
-    'Data Pagamento': it.dataPagamento,
     'Competência': it.competenciaLabel || it.competencia,
     'Processo SEI': it.processoSei,
-    'id. Justificativa': it.idJustificativa,
     'Despesa Certificada (CE)': it.despesaCertificada,
-    'NF': it.nfs.join(', '),
-    'Nota de Empenho': it.notaEmpenho,
-    'Fonte de Recurso': it.fonteRecurso,
+    NF: it.nfs.join(', '),
+    'Nota de empenho': it.notaEmpenho,
+    Fonte: it.fonteRecurso,
     'Categorização': it.categorizacao,
-    'Status': it.status,
-    'Origem dos Dados': it.origens.join(' | '),
-    'Vínculo por Nome': it.vinculoPorNome ? 'Sim' : 'Não',
+    'Id. justificativa': it.idJustificativa,
+    'Data aceite': it.dataAceite,
+    'Data vencimento': it.dataVencimento,
+    'Data pagamento': it.dataPagamento,
+    Origem: it.origens.join(' | '),
+    'Identificado pelo nome': it.vinculoPorNome ? 'Sim' : 'Não',
   }));
 
   const ws = XLSX.utils.json_to_sheet(rows);
-  XLSX.utils.book_append_sheet(wb, ws, 'Ficha Completa');
+  XLSX.utils.book_append_sheet(wb, ws, 'Documentos');
 
   const safeName = dossier.supplierName
     .normalize('NFD')
@@ -2348,7 +2980,7 @@ export function exportDossierToExcel(
     .replace(/[^a-zA-Z0-9]+/g, '_')
     .slice(0, 40);
   const today = new Date().toISOString().slice(0, 10);
-  XLSX.writeFile(wb, `ficha_completa_${safeName}_${today}.xlsx`);
+  XLSX.writeFile(wb, `documentos_${safeName}_${today}.xlsx`);
 }
 
 export { formatBRL };

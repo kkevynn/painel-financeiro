@@ -168,6 +168,9 @@ export interface FileData {
   totalCount?: number;
   rowCount?: number;
   isSummaryOnly?: boolean;
+  sourceExtractedAtIso?: string;
+  importedAtIso?: string;
+  isIgnoredManualFile?: boolean;
 }
 
 export interface ColumnMappingConfig {
@@ -205,8 +208,14 @@ export interface ConsolidatedSupplier {
   enviadasBancoValue?: number;
   countPpProntasAO?: number;
   countEnviadasBanco?: number;
-  valorPagoAno?: number; // Total acumulado pago no ano (status conclusivos: PPCB, CB, etc.)
+  valorPagoAno?: number; // Total acumulado pago no ano (via contaComoPago)
   countPagoAno?: number;
+  pagoAguardandoPpValue?: number; // Situações PPNC e CBNC (OB confirmada, aguardando confirmação da PP)
+  pagoAguardandoPpCount?: number;
+  aPagarSemObValue?: number; // Situação AP (A pagar, sem OB)
+  aPagarSemObCount?: number;
+  problemaBancoValue?: number; // Situação RJ (OB rejeitada pelo banco)
+  problemaBancoCount?: number;
   pagamentosDetalhePorFonte?: Record<string, number>; // Agrupamento { [fonteRecurso]: valorTotal }
   pagamentosPorMes?: Record<string, { total: number; count: number; porFonte: Record<string, number> }>; // Por mesKey (ex: "2026-01")
   totalValue: number;
@@ -235,19 +244,46 @@ export interface CategoryMetrics {
   suppliers: ConsolidatedSupplier[];
 }
 
+export interface DashboardDataObservations {
+  problemaBancoCount: number;
+  problemaBancoValue: number;
+  pagoAguardandoPpCount: number;
+  pagoAguardandoPpValue: number;
+  ppncAntigasCount: number;
+  ppncAntigasValue: number;
+  ppncSemDataCount: number;
+  ppncSemDataValue: number;
+  aPagarSemObCount: number;
+  aPagarSemObValue: number;
+  onlyInOlderBasePpsCount: number;
+  onlyInOlderBasePpsValue: number;
+  staleQueueNlCount: number;
+  staleQueueNlValue: number;
+  totalQueueNlCount: number;
+  unknownSituations: Array<{ sigla: string; count: number; value: number }>;
+  ignoredManualFiles: string[];
+}
+
 export interface DashboardMetrics {
   grandTotalValue: number;
   grandTotalCount: number;
   totalBasePps?: number;
   totalPpProntas: number;
+  totalAPagarSemOb?: number;
+  countAPagarSemOb?: number;
+  totalProblemaBanco?: number;
+  countProblemaBanco?: number;
+  totalPagoAguardandoPp?: number;
+  countPagoAguardandoPp?: number;
   totalLiqObedece: number;
   totalLiqNaoObedece: number;
   totalOutros: number;
   totalEnviadasBanco?: number;
   countPpProntasAO?: number;
   countEnviadasBanco?: number;
-  totalPagoAno?: number; // Total pago no ano em toda a base
+  totalPagoAno?: number; // Total pago no ano em toda a base (via contaComoPago)
   countPagoAnoTotal?: number;
+  dataObservations?: DashboardDataObservations;
   consolidatedSuppliers: ConsolidatedSupplier[];
   isProcessed: boolean;
 }
@@ -465,6 +501,20 @@ export interface AuditRowItem {
   processoSei?: string;
   idJustificativa?: string;
   nfs?: string[];
+  isIncompleteAO?: boolean;
+  incompleteAOMissingFields?: string[];
+  incompleteAOReason?: string;
+  situacaoSigla?: string;
+  situacaoDescricao?: string;
+  situacaoGrupo?: 'pago' | 'pago_aguardando_pp' | 'em_andamento' | 'a_pagar' | 'problema_banco' | 'encerrada' | 'desconhecida';
+  ppncIdadeDias?: number | null;
+  isPpncAntiga?: boolean;
+  isPpncSemData?: boolean;
+  warnings?: string[];
+  isStaleQueueNl?: boolean;
+  staleQueueLinkedPp?: string;
+  matchedByName?: boolean;
+  matchedCnpj?: string;
   rawData: Record<string, any>;
 }
 
@@ -476,6 +526,25 @@ export interface CompanyAuditSummary {
   ppProntasCount: number;
   ppProntasAOValue?: number;
   ppProntasAOCount?: number;
+  pagoAguardandoPpValue?: number;
+  pagoAguardandoPpCount?: number;
+  ppncAntigasCount?: number;
+  ppncAntigasValue?: number;
+  ppncSemDataCount?: number;
+  ppncSemDataValue?: number;
+  aPagarSemObValue?: number;
+  aPagarSemObCount?: number;
+  problemaBancoValue?: number;
+  problemaBancoCount?: number;
+  encerradasCount?: number;
+  encerradasValue?: number;
+  staleQueueNlCount?: number;
+  staleQueueNlValue?: number;
+  unknownSituations?: Array<{ sigla: string; count: number; value: number }>;
+  onlyInOlderBasePpsCount?: number;
+  onlyInOlderBasePpsValue?: number;
+  incompleteAOCount?: number;
+  incompleteAOValue?: number;
   enviadasBancoValue?: number;
   enviadasBancoCount?: number;
   liqObedeceValue: number;
@@ -489,6 +558,7 @@ export interface CompanyAuditSummary {
   bancoPendingAOValue?: number;
   quebraOrdemCount: number;
   quebraOrdemValue: number;
+  matchedFiliais?: string[];
   allRows: AuditRowItem[];
 }
 

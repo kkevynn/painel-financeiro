@@ -28,6 +28,7 @@ import { googleDriveService } from './googleDriveService';
 import { getAllAtendimentos, mergeAtendimentosFromCloud } from './atendimentoMensalService';
 import { getManualRecurringSuppliers, mergeRecurringFromCloud } from './recorrenciaService';
 import { getMetasStore, mergeMetasFromCloud } from './metasMensaisService';
+import { getCategories } from './categoryService';
 import {
   scheduleBackgroundInterval,
   scheduleBackgroundTimeout,
@@ -35,6 +36,16 @@ import {
   withActiveProcessingLock,
   onTabReturnToForeground,
 } from './backgroundScheduler';
+import {
+  encodeCompactObIndex,
+  decodeCompactObIndex,
+  isValidCompactObIndex,
+} from './compactObIndex';
+import {
+  selectAuthoritativeBasePps,
+  isManualPpsXlsx,
+} from './sourceDateUtils';
+import { invalidateObPpStatusCache } from './obPpStatus';
 
 export const DRIVE_DATABASE_FOLDER_NAME = 'Painel_Financeiro_SESAP_Dados';
 
@@ -142,45 +153,31 @@ export function encodeFilesForCloud(
 ): any[] {
   const maxRowsPerHugeFile = options?.maxRowsPerHugeFile;
   const keepOnlyEssentialColsOnHugeFiles = options?.keepOnlyEssentialColsOnHugeFiles === true;
-  const compactSupersededBasePps = options?.compactSupersededBasePps === true;
+  // Sempre descarta linhas de Base de PPs antigas para o Drive guardar apenas o snapshot mais recente + histórico de metadados
+  const compactSupersededBasePps = options?.compactSupersededBasePps ?? true;
 
-  // Identifica o Relatorio_*.xls (base_pps) mais recente para nunca truncar suas linhas ao compactar snapshots antigos
-  let newestHugeBasePpsIdx = -1;
-  let newestHugeBasePpsRank = -1;
-  if (compactSupersededBasePps) {
-    files.forEach((f, idx) => {
-      const len = f.rows?.length || 0;
-      const isHugeRelatorio =
-        f.stage === 'base_pps' && len > 10000 && /relatorio/i.test(f.fileName || '');
-      if (isHugeRelatorio) {
-        const rank = extractRelatorioRankForCloud(f.fileName || '');
-        if (rank >= newestHugeBasePpsRank) {
-          newestHugeBasePpsRank = rank;
-          newestHugeBasePpsIdx = idx;
-        }
-      }
-    });
-  }
+  const basePpsSel = selectAuthoritativeBasePps(files);
+  const newestBasePpsId = basePpsSel.latestFile?.id || null;
 
-  return files.map((f, idx) => {
-    const allRows = f.rows || [];
-    const isRawObLarge = f.stage === 'ordem_bancaria' && allRows.length > 5000;
-    const isSupersededBasePps =
-      compactSupersededBasePps &&
-      newestHugeBasePpsIdx >= 0 &&
-      idx !== newestHugeBasePpsIdx &&
-      f.stage === 'base_pps' &&
-      allRows.length > 10000 &&
-      /relatorio/i.test(f.fileName || '');
+  return files
+    .filter((f) => !f.isIgnoredManualFile && !isManualPpsXlsx(f.fileName))
+    .map((f) => {
+      const allRows = f.rows || [];
+      // As OBs completas agora vão no compactObIndex (100% preservadas sem truncamento de 200 linhas)
+      const isRawObFile = f.stage === 'ordem_bancaria';
+      const isSupersededBasePps =
+        compactSupersededBasePps &&
+        newestBasePpsId !== null &&
+        f.id !== newestBasePpsId &&
+        (f.stage === 'base_pps' || f.stage === 'pp_prontas');
 
-    const effectiveLimit = isSupersededBasePps
-      ? 0
-      : maxRowsPerHugeFile !== undefined
-      ? Math.min(allRows.length, maxRowsPerHugeFile)
-      : isRawObLarge
-      ? 200
-      : allRows.length;
-    const sourceRows = effectiveLimit < allRows.length ? allRows.slice(0, effectiveLimit) : allRows;
+      const effectiveLimit =
+        isSupersededBasePps || isRawObFile
+          ? 0
+          : maxRowsPerHugeFile !== undefined
+          ? Math.min(allRows.length, maxRowsPerHugeFile)
+          : allRows.length;
+      const sourceRows = effectiveLimit < allRows.length ? allRows.slice(0, effectiveLimit) : allRows;
 
     const detectedCols = new Set<string>(
       [
@@ -280,9 +277,12 @@ export function encodeFilesForCloud(
       detectedDataVencimentoCol: f.detectedDataVencimentoCol || '',
       detectedIdJustificativaCol: f.detectedIdJustificativaCol || '',
       detectedNfCol: f.detectedNfCol || '',
+      sourceExtractedAtIso: f.sourceExtractedAtIso,
+      importedAtIso: f.importedAtIso,
+      isIgnoredManualFile: f.isIgnoredManualFile,
       rowCount: allRows.length,
       totalCount: f.totalCount || allRows.length,
-      isSummaryOnly: isRawObLarge || effectiveLimit < allRows.length,
+      isSummaryOnly: isRawObFile || effectiveLimit < allRows.length,
       rows: [],
     };
   });
@@ -337,6 +337,7 @@ export interface CloudSyncState {
   remoteFilesCount: number;
   syncStatus: 'idle' | 'syncing' | 'synced' | 'error' | 'unauthenticated';
   errorMessage: string | null;
+  isLegacyAggregatedObState?: boolean;
 }
 
 type SyncListener = (state: CloudSyncState) => void;
@@ -351,6 +352,7 @@ class CloudSyncService {
     remoteFilesCount: 0,
     syncStatus: 'idle',
     errorMessage: null,
+    isLegacyAggregatedObState: false,
   };
 
   private listeners = new Set<SyncListener>();
@@ -715,10 +717,11 @@ class CloudSyncService {
       if (consolidatedMetrics && consolidatedMetrics.isProcessed) {
         activeMetrics = consolidatedMetrics;
       } else {
-        const base = processUploadedFiles(files);
+        const base = processUploadedFiles(files, effectiveOBs.length > 0 ? effectiveOBs : null);
         enrichSuppliersWithOrdensBancarias(
           base.consolidatedSuppliers,
-          effectiveOBs.length > 0 ? effectiveOBs : null
+          effectiveOBs.length > 0 ? effectiveOBs : null,
+          files
         );
         activeMetrics = base;
       }
@@ -745,6 +748,12 @@ class CloudSyncService {
           totalCount: s.totalCount || 0,
           ppProntasValue: s.ppProntasValue || 0,
           basePpsValue: s.basePpsValue || 0,
+          aPagarSemObValue: s.aPagarSemObValue || 0,
+          aPagarSemObCount: s.aPagarSemObCount || 0,
+          problemaBancoValue: s.problemaBancoValue || 0,
+          problemaBancoCount: s.problemaBancoCount || 0,
+          pagoAguardandoPpValue: s.pagoAguardandoPpValue || 0,
+          pagoAguardandoPpCount: s.pagoAguardandoPpCount || 0,
           liqObedeceValue: s.liqObedeceValue || 0,
           liqNaoObedeceValue: s.liqNaoObedeceValue || 0,
           outrosValue: s.outrosValue || 0,
@@ -759,36 +768,21 @@ class CloudSyncService {
         })
       );
 
-      // 3. Codificação colunar PURA e autossuficiente (sem stringPool nem tokens ~)
-      const filesSummary = encodeFilesForCloud(files);
+      // 3. Codificação colunar PURA e autossuficiente (mantém somente a Base de PPs mais recente com linhas)
+      const filesSummary = encodeFilesForCloud(files, { compactSupersededBasePps: true });
+      const basePpsSel = selectAuthoritativeBasePps(files);
+      const basePpsExtractionHistory = [
+        ...(basePpsSel.latestFile ? [basePpsSel.latestFile] : []),
+        ...basePpsSel.olderFiles,
+      ].map((f) => ({
+        fileName: f.fileName,
+        extractedAtIso: f.sourceExtractedAtIso || f.importedAtIso || '',
+        rowCount: f.rows?.length || f.rowCount || 0,
+        isAuthoritative: f.id === basePpsSel.latestFile?.id,
+      }));
 
-      // 4. Lista compacta das Ordens Bancárias agrupadas por favorecidoCnpj + fonteRecurso + mesAnoKey
-      const compactOBsMap = new Map<string, OrdemBancariaItem>();
-      effectiveOBs.forEach((item) => {
-        const cnpj = item.favorecidoCnpj || item.favorecidoRaw || '';
-        const fonte = item.fonteRecurso || 'Geral';
-        const mesAno =
-          item.mesAnoKey ||
-          (item.dataIso
-            ? item.dataIso.slice(0, 7)
-            : item.dataReferencia
-            ? item.dataReferencia.slice(-7)
-            : 'Sem Data');
-        const groupKey = `${cnpj}__${fonte}__${mesAno}`;
-        const existing = compactOBsMap.get(groupKey);
-        if (!existing) {
-          compactOBsMap.set(groupKey, {
-            ...item,
-            id: `compact_${groupKey}`,
-            valor: item.valor || 0,
-          });
-        } else {
-          existing.valor = (existing.valor || 0) + (item.valor || 0);
-          if (!existing.ob && item.ob) existing.ob = item.ob;
-          if (!existing.pp && item.pp) existing.pp = item.pp;
-        }
-      });
-      const compactOBs = Array.from(compactOBsMap.values());
+      // 4. Índice compacto de TODAS as Ordens Bancárias (sem perda de OB, data, PP, valor ou fonte)
+      const compactObIndex = encodeCompactObIndex(effectiveOBs);
 
       // 5. Regras de retenção e vínculos de conciliação NL/PP
       let regrasRetencao: Record<string, any> = {};
@@ -803,6 +797,12 @@ class CloudSyncService {
         grandTotalCount: activeMetrics.grandTotalCount || 0,
         totalBasePps: activeMetrics.totalBasePps || 0,
         totalPpProntas: activeMetrics.totalPpProntas || 0,
+        totalAPagarSemOb: activeMetrics.totalAPagarSemOb || 0,
+        countAPagarSemOb: activeMetrics.countAPagarSemOb || 0,
+        totalProblemaBanco: activeMetrics.totalProblemaBanco || 0,
+        countProblemaBanco: activeMetrics.countProblemaBanco || 0,
+        totalPagoAguardandoPp: activeMetrics.totalPagoAguardandoPp || 0,
+        countPagoAguardandoPp: activeMetrics.countPagoAguardandoPp || 0,
         totalLiqObedece: activeMetrics.totalLiqObedece || 0,
         totalLiqNaoObedece: activeMetrics.totalLiqNaoObedece || 0,
         totalOutros: activeMetrics.totalOutros || 0,
@@ -811,6 +811,7 @@ class CloudSyncService {
         countEnviadasBanco: activeMetrics.countEnviadasBanco || 0,
         totalPagoAno: activeMetrics.totalPagoAno || 0,
         countPagoAnoTotal: activeMetrics.countPagoAnoTotal || 0,
+        dataObservations: activeMetrics.dataObservations,
         isProcessed: true,
         consolidatedSuppliers: compactSuppliers,
       };
@@ -820,12 +821,13 @@ class CloudSyncService {
         fileName: 'SESAP_PAINEL_STATE_V1.json',
         lastSyncAt: nowIso,
         deviceType: device,
-        totalFiles: files.length,
+        totalFiles: filesSummary.length,
         version,
         obFileName: effectiveOBFileName,
         metrics: metricsPayload,
         filesSummary,
-        compactOBs,
+        basePpsExtractionHistory,
+        compactObIndex,
         alerts: toastAlertService.getAlertsHistory(),
         paraPublicar: paraPublicarService.getItems(),
         regrasRetencao,
@@ -834,10 +836,9 @@ class CloudSyncService {
           recurring: JSON.stringify(getManualRecurringSuppliers()),
           atendimentos: JSON.stringify(getAllAtendimentos()),
           metasMensais: JSON.stringify(getMetasStore()),
-          categories:
-            localStorage.getItem('sigecon_categories_config') ||
-            localStorage.getItem('sigecon_categories_v1'),
+          categories: JSON.stringify(getCategories()),
           categoryOverrides: localStorage.getItem('sigecon_supplier_category_overrides'),
+          autoCategories: localStorage.getItem('sigecon_supplier_auto_categories'),
         },
       };
 
@@ -1068,6 +1069,7 @@ class CloudSyncService {
           Array.isArray(data.filesSummary) &&
           data.filesSummary.length === 0;
         if (isExplicitClear) {
+          invalidateObPpStatusCache();
           await clearAppState();
           clearStoredOrdensBancarias();
           try {
@@ -1130,16 +1132,32 @@ class CloudSyncService {
         }
       }
 
-      // 3. Restaurar compactOBs
+      // 3. Restaurar Ordens Bancárias (prioriza novo compactObIndex sem perdas; mantém retrocompatibilidade com compactOBs legado)
       let parsedCompactOBs: OrdemBancariaItem[] = [];
-      if (Array.isArray(data.compactOBs)) {
-        parsedCompactOBs = data.compactOBs;
-      } else if (typeof data.compactOBs === 'string') {
+      let isLegacyAggregatedObState = false;
+      let rawObIndex = data.compactObIndex;
+      if (typeof rawObIndex === 'string') {
         try {
-          parsedCompactOBs = JSON.parse(data.compactOBs);
+          rawObIndex = JSON.parse(rawObIndex);
         } catch (e) {
-          console.warn('Erro ao processar compactOBs:', e);
+          console.warn('Erro ao processar compactObIndex:', e);
         }
+      }
+      if (isValidCompactObIndex(rawObIndex)) {
+        parsedCompactOBs = decodeCompactObIndex(rawObIndex);
+      } else {
+        if (Array.isArray(data.compactOBs)) {
+          parsedCompactOBs = data.compactOBs;
+        } else if (typeof data.compactOBs === 'string') {
+          try {
+            parsedCompactOBs = JSON.parse(data.compactOBs);
+          } catch (e) {
+            console.warn('Erro ao processar compactOBs:', e);
+          }
+        }
+        isLegacyAggregatedObState = parsedCompactOBs.some((ob) =>
+          String(ob?.id || '').startsWith('compact_')
+        );
       }
       const obFileName = data.obFileName || 'OBs - sigef - Principal';
 
@@ -1206,9 +1224,37 @@ class CloudSyncService {
             if (typeof prefs.categories === 'string') {
               localStorage.setItem('sigecon_categories_config', prefs.categories);
               localStorage.setItem('sigecon_categories_v1', prefs.categories);
+              // Se a nuvem ainda contiver o esquema legado v1 (sem cat_transf/cat_jud ou com nomes antigos),
+              // remove o marcador de versão para que getCategories() migre automaticamente para v2.
+              try {
+                const parsedCats = JSON.parse(prefs.categories);
+                if (Array.isArray(parsedCats)) {
+                  const hasNewIds =
+                    parsedCats.some((c: any) => c?.id === 'cat_transf') &&
+                    parsedCats.some((c: any) => c?.id === 'cat_jud');
+                  const legacyNames = new Set([
+                    'Medicamentos e Farmacêuticos',
+                    'Materiais e Insumos Hospitalares',
+                    'Serviços de Saúde e Assistência',
+                    'Alimentação e Nutrição',
+                    'Engenharia, Obras e Manutenção',
+                    'Serviços Gerais e Logística',
+                  ]);
+                  const hasLegacyDefaultName = parsedCats.some(
+                    (c: any) => c?.isDefault !== false && legacyNames.has(c?.name)
+                  );
+                  if (!hasNewIds || hasLegacyDefaultName) {
+                    localStorage.removeItem('sigecon_categories_schema_v');
+                    getCategories();
+                  }
+                }
+              } catch (_) {}
             }
             if (typeof prefs.categoryOverrides === 'string') {
               localStorage.setItem('sigecon_supplier_category_overrides', prefs.categoryOverrides);
+            }
+            if (typeof prefs.autoCategories === 'string') {
+              localStorage.setItem('sigecon_supplier_auto_categories', prefs.autoCategories);
             }
             if (typeof window !== 'undefined') {
               window.dispatchEvent(new Event('finance_atendimento_mensal_changed'));
@@ -1346,6 +1392,9 @@ class CloudSyncService {
         console.warn('Erro ao atualizar baseline após pullFromCloud:', e);
       }
 
+      // Invalida o cache de cruzamento OB <-> Base de PPs ao receber nova versão da nuvem
+      invalidateObPpStatusCache();
+
       // Salvar cache de métricas no localStorage
       this.saveMetricsCache(parsedMetrics, validSyncDate, obFileName);
 
@@ -1366,6 +1415,7 @@ class CloudSyncService {
         lastSyncDevice: data.deviceType || 'Google Drive',
         remoteFilesCount: effectiveFiles.length,
         errorMessage: null,
+        isLegacyAggregatedObState,
       });
 
       // Notifica App.tsx com os dados, OBs, data exata do Drive e métricas consolidadas
@@ -1446,6 +1496,7 @@ class CloudSyncService {
         obFileName: '',
         metrics: null,
         filesSummary: [],
+        compactObIndex: null,
         compactOBs: [],
         alerts: [],
         paraPublicar: [],

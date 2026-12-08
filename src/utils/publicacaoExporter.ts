@@ -1,18 +1,17 @@
-import jsPDF from 'jspdf';
-import autoTable from 'jspdf-autotable';
-import * as XLSX from 'xlsx';
 import { PublicacaoItem } from '../types';
 import { formatBRL } from './excelParser';
 import { extractSigefSituacaoSigla } from './sigefUtils';
+import { loadXlsx, loadJsPdf } from './lazyLibs';
 
 /**
  * Generates an Excel spreadsheet (.xlsx) with the complete status of Publicação NLs
  */
-export function exportPublicacaoToExcel(
+export async function exportPublicacaoToExcel(
   items: PublicacaoItem[],
   titulo: string = 'Acompanhamento_NLs_Publicacao'
 ) {
   if (!items || items.length === 0) return;
+  const XLSX = await loadXlsx();
 
   const rows = items.map((it, idx) => ({
     '#': idx + 1,
@@ -66,11 +65,12 @@ export function exportPublicacaoToExcel(
  * Generates an official SIGEF-style layout PDF report
  * Formatted cleanly with header, institutional banners, KPIs and structured tables.
  */
-export function exportPublicacaoToPdf(
+export async function exportPublicacaoToPdf(
   items: PublicacaoItem[],
   titulo: string = 'Relatório de Acompanhamento de Publicação'
 ) {
   if (!items || items.length === 0) return;
+  const { jsPDF, autoTable } = await loadJsPdf();
 
   // Landscape A4 orientation: width 297mm, height 210mm
   const doc = new jsPDF({

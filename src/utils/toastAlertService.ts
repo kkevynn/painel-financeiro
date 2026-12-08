@@ -16,6 +16,8 @@ import {
 } from './ordemBancariaParser';
 import { conciliacaoNlPpService } from './conciliacaoNlPpService';
 import { saveKVToDB, loadKVFromDB, deleteKVFromDB } from './storageService';
+import { classifySituacaoSigef, contaComoPago } from './situacoesSigef';
+import { selectAuthoritativeBasePps, isManualPpsXlsx } from './sourceDateUtils';
 
 const TOAST_STORAGE_KEY = 'painel_pp_status_history';
 const ALERTS_HISTORY_KEY = 'painel_all_alerts_history';
@@ -144,25 +146,8 @@ function extractRowDate(row: Record<string, any>): { dateObj: Date; dateStr: str
 
 export function isSituacaoRejeitada(situacaoRaw: any): boolean {
   if (situacaoRaw === null || situacaoRaw === undefined) return false;
-  const str = String(situacaoRaw)
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .trim()
-    .toUpperCase();
-  if (!str) return false;
-  return (
-    str === 'RJ' ||
-    str.startsWith('RJ') ||
-    str === 'PPRJ' ||
-    str.startsWith('PPRJ') ||
-    str === 'CBNC' ||
-    str.startsWith('CBNC') ||
-    str.includes('REJEITAD') ||
-    str.includes('CANCELAD') ||
-    str.includes('DEVOLVID') ||
-    str.includes('ESTORNAD') ||
-    str.includes('ANULAD')
-  );
+  const cls = classifySituacaoSigef(situacaoRaw, 'PP');
+  return cls.grupo === 'problema_banco' || cls.grupo === 'encerrada';
 }
 
 /**
@@ -170,26 +155,9 @@ export function isSituacaoRejeitada(situacaoRaw: any): boolean {
  */
 export function isSituacaoNaoPaga(situacaoRaw: any): boolean {
   if (situacaoRaw === null || situacaoRaw === undefined) return true;
-  const str = String(situacaoRaw)
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .trim()
-    .toUpperCase();
-  if (!str) return true;
-  return (
-    str === 'AO' ||
-    str.startsWith('AO') ||
-    str === 'AP' ||
-    str.startsWith('AP') ||
-    str === 'PENDENTE' ||
-    str.includes('PENDENTE') ||
-    str.includes('LIQUIDAD') ||
-    str.includes('ABERTO') ||
-    str.includes('AGUARDANDO') ||
-    str.includes('PROCESSAMENTO') ||
-    str.includes('ANDAMENTO') ||
-    (!isSituacaoConclusivaPagamento(str) && !isSituacaoRejeitada(str))
-  );
+  const cls = classifySituacaoSigef(situacaoRaw, 'PP');
+  if (!cls.sigla) return true;
+  return !contaComoPago(cls) && cls.grupo !== 'problema_banco' && cls.grupo !== 'encerrada';
 }
 
 /**
@@ -218,96 +186,27 @@ export function isSituacaoAOOuVazia(situacaoRaw: any): boolean {
 }
 
 /**
- * Checks if a situation represents a confirmed payment: "PPCB", "CB", or "PAGO"
+ * Checks if a situation counts as confirmed payment via `contaComoPago` (PPCB, CB, CM e PPNC/CBNC).
+ * Nunca classifica LI, LD, II ou OB como pago/confirmado.
  */
 export function isSituacaoConfirmadaBanco(situacaoRaw: any): { isMatch: boolean; normalized: string } {
   if (situacaoRaw === null || situacaoRaw === undefined) return { isMatch: false, normalized: '' };
-  const str = String(situacaoRaw)
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .trim()
-    .toUpperCase();
-  if (!str) return { isMatch: false, normalized: '' };
-
-  if (str === 'PPCB' || str.startsWith('PPCB')) {
-    return { isMatch: true, normalized: 'PPCB' };
+  const cls = classifySituacaoSigef(situacaoRaw, 'PP');
+  if (contaComoPago(cls)) {
+    return { isMatch: true, normalized: cls.sigla || 'PPCB' };
   }
-  if (str === 'CB' || str.startsWith('CB ') || str.startsWith('CB-') || str.startsWith('CB/') || str.startsWith('CB_')) {
-    return { isMatch: true, normalized: 'CB' };
-  }
-  if (
-    str === 'CONFIRMADA' ||
-    str === 'CONFIRMADO' ||
-    str.startsWith('CONFIRMADA') ||
-    str.startsWith('CONFIRMADO') ||
-    str.includes('CONFIRMADA') ||
-    str.includes('CONFIRMADO') ||
-    str.includes('CONFIRM')
-  ) {
-    return { isMatch: true, normalized: 'CONFIRMADA' };
-  }
-  if (
-    str === 'PAGO' ||
-    str === 'PAGA' ||
-    str.startsWith('PAGO') ||
-    str.startsWith('PAGA') ||
-    str.startsWith('PAGTO') ||
-    str.includes('PAGO NO BANCO') ||
-    str.includes('PAGA NO BANCO') ||
-    str.includes('PAGAMENTO CONFIRMADO') ||
-    str.includes('PAGAMENTO EFETIVADO') ||
-    str.includes('EFETIVADO NO BANCO') ||
-    str.includes('EFETIVADA NO BANCO') ||
-    str.includes('COMPENSAD') ||
-    str.includes('CREDITAD')
-  ) {
-    return { isMatch: true, normalized: 'PAGO' };
-  }
-
-  if (str === 'CM' || str.startsWith('CM ') || str.startsWith('CM-') || str.includes('CONFIRMADA MANUAL')) {
-    return { isMatch: true, normalized: 'CM' };
-  }
-
   return { isMatch: false, normalized: '' };
 }
 
 /**
- * Checks if a situation represents a rejected payment: "PPRJ", "RJ", or "C" (Cancelada)
+ * Checks if a situation represents a bank rejection or cancelled/closed status (RJ, PPRJ, C, REPP, RENE).
  */
 export function isSituacaoRejeitadaBanco(situacaoRaw: any): { isMatch: boolean; normalized: string } {
   if (situacaoRaw === null || situacaoRaw === undefined) return { isMatch: false, normalized: '' };
-  const str = String(situacaoRaw)
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .trim()
-    .toUpperCase();
-  if (!str) return { isMatch: false, normalized: '' };
-
-  if (str === 'PPRJ' || str.startsWith('PPRJ')) {
-    return { isMatch: true, normalized: 'PPRJ' };
+  const cls = classifySituacaoSigef(situacaoRaw, 'PP');
+  if (cls.grupo === 'problema_banco' || cls.grupo === 'encerrada') {
+    return { isMatch: true, normalized: cls.sigla || 'RJ' };
   }
-  if (str === 'RJ' || str.startsWith('RJ ') || str.startsWith('RJ-') || str.startsWith('RJ/') || str.startsWith('RJ_')) {
-    return { isMatch: true, normalized: 'RJ' };
-  }
-  if (
-    str === 'C' ||
-    str.startsWith('C ') ||
-    str.startsWith('C-') ||
-    str.startsWith('C/') ||
-    str.startsWith('C_') ||
-    str === 'CANCELADA' ||
-    str === 'CANCELADO' ||
-    str.startsWith('CANCELAD') ||
-    str.includes('CANCELAD') ||
-    str.includes('REJEITAD') ||
-    str.includes('DEVOLVID') ||
-    str.includes('ESTORNAD') ||
-    str.includes('ANULAD') ||
-    str.includes('CBNC')
-  ) {
-    return { isMatch: true, normalized: 'C' };
-  }
-
   return { isMatch: false, normalized: '' };
 }
 
@@ -1001,9 +900,22 @@ class ToastAlertManager {
       });
     });
 
-    // 2. Extract from Files (ignora ordem_bancaria para nunca sobrescrever situação oficial de Liquidação/Base de PPs)
+    // 2. Extract from Files (ignora ordem_bancaria, PPs.xlsx manual e relatórios antigos de Base de PPs)
+    const { latestFile: authoritativeBasePps, olderFiles: olderBasePps } = selectAuthoritativeBasePps(files || []);
+    const olderBaseIds = new Set(olderBasePps.map((f) => f.id));
+
     files.forEach((file) => {
-      if (file.stage === 'ordem_bancaria' || !file.rows || file.rows.length === 0) return;
+      if (
+        file.stage === 'ordem_bancaria' ||
+        file.isIgnoredManualFile ||
+        isManualPpsXlsx(file.fileName) ||
+        olderBaseIds.has(file.id) ||
+        (file.stage === 'base_pps' && authoritativeBasePps && file.id !== authoritativeBasePps.id) ||
+        !file.rows ||
+        file.rows.length === 0
+      ) {
+        return;
+      }
       const sitCol = file.detectedSituacaoCol;
       const sitObCol = file.detectedSituacaoObCol;
       const numCol = file.detectedNumeroCol || file.detectedPpCol;

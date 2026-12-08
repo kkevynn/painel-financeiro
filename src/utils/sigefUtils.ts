@@ -5,21 +5,35 @@
  */
 
 const KNOWN_SIGEF_SITUACAO_SIGLAS = new Set([
+  'C',
   'AO',
+  'AP',
+  'OB',
   'CB',
+  'CM',
   'PPCB',
   'PPNC',
   'PPRJ',
+  'CBNC',
+  'REPP',
+  'RENE',
   'CAOB',
   'CA',
   'LI',
   'LD',
-  'CM',
+  'II',
+  'EI',
+  'EN',
+  'SD',
+  'SI',
+  'OP',
+  'OS',
+  'LA',
+  'SA',
   'RJ',
   'EST',
   'AB',
   'IN',
-  'II',
   'PG',
   'EX',
   'PR',
@@ -29,10 +43,8 @@ const KNOWN_SIGEF_SITUACAO_SIGLAS = new Set([
   'AN',
   'RE',
   'EM',
-  'AP',
   'AU',
   'CO',
-  'EN',
   'LC',
   'PL',
   'TR',
@@ -60,14 +72,14 @@ export function extractSigefSituacaoSigla(rawStatus?: string | null): string {
     return upper;
   }
 
-  // 2. Começa com sigla explícita antes de separador estrutural: "PPCB - Pago (...)", "AO - Associada...", "CB: Confirmada"
-  const strictPrefixMatch = upper.match(/^([A-Z]{2,5})\s*[-–:/]/);
+  // 2. Começa com sigla explícita antes de separador estrutural: "PPCB - Pago (...)", "C - Cancelada", "AO - Associada..."
+  const strictPrefixMatch = upper.match(/^([A-Z]{1,5})\s*[-–:/]/);
   if (strictPrefixMatch && KNOWN_SIGEF_SITUACAO_SIGLAS.has(strictPrefixMatch[1])) {
     return strictPrefixMatch[1];
   }
 
   // 3. Sigla explícita entre parênteses: "PP Pronta (AO)", "Pago (PPCB)", "Confirmada (CB)"
-  const parenMatches = upper.match(/\(([A-Z]{2,5})\)/g);
+  const parenMatches = upper.match(/\(([A-Z]{1,5})\)/g);
   if (parenMatches) {
     for (const pm of parenMatches) {
       const code = pm.slice(1, -1);
@@ -79,7 +91,11 @@ export function extractSigefSituacaoSigla(rawStatus?: string | null): string {
 
   // 4. Token isolado de sigla prioritária no texto (ex: "SITUACAO PPCB", "OB AO")
   const tokens = upper.split(/[^A-Z0-9]+/).filter(Boolean);
-  const priorityOrder = ['PPCB', 'PPNC', 'PPRJ', 'CAOB', 'AO', 'CB', 'EST', 'RJ', 'CA', 'LI', 'LD', 'CM', 'II', 'AB', 'PG'];
+  const priorityOrder = [
+    'PPCB', 'PPNC', 'PPRJ', 'CBNC', 'REPP', 'RENE', 'CAOB',
+    'AO', 'AP', 'CB', 'CM', 'EST', 'RJ', 'CA',
+    'LI', 'LD', 'II', 'EI', 'EN', 'SD', 'SI', 'OP', 'OS', 'LA', 'SA', 'OB', 'AB', 'PG',
+  ];
   for (const sig of priorityOrder) {
     if (tokens.includes(sig)) {
       return sig;

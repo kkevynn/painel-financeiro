@@ -1,6 +1,3 @@
-import * as XLSX from 'xlsx';
-import jsPDF from 'jspdf';
-import autoTable from 'jspdf-autotable';
 import {
   FileData,
   CompanyAuditSummary,
@@ -14,12 +11,31 @@ import {
   formatBRL,
   isSituacaoAO,
   isSituacaoEnviadaBanco,
-  isPPProntaAOValida,
+  evaluatePPProntaAO,
   isTotalizadorRow,
   isSituacaoConclusivaPagamento,
   resolveEffectiveFavorecidoCol,
 } from './excelParser';
-import { SITUACAO_SIGLAS } from './liberacaoParser';
+import {
+  classifySituacaoSigef,
+  contaComoPago,
+  evaluatePPInProgress,
+  getSituacaoSigefLabel,
+  PPNC_ALERTA_DIAS,
+} from './situacoesSigef';
+import {
+  buildBasePpsStatusIndex,
+  computeObAgeDays,
+} from './obPpStatus';
+import {
+  selectAuthoritativeBasePps,
+  isManualPpsXlsx,
+} from './sourceDateUtils';
+import {
+  buildGeneratedPpNlIndex,
+  checkNlAlreadyConvertedToPp,
+} from './nlQueueDedupe';
+import { loadXlsx, loadJsPdf } from './lazyLibs';
 import {
   parseDateToMonthInfo,
   OrdemBancariaItem,
@@ -33,8 +49,8 @@ import {
   extractRealNlFromRow,
   isValidNL,
   resolveCnpj,
-  resolveSupplierName,
 } from './appKnowledgeDirectory';
+import { normalizeCpfCnpj, formatCpfCnpj } from './documentNormalization';
 
 /**
  * Normalizes string for fuzzy / robust matching
@@ -176,49 +192,77 @@ function extractDateFromFileName(fileName?: string): string {
 
 function isPaidStatusCode(sit?: string): boolean {
   if (!sit) return false;
-  const up = String(sit).trim().toUpperCase();
-  if (!up) return false;
-  if (isSituacaoConclusivaPagamento(up)) return true;
-  return /\b(PPCB|CB|PAGA|PAGO)\b/.test(up) || up === 'PPCB' || up === 'CB' || up === 'PAGA' || up === 'PAGO';
+  return contaComoPago(classifySituacaoSigef(sit, 'PP'));
 }
 
 /**
- * Checks if a row belongs to the target supplier by CNPJ (exact or 8-digit root) or Name
+ * Checks if a row belongs to the target supplier by CNPJ (exact or 8-digit root), CPF (exact only), or Name.
  */
-function matchesSupplier(
-  targetCnpjDigits: string,
+function matchSupplierDetailed(
+  targetDoc: ReturnType<typeof normalizeCpfCnpj>,
   targetNormName: string,
   rowCnpj: string,
   rowFavRaw: string
-): boolean {
-  const rowCnpjDigits = (rowCnpj || '').replace(/\D/g, '');
-  if (targetCnpjDigits && rowCnpjDigits) {
-    if (targetCnpjDigits.length >= 11 && rowCnpjDigits.length >= 11 && targetCnpjDigits === rowCnpjDigits) {
-      return true;
+): { matched: boolean; byName: boolean; matchedCnpj14: string } {
+  const rowDoc = normalizeCpfCnpj(rowCnpj || rowFavRaw);
+  const rawDigits = String(rowCnpj || '').replace(/\D/g, '');
+
+  if (targetDoc.digits && rowDoc.digits) {
+    if (targetDoc.digits === rowDoc.digits) {
+      return {
+        matched: true,
+        byName: false,
+        matchedCnpj14: rowDoc.type === 'cnpj' ? rowDoc.digits : '',
+      };
     }
-    // Comparação pela raiz de 8 dígitos do CNPJ para vincular liquidações com CNPJ encurtado (excluindo CPFs de 11 dígitos)
+    // Raiz de 8 dígitos SOMENTE para CNPJ (14 dígitos). CPF (11 dígitos) exige correspondência exata.
     if (
-      targetCnpjDigits.length >= 8 &&
-      targetCnpjDigits.length !== 11 &&
-      rowCnpjDigits.length >= 8 &&
-      rowCnpjDigits.length !== 11 &&
-      targetCnpjDigits.slice(0, 8) === rowCnpjDigits.slice(0, 8)
+      targetDoc.type === 'cnpj' &&
+      rowDoc.type === 'cnpj' &&
+      targetDoc.root8 &&
+      rowDoc.root8 &&
+      targetDoc.root8 === rowDoc.root8
     ) {
-      return true;
+      return { matched: true, byName: false, matchedCnpj14: rowDoc.digits };
     }
+    return { matched: false, byName: false, matchedCnpj14: '' };
+  }
+
+  // Suporte a CNPJ encurtado de 8 dígitos (comum em relatórios de liquidação SIGEF) apenas quando alvo é CNPJ
+  if (
+    targetDoc.type === 'cnpj' &&
+    targetDoc.root8 &&
+    !rowDoc.digits &&
+    rawDigits.length === 8 &&
+    rawDigits === targetDoc.root8
+  ) {
+    return { matched: true, byName: false, matchedCnpj14: '' };
   }
 
   const { name: rowCleanName } = parseFavorecidoField(rowFavRaw);
   const rowNormName = normalizeText(rowCleanName || rowFavRaw);
 
   if (targetNormName && rowNormName) {
-    if (targetNormName === rowNormName) return true;
+    if (targetNormName === rowNormName) {
+      return { matched: true, byName: !rowDoc.digits, matchedCnpj14: '' };
+    }
     if (targetNormName.length > 6 && rowNormName.length > 6) {
-      if (targetNormName.includes(rowNormName) || rowNormName.includes(targetNormName)) return true;
+      if (targetNormName.includes(rowNormName) || rowNormName.includes(targetNormName)) {
+        return { matched: true, byName: !rowDoc.digits, matchedCnpj14: '' };
+      }
     }
   }
 
-  return false;
+  return { matched: false, byName: false, matchedCnpj14: '' };
+}
+
+function matchesSupplier(
+  targetDoc: ReturnType<typeof normalizeCpfCnpj>,
+  targetNormName: string,
+  rowCnpj: string,
+  rowFavRaw: string
+): boolean {
+  return matchSupplierDetailed(targetDoc, targetNormName, rowCnpj, rowFavRaw).matched;
 }
 
 export interface BankAuditRecord {
@@ -234,24 +278,45 @@ export interface BankAuditRecord {
 /**
  * Builds a comprehensive audit summary for a specific company / supplier
  * across all uploaded files, bank status records, and emitted payment records.
+ * Uses the exact same canonical deduplication/upsert and evaluatePPProntaAO rules as consolidateMetrics.
  */
 export function buildCompanyAuditSummary(
   supplier: { name: string; cnpj: string },
   files: FileData[],
   quebraOrdemItems?: QuebraOrdemItem[],
   bankRecords?: BankAuditRecord[],
-  ordensBancariasList?: OrdemBancariaItem[] | null
+  ordensBancariasList?: OrdemBancariaItem[] | null,
+  referenceDate: Date = new Date()
 ): CompanyAuditSummary {
-  const targetCnpjDigits = (supplier.cnpj || '').replace(/\D/g, '');
+  const targetDoc = normalizeCpfCnpj(supplier.cnpj || '');
   const targetNormName = normalizeText(supplier.name);
 
   const allRows: AuditRowItem[] = [];
+  const matchedCnpj14Set = new Set<string>();
+  if (targetDoc.type === 'cnpj' && targetDoc.digits) {
+    matchedCnpj14Set.add(targetDoc.digits);
+  }
 
   let totalConsolidatedValue = 0;
   let ppProntasValue = 0;
   let ppProntasCount = 0;
   let ppProntasAOValue = 0;
   let ppProntasAOCount = 0;
+  let aPagarSemObValue = 0;
+  let aPagarSemObCount = 0;
+  let problemaBancoValue = 0;
+  let problemaBancoCount = 0;
+  let pagoAguardandoPpValue = 0;
+  let pagoAguardandoPpCount = 0;
+  let ppncAntigasCount = 0;
+  let ppncAntigasValue = 0;
+  let ppncSemDataCount = 0;
+  let ppncSemDataValue = 0;
+  let encerradasCount = 0;
+  let staleQueueNlCount = 0;
+  let staleQueueNlValue = 0;
+  let incompleteAOCount = 0;
+  let incompleteAOValue = 0;
   let enviadasBancoValue = 0;
   let enviadasBancoCount = 0;
   let liqObedeceValue = 0;
@@ -259,9 +324,13 @@ export function buildCompanyAuditSummary(
   let liqNaoObedeceValue = 0;
   let liqNaoObedeceCount = 0;
   let outrosNaoBancoValue = 0;
+  const unknownSituationsMap = new Map<string, { sigla: string; count: number; value: number }>();
 
-  const seenFileDocKeys = new Set<string>();
   const cleanDocKey = (v?: string) => String(v || '').trim().toUpperCase().replace(/[\s\.\-\/]/g, '');
+
+  // Seleciona SOMENTE a Base de PPs mais recente como fonte oficial de situação das PPs
+  const basePpsSel = selectAuthoritativeBasePps(files);
+  const latestBasePpsId = basePpsSel.latestFile?.id || null;
 
   // Effective OBs from "OBs - sigef - Principal" / ordensBancariasList
   const loadedOBs = loadOrdensBancariasFromStorage();
@@ -270,22 +339,35 @@ export function buildCompanyAuditSummary(
       ? ordensBancariasList
       : (loadedOBs && loadedOBs.items) || [];
 
-  // Mapas de cruzamento estritamente para anexar Fonte de Recursos (sem nunca substituir status oficiais)
+  // Índice de NLs que já geraram PP/OB (para excluir duplicatas de fila desatualizada)
+  const nlQueueIndex = buildGeneratedPpNlIndex(files, effectiveOBList);
+
+  // Mapas de cruzamento para anexar Fonte de Recursos e Data real do relatório de OBs
+  // (nunca substitui situação oficial da Base de PPs)
   const obFonteByOb = new Map<string, string>();
   const obFonteByPp = new Map<string, string>();
   const obFonteBySupplierVal = new Map<string, string>();
+  const obDateByOb = new Map<string, string>();
+  const obDateByPp = new Map<string, string>();
 
   if (effectiveOBList && effectiveOBList.length > 0) {
     effectiveOBList.forEach((obItem) => {
-      if (!isValidFonteRecursoCode(obItem.fonteRecurso)) return;
-      const validFonte = obItem.fonteRecurso.trim().toUpperCase();
       const obK = cleanDocKey(obItem.ob);
       const ppK = cleanDocKey(obItem.pp);
+      const obDateStr =
+        obItem.dataReferencia || (obItem.dataIso ? formatDateCell(obItem.dataIso) : '');
+      if (obDateStr) {
+        if (ppK && !obDateByPp.has(ppK)) obDateByPp.set(ppK, obDateStr);
+        if (obK && !obDateByOb.has(obK)) obDateByOb.set(obK, obDateStr);
+      }
+
+      if (!isValidFonteRecursoCode(obItem.fonteRecurso)) return;
+      const validFonte = obItem.fonteRecurso.trim().toUpperCase();
       if (obK && !obFonteByOb.has(obK)) obFonteByOb.set(obK, validFonte);
       if (ppK && !obFonteByPp.has(ppK)) obFonteByPp.set(ppK, validFonte);
 
       const match = matchesSupplier(
-        targetCnpjDigits,
+        targetDoc,
         targetNormName,
         obItem.favorecidoCnpj,
         obItem.favorecidoRaw || obItem.favorecidoName
@@ -297,24 +379,20 @@ export function buildCompanyAuditSummary(
     });
   }
 
-  // Pré-indexa fontes a partir de eventuais planilhas stage === 'ordem_bancaria' presentes em files
+  // Pré-indexa fontes e datas a partir de eventuais planilhas stage === 'ordem_bancaria' presentes em files
   files.forEach((file) => {
     const fileStage = file.stage || 'outros';
     if (fileStage !== 'ordem_bancaria' && !isObFileName(file.fileName || '')) return;
     const obCol = file.detectedObCol;
     const ppCol = file.detectedPpCol || file.detectedNumeroCol;
     const fonteCol = file.detectedFonteCol;
+    const dataCol = file.detectedDataCol;
     const valCol = file.detectedValorCol;
     const favCol = file.detectedFavorecidoCol;
 
     file.rows.forEach((row) => {
       const rawFav = favCol ? row[favCol] : undefined;
       if (isTotalizadorRow(row, rawFav)) return;
-      let rawFonte = fonteCol ? String(row[fonteCol] || '').trim().toUpperCase() : '';
-      if (!isValidFonteRecursoCode(rawFonte)) {
-        rawFonte = findFonteRecursoInRow(Object.values(row));
-      }
-      if (!isValidFonteRecursoCode(rawFonte)) return;
 
       let obStr = obCol ? String(row[obCol] || '').trim() : '';
       let ppStr = ppCol ? String(row[ppCol] || '').trim() : '';
@@ -334,11 +412,26 @@ export function buildCompanyAuditSummary(
       }
       const obK = cleanDocKey(obStr);
       const ppK = cleanDocKey(ppStr);
+
+      if (dataCol && row[dataCol] !== undefined && row[dataCol] !== null) {
+        const dt = formatDateCell(row[dataCol]);
+        if (dt) {
+          if (ppK && !obDateByPp.has(ppK)) obDateByPp.set(ppK, dt);
+          if (obK && !obDateByOb.has(obK)) obDateByOb.set(obK, dt);
+        }
+      }
+
+      let rawFonte = fonteCol ? String(row[fonteCol] || '').trim().toUpperCase() : '';
+      if (!isValidFonteRecursoCode(rawFonte)) {
+        rawFonte = findFonteRecursoInRow(Object.values(row));
+      }
+      if (!isValidFonteRecursoCode(rawFonte)) return;
+
       if (obK && !obFonteByOb.has(obK)) obFonteByOb.set(obK, rawFonte);
       if (ppK && !obFonteByPp.has(ppK)) obFonteByPp.set(ppK, rawFonte);
 
       const { cnpj: rowCnpj } = parseFavorecidoField(rawFav);
-      if (matchesSupplier(targetCnpjDigits, targetNormName, rowCnpj, rawFav)) {
+      if (matchesSupplier(targetDoc, targetNormName, rowCnpj, rawFav)) {
         const v = valCol ? parseCurrencyValue(row[valCol]) : 0;
         if (v > 0) {
           const valKey = String(Math.round(v * 100));
@@ -348,24 +441,76 @@ export function buildCompanyAuditSummary(
     });
   });
 
-  // Registra situações oficiais lidas de obedece, nao_obedece e base_pps para nunca serem substituídas por OBs
+  // Registra situações oficiais lidas de obedece, nao_obedece e base_pps mais recente
   const officialSituacaoByOb = new Map<string, string>();
   const officialSituacaoByPp = new Map<string, string>();
+  const seenBasePpsPpKeys = new Set<string>();
+  const seenBasePpsObKeys = new Set<string>();
 
-  // 1. Scan all regular uploaded files (PPs, Obedece, Não Obedece, Outros) — ignorando ordem_bancaria como fonte de status/valores
+  type PendingAuditTx = {
+    id: string;
+    stage: NonNullable<FileData['stage']>;
+    fileName: string;
+    fileHasSituacaoValues: boolean;
+    rawFav: any;
+    docNumber: string;
+    ppNumber: string;
+    obNumber: string;
+    neNumber: string;
+    dateVal: string;
+    fonteRecurso: string;
+    situacao: string;
+    val: number;
+    matchedByName: boolean;
+    matchedCnpj: string;
+    rawData: Record<string, any>;
+  };
+  const fileTxMap = new Map<string, PendingAuditTx>();
+
   files.forEach((file) => {
+    if (file.isIgnoredManualFile || isManualPpsXlsx(file.fileName)) {
+      return;
+    }
     const favCol = resolveEffectiveFavorecidoCol(file);
     const valCol = file.detectedValorCol;
     const stage = file.stage || 'outros';
-    const fileFallbackDate = extractDateFromFileName(file.fileName);
 
     if (stage === 'ordem_bancaria' || isObFileName(file.fileName || '')) {
       return;
     }
 
+    // Apenas a Base de PPs mais recente entra nos cálculos e na tabela principal
+    if ((stage === 'base_pps' || stage === 'pp_prontas') && latestBasePpsId && file.id !== latestBasePpsId) {
+      return;
+    }
+
+    // Não inventa data a partir do nome do arquivo para Base de PPs
+    const fileFallbackDate =
+      stage === 'base_pps' || stage === 'pp_prontas' ? '' : extractDateFromFileName(file.fileName);
+
+    const sitCol = file.detectedSituacaoCol;
+    const sitObCol = file.detectedSituacaoObCol;
+    const fileHasSituacaoValues = Boolean(
+      (sitCol && file.rows.some((r) => r[sitCol] !== undefined && r[sitCol] !== null && String(r[sitCol]).trim() !== '')) ||
+      (sitObCol && file.rows.some((r) => r[sitObCol] !== undefined && r[sitObCol] !== null && String(r[sitObCol]).trim() !== ''))
+    );
+    const fileTxOccurrences = new Map<string, number>();
+
     file.rows.forEach((row, rowIndex) => {
       const rawFav = row[favCol];
-      if (isTotalizadorRow(row, rawFav)) {
+      const rawNumCheck =
+        (file.detectedNumeroCol && row[file.detectedNumeroCol] ? String(row[file.detectedNumeroCol]).trim() : '') ||
+        (file.detectedPpCol && row[file.detectedPpCol] ? String(row[file.detectedPpCol]).trim() : '');
+      const rawObCheck =
+        file.detectedObCol && row[file.detectedObCol] ? String(row[file.detectedObCol]).trim() : '';
+
+      if (stage === 'base_pps' || stage === 'pp_prontas') {
+        if (!rawNumCheck && !rawObCheck) {
+          return;
+        }
+      }
+
+      if (isTotalizadorRow(row, rawFav, rawNumCheck)) {
         return;
       }
 
@@ -376,33 +521,39 @@ export function buildCompanyAuditSummary(
           : '';
       const rowCnpj = favCnpj && favCnpj !== 'N/I' ? favCnpj : rawColCnpj || favCnpj;
 
-      if (!matchesSupplier(targetCnpjDigits, targetNormName, rowCnpj, rawFav)) {
+      const matchRes = matchSupplierDetailed(targetDoc, targetNormName, rowCnpj, rawFav);
+      if (!matchRes.matched) {
         return;
+      }
+      if (matchRes.matchedCnpj14) {
+        matchedCnpj14Set.add(matchRes.matchedCnpj14);
       }
 
       const val = parseCurrencyValue(row[valCol]);
 
-      // Extract document identifiers accurately without row index fallback
       let docNumber = '';
-      let obNumber = '';
+      let obNumber = file.detectedObCol && row[file.detectedObCol] ? String(row[file.detectedObCol]).trim() : '';
       let ppNumber = '';
-      let neNumber = '';
+      let neNumber =
+        file.detectedNotaEmpenhoCol && row[file.detectedNotaEmpenhoCol]
+          ? String(row[file.detectedNotaEmpenhoCol]).trim()
+          : '';
       let dateVal = '';
-      let fonteRecurso = '';
-      let situacao = '';
+      let fonteRecurso =
+        file.detectedFonteCol && row[file.detectedFonteCol] ? String(row[file.detectedFonteCol]).trim() : '';
+      let situacao =
+        (sitCol && row[sitCol] ? String(row[sitCol]).trim() : '') ||
+        (sitObCol && row[sitObCol] ? String(row[sitObCol]).trim() : '');
 
-      // Prioritize file.detectedDataCol when capturing dateVal
       if (file.detectedDataCol && row[file.detectedDataCol] !== undefined && row[file.detectedDataCol] !== null) {
         dateVal = formatDateCell(row[file.detectedDataCol]);
       }
 
-      // 1. First priority: extract real NL pattern from row (strictly rejecting line numbers like 14 or Linha 14)
       const realExtractedNl = extractRealNlFromRow(row, file.detectedNumeroCol || file.detectedPpCol);
       if (realExtractedNl) {
         docNumber = realExtractedNl;
       }
 
-      // 2. Direct check from mapped or detected columns if not already found and not a line number
       if (!docNumber && file.detectedNumeroCol && row[file.detectedNumeroCol]) {
         const valCandidate = String(row[file.detectedNumeroCol] || '').trim();
         if (isValidNL(valCandidate)) {
@@ -425,13 +576,21 @@ export function buildCompanyAuditSummary(
         }
       }
 
-      // Check specific keys
       for (const [key, value] of Object.entries(row)) {
-        const lk = key.toLowerCase().trim();
+        const lk = key
+          .toLowerCase()
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '')
+          .trim();
         const strVal = String(value || '').trim();
         if (!strVal) continue;
 
-        if (!obNumber && (lk.includes('ob') || lk.includes('ordem bancaria') || lk.includes('ordem bancária'))) {
+        if (
+          !obNumber &&
+          !lk.includes('observ') &&
+          !lk.includes('obedece') &&
+          (lk === 'ob' || lk === 'n ob' || lk === 'numero ob' || lk.includes('ordem bancaria'))
+        ) {
           obNumber = strVal;
         }
         if (!neNumber && (lk.includes('empenho') || lk === 'ne' || lk.includes('nota empenho'))) {
@@ -441,11 +600,8 @@ export function buildCompanyAuditSummary(
           if (
             lk === 'nl' ||
             lk.includes('numero nl') ||
-            lk.includes('número nl') ||
-            lk.includes('nº nl') ||
-            lk.includes('n° nl') ||
-            lk.includes('liquidacao') ||
-            lk.includes('liquidação')
+            lk.includes('n nl') ||
+            lk.includes('liquidacao')
           ) {
             if (isValidNL(strVal)) {
               docNumber = formatCleanNL(strVal);
@@ -470,14 +626,7 @@ export function buildCompanyAuditSummary(
       if (!dateVal && fileFallbackDate) {
         dateVal = fileFallbackDate;
       }
-      if (!situacao && file.detectedSituacaoCol && row[file.detectedSituacaoCol]) {
-        situacao = String(row[file.detectedSituacaoCol] || '').trim();
-      }
-      if (!obNumber && file.detectedObCol && row[file.detectedObCol]) {
-        obNumber = String(row[file.detectedObCol] || '').trim();
-      }
 
-      // Regex fallback across all cell values to discover any NL identifier
       if (!docNumber) {
         for (const [, value] of Object.entries(row)) {
           const strVal = String(value || '').trim();
@@ -492,7 +641,6 @@ export function buildCompanyAuditSummary(
         }
       }
 
-      // Fallback to generic document / numero / processo
       if (!docNumber) {
         for (const [key, value] of Object.entries(row)) {
           const lk = key.toLowerCase().trim();
@@ -509,153 +657,326 @@ export function buildCompanyAuditSummary(
         }
       }
 
-      // If docNumber is "Linha X" or small row number, strip it
       if (/^linha\s*\d+$/i.test(docNumber) || /^#?\d{1,4}$/.test(docNumber)) {
         docNumber = '';
       }
 
-      // De-duplicate rows across uploaded files so identical rows are not repeated and values not doubled
-      const rowKey = `${stage}_${docNumber || 'SN'}_${obNumber || ''}_${neNumber || ''}_${Math.round(val * 100)}`;
-      if (seenFileDocKeys.has(rowKey)) {
-        return;
-      }
-      seenFileDocKeys.add(rowKey);
+      // Chave canônica por PP (unidade de valor na Base de PPs) idêntica à do consolidateMetrics
+      const numDoc = cleanDocKey(ppNumber || docNumber);
+      const obDoc = cleanDocKey(obNumber);
+      const neDoc = cleanDocKey(neNumber);
+      const valCents = Math.round(val * 100);
 
-      const isAO = isSituacaoAO(situacao);
-      const enviadaInfo = isSituacaoEnviadaBanco(situacao);
-      const isPaidRecord = isPaidStatusCode(situacao);
-
-      // Verificação estrita para PPs Prontas: Situação AO e todas as colunas
-      isPPProntaAOValida({
-        situacaoRaw: situacao,
-        numeroRaw: docNumber,
-        obRaw: obNumber,
-        favorecidoRaw: rawFav,
-        notaEmpenhoRaw: neNumber,
-        valor: val,
-      });
-
-      let sourceLabel = 'Outros';
-      const sitUpper = (situacao || '').trim().toUpperCase();
-      let rowStatus = sitUpper || sourceLabel;
-      let effectiveSourceType: typeof stage | 'status_banco' | 'base_pps' = stage;
-
-      if (stage === 'base_pps' || stage === 'pp_prontas') {
-        sourceLabel = 'Base de PPs';
-        ppProntasValue += val;
-        ppProntasCount++;
-        if (isAO && !isPaidRecord) {
-          ppProntasAOValue += val;
-          ppProntasAOCount++;
-          rowStatus = 'AO - Associada Ordenadores';
-        } else if (enviadaInfo.isEnviada || isPaidRecord) {
-          enviadasBancoValue += val;
-          enviadasBancoCount++;
-          rowStatus = sitUpper && !enviadaInfo.label.toUpperCase().includes(sitUpper)
-            ? `${sitUpper} - ${enviadaInfo.label}`
-            : (enviadaInfo.label || sitUpper);
+      let txKey = '';
+      if (stage === 'obedece' || stage === 'nao_obedece') {
+        const nlDoc = cleanDocKey(docNumber);
+        const baseLiqKey = `LIQ_${stage}_${nlDoc || 'S_N'}${neDoc ? `_NE_${neDoc}` : ''}_${valCents}`;
+        const occ = (fileTxOccurrences.get(baseLiqKey) || 0) + 1;
+        fileTxOccurrences.set(baseLiqKey, occ);
+        txKey = occ > 1 ? `${baseLiqKey}_#${occ}` : baseLiqKey;
+      } else if (stage === 'base_pps' || stage === 'pp_prontas') {
+        if (numDoc) {
+          txKey = `PP_${numDoc}`;
+        } else if (obDoc) {
+          txKey = `OB_${obDoc}_${valCents}_${rowIndex}`;
         } else {
-          rowStatus = sitUpper || sourceLabel;
+          txKey = `TX_${stage}_${valCents}_${file.id}_${rowIndex}`;
         }
-        effectiveSourceType = 'base_pps';
-      } else if (stage === 'obedece') {
-        sourceLabel = 'Liquidado - Obedece';
-        if (!isPaidRecord) {
-          liqObedeceValue += val;
-          liqObedeceCount++;
-        }
-        effectiveSourceType = 'obedece';
-        if (isAO) {
-          rowStatus = 'AO - Associada Ordenadores';
-        } else if (enviadaInfo.isEnviada) {
-          rowStatus = sitUpper && !enviadaInfo.label.toUpperCase().includes(sitUpper)
-            ? `${sitUpper} - ${enviadaInfo.label}`
-            : enviadaInfo.label;
-        } else {
-          rowStatus = sitUpper || sourceLabel;
-        }
-      } else if (stage === 'nao_obedece') {
-        sourceLabel = 'Liquidado - Não Obedece';
-        if (!isPaidRecord) {
-          liqNaoObedeceValue += val;
-          liqNaoObedeceCount++;
-        }
-        effectiveSourceType = 'nao_obedece';
-        if (isAO) {
-          rowStatus = 'AO - Associada Ordenadores';
-        } else if (enviadaInfo.isEnviada) {
-          rowStatus = sitUpper && !enviadaInfo.label.toUpperCase().includes(sitUpper)
-            ? `${sitUpper} - ${enviadaInfo.label}`
-            : enviadaInfo.label;
-        } else {
-          rowStatus = sitUpper || sourceLabel;
-        }
-      } else if (stage === 'natureza_despesa') {
-        sourceLabel = 'Natureza da Despesa';
-        effectiveSourceType = 'natureza_despesa';
-        rowStatus = sitUpper || sourceLabel;
-      } else if (stage === 'publicacao') {
-        sourceLabel = 'Para Publicação';
-        effectiveSourceType = 'publicacao';
-        rowStatus = sitUpper || sourceLabel;
-      } else if (enviadaInfo.isEnviada || isPaidRecord) {
-        sourceLabel = 'Enviada a Banco';
-        enviadasBancoValue += val;
-        enviadasBancoCount++;
-        rowStatus = sitUpper && !enviadaInfo.label.toUpperCase().includes(sitUpper)
-          ? `${sitUpper} - ${enviadaInfo.label}`
-          : (enviadaInfo.label || sitUpper);
-        effectiveSourceType = 'status_banco';
+      } else if (numDoc) {
+        txKey = `DOC_${stage}_${numDoc}${neDoc ? `_NE_${neDoc}` : ''}${valCents > 0 ? `_${valCents}` : ''}`;
+      } else if (neDoc) {
+        txKey = `NE_${neDoc}_${valCents}`;
       } else {
-        // Itens "outros" não enviados ao banco e não pagos
-        outrosNaoBancoValue += val;
+        txKey = `TX_${stage}_${valCents}_${file.id}_${rowIndex}`;
       }
 
-      // Guarda situação oficial por OB / PP para impedir sobrescrita por metadados de OBs
-      if (sitUpper) {
-        const cleanOb = cleanDocKey(obNumber);
-        const cleanPp = cleanDocKey(ppNumber || docNumber);
-        if (cleanOb && !officialSituacaoByOb.has(cleanOb)) officialSituacaoByOb.set(cleanOb, sitUpper);
-        if (cleanPp && !officialSituacaoByPp.has(cleanPp)) officialSituacaoByPp.set(cleanPp, sitUpper);
+      const existing = fileTxMap.get(txKey);
+      if (existing) {
+        const newInfo = classifySituacaoSigef(situacao, 'PP');
+        const oldInfo = classifySituacaoSigef(existing.situacao, 'PP');
+        const isNewTerminal = contaComoPago(newInfo) || newInfo.isEncerrada || newInfo.isProblemaBanco;
+        const isOldTerminal = contaComoPago(oldInfo) || oldInfo.isEncerrada || oldInfo.isProblemaBanco;
+
+        if (isNewTerminal || !isOldTerminal || (situacao && situacao !== '-' && situacao !== '0')) {
+          existing.situacao = situacao || existing.situacao;
+        }
+        if (obNumber && !existing.obNumber) existing.obNumber = obNumber;
+        if (ppNumber && !existing.ppNumber) existing.ppNumber = ppNumber;
+        if (neNumber && !existing.neNumber) existing.neNumber = neNumber;
+        if (dateVal && !existing.dateVal) existing.dateVal = dateVal;
+        if (fonteRecurso && !existing.fonteRecurso) existing.fonteRecurso = fonteRecurso;
+        if (fileHasSituacaoValues) existing.fileHasSituacaoValues = true;
+        if (!matchRes.byName) existing.matchedByName = false;
+        if (matchRes.matchedCnpj14 && !existing.matchedCnpj) existing.matchedCnpj = matchRes.matchedCnpj14;
+      } else {
+        fileTxMap.set(txKey, {
+          id: `aud_${file.id}_${rowIndex}`,
+          stage,
+          fileName: file.fileName,
+          fileHasSituacaoValues,
+          rawFav,
+          docNumber,
+          ppNumber: ppNumber || (stage === 'base_pps' || stage === 'pp_prontas' ? docNumber : ''),
+          obNumber,
+          neNumber,
+          dateVal,
+          fonteRecurso,
+          situacao,
+          val,
+          matchedByName: matchRes.byName,
+          matchedCnpj: matchRes.matchedCnpj14,
+          rawData: row,
+        });
       }
-
-      // Cruzamento pela OB / PP (ou fornecedor+valor) na planilha de OBs apenas para anexar Fonte de Recursos
-      const obLookupKey = cleanDocKey(obNumber);
-      const ppLookupKey = cleanDocKey(ppNumber);
-      const docLookupKey = cleanDocKey(docNumber);
-      const valLookupKey = val > 0 ? String(Math.round(val * 100)) : '';
-      const matchedObFonte =
-        (obLookupKey && obFonteByOb.get(obLookupKey)) ||
-        (ppLookupKey && obFonteByPp.get(ppLookupKey)) ||
-        (docLookupKey && obFonteByPp.get(docLookupKey)) ||
-        (valLookupKey && obFonteBySupplierVal.get(valLookupKey)) ||
-        '';
-      const resolvedFonte =
-        (isValidFonteRecursoCode(matchedObFonte) ? extractFullFonteRecurso(matchedObFonte) || matchedObFonte : '') ||
-        (isValidFonteRecursoCode(fonteRecurso) ? extractFullFonteRecurso(fonteRecurso) || fonteRecurso.trim().toUpperCase() : '') ||
-        extractFullFonteRecurso(fonteRecurso) ||
-        '';
-
-      allRows.push({
-        id: `aud_${file.id}_${rowIndex}`,
-        sourceType: effectiveSourceType,
-        sourceLabel,
-        sourceFileName: file.fileName,
-        documentNumber: docNumber || ppNumber || obNumber || 'NL Pendente',
-        date: dateVal || undefined,
-        value: val,
-        status: rowStatus,
-        fonteRecurso: resolvedFonte,
-        pp: ppNumber || undefined,
-        ob: obNumber || undefined,
-        notaEmpenho: neNumber || undefined,
-        rawData: row,
-      });
     });
   });
 
-  // Total consolidado fiel à tabela principal: exclusivamente PPs Prontas (AO) + Liq. Obedece + Liq. Não Obedece + Outros (não enviados ao banco),
-  // excluindo natureza_despesa, publicacao e registros pagos (PPCB, CB, PAGA, PAGO).
+  // Consolidar linhas deduplicadas aplicando as regras unificadas de situacoesSigef.ts e nlQueueDedupe.ts
+  fileTxMap.forEach((tx) => {
+    const {
+      stage,
+      docNumber,
+      ppNumber,
+      obNumber,
+      neNumber,
+      fonteRecurso,
+      situacao,
+      val,
+      rawFav,
+      fileHasSituacaoValues,
+    } = tx;
+
+    const obLookupKey = cleanDocKey(obNumber);
+    const ppLookupKey = cleanDocKey(ppNumber);
+    const docLookupKey = cleanDocKey(docNumber);
+    const valLookupKey = val > 0 ? String(Math.round(val * 100)) : '';
+
+    // Enriquecimento de Fonte e Data a partir do relatório de OBs (nunca inventando data)
+    const matchedObFonte =
+      (ppLookupKey && obFonteByPp.get(ppLookupKey)) ||
+      (docLookupKey && obFonteByPp.get(docLookupKey)) ||
+      (obLookupKey && obFonteByOb.get(obLookupKey)) ||
+      (valLookupKey && obFonteBySupplierVal.get(valLookupKey)) ||
+      '';
+    const resolvedFonte =
+      (isValidFonteRecursoCode(matchedObFonte) ? extractFullFonteRecurso(matchedObFonte) || matchedObFonte : '') ||
+      (isValidFonteRecursoCode(fonteRecurso) ? extractFullFonteRecurso(fonteRecurso) || fonteRecurso.trim().toUpperCase() : '') ||
+      extractFullFonteRecurso(fonteRecurso) ||
+      '';
+
+    const enrichedDate =
+      tx.dateVal ||
+      (ppLookupKey && obDateByPp.get(ppLookupKey)) ||
+      (docLookupKey && obDateByPp.get(docLookupKey)) ||
+      (obLookupKey && obDateByOb.get(obLookupKey)) ||
+      '';
+
+    const sitInfo = classifySituacaoSigef(situacao, 'PP');
+    let sourceLabel = 'Outros';
+    let rowStatus = sitInfo.descricao || (situacao || '').trim().toUpperCase() || sourceLabel;
+    let effectiveSourceType: typeof stage | 'status_banco' | 'base_pps' = stage;
+    let isIncompleteAO = false;
+    let incompleteAOMissingFields: string[] | undefined;
+    let incompleteAOReason: string | undefined;
+    let rowWarnings: string[] | undefined;
+    let isStaleQueueNl = false;
+    let staleQueueLinkedPp: string | undefined;
+    let ppncIdadeDias: number | null | undefined;
+    let isPpncAntiga = false;
+    let isPpncSemData = false;
+
+    if (stage === 'base_pps' || stage === 'pp_prontas') {
+      sourceLabel = 'Base de PPs';
+      effectiveSourceType = 'base_pps';
+
+      const canonicalPpKey = ppLookupKey || docLookupKey;
+      if (canonicalPpKey) seenBasePpsPpKeys.add(canonicalPpKey);
+      if (obLookupKey) seenBasePpsObKeys.add(obLookupKey);
+
+      if (sitInfo.grupo === 'encerrada') {
+        encerradasCount++;
+        rowStatus = sitInfo.descricao;
+      } else if (sitInfo.grupo === 'problema_banco') {
+        problemaBancoCount++;
+        problemaBancoValue += val;
+        rowStatus = sitInfo.descricao;
+      } else if (sitInfo.grupo === 'desconhecida') {
+        const key = sitInfo.sigla || 'N/I';
+        const cur = unknownSituationsMap.get(key) || { sigla: key, count: 0, value: 0 };
+        cur.count++;
+        cur.value += val;
+        unknownSituationsMap.set(key, cur);
+        rowStatus = sitInfo.descricao;
+      } else if (sitInfo.grupo === 'a_pagar') {
+        aPagarSemObCount++;
+        aPagarSemObValue += val;
+        rowStatus = sitInfo.descricao;
+      } else if (sitInfo.grupo === 'pago_aguardando_pp') {
+        pagoAguardandoPpCount++;
+        pagoAguardandoPpValue += val;
+        if (contaComoPago(sitInfo)) {
+          enviadasBancoValue += val;
+          enviadasBancoCount++;
+        }
+        const ageDays = computeObAgeDays(enrichedDate, undefined, referenceDate);
+        if (ageDays === null) {
+          ppncIdadeDias = null;
+          isPpncSemData = true;
+          ppncSemDataCount++;
+          ppncSemDataValue += val;
+        } else {
+          ppncIdadeDias = ageDays;
+          if (ageDays > PPNC_ALERTA_DIAS) {
+            isPpncAntiga = true;
+            ppncAntigasCount++;
+            ppncAntigasValue += val;
+          }
+        }
+        rowStatus = sitInfo.descricao;
+      } else if (contaComoPago(sitInfo)) {
+        enviadasBancoValue += val;
+        enviadasBancoCount++;
+        rowStatus = sitInfo.descricao;
+      } else if (sitInfo.grupo === 'em_andamento' || !fileHasSituacaoValues) {
+        const ppEval = evaluatePPInProgress({
+          situacaoRaw: situacao || (!fileHasSituacaoValues ? 'AO' : ''),
+          numeroPP: ppNumber || docNumber,
+          ordemBancaria: obNumber,
+          favorecido: rawFav,
+          notaEmpenho: neNumber,
+          fonteRecurso: resolvedFonte,
+          valor: val,
+        });
+        if (ppEval.valid) {
+          ppProntasValue += val;
+          ppProntasCount++;
+          ppProntasAOValue += val;
+          ppProntasAOCount++;
+          rowStatus = sitInfo.descricao || 'Com OB associada a 2 ordenadores';
+          if (ppEval.warnings.length > 0) {
+            rowWarnings = ppEval.warnings;
+          }
+        } else {
+          isIncompleteAO = true;
+          incompleteAOMissingFields = ppEval.missingFields;
+          incompleteAOReason = ppEval.reason;
+          incompleteAOCount++;
+          incompleteAOValue += val;
+          rowStatus = ppEval.reason;
+        }
+      }
+    } else if (stage === 'obedece' || stage === 'nao_obedece') {
+      sourceLabel = stage === 'obedece' ? 'Liquidado - Obedece' : 'Liquidado - Não Obedece';
+      effectiveSourceType = stage;
+      const staleCheck = checkNlAlreadyConvertedToPp(docNumber, nlQueueIndex);
+      if (staleCheck) {
+        isStaleQueueNl = true;
+        staleQueueLinkedPp = staleCheck.ppNumber || staleCheck.obNumber;
+        staleQueueNlCount++;
+        staleQueueNlValue += val;
+        rowStatus = 'NL já com PP gerada (fila desatualizada)';
+        rowWarnings = [
+          staleQueueLinkedPp
+            ? `NL já convertida em ${staleQueueLinkedPp} (fila desatualizada)`
+            : 'NL já com PP gerada (fila desatualizada)',
+        ];
+      } else if (stage === 'obedece') {
+        liqObedeceValue += val;
+        liqObedeceCount++;
+        rowStatus = (situacao || '').trim() || sourceLabel;
+      } else {
+        liqNaoObedeceValue += val;
+        liqNaoObedeceCount++;
+        rowStatus = (situacao || '').trim() || sourceLabel;
+      }
+    } else if (stage === 'natureza_despesa') {
+      sourceLabel = 'Natureza da Despesa';
+      effectiveSourceType = 'natureza_despesa';
+      rowStatus = (situacao || '').trim() || sourceLabel;
+    } else if (stage === 'publicacao') {
+      sourceLabel = 'Para Publicação';
+      effectiveSourceType = 'publicacao';
+      rowStatus = (situacao || '').trim() || sourceLabel;
+    } else if (contaComoPago(sitInfo)) {
+      sourceLabel = 'Pago no Banco';
+      if (sitInfo.grupo === 'pago_aguardando_pp') {
+        pagoAguardandoPpCount++;
+        pagoAguardandoPpValue += val;
+      }
+      enviadasBancoValue += val;
+      enviadasBancoCount++;
+      rowStatus = sitInfo.descricao;
+      effectiveSourceType = 'status_banco';
+    } else {
+      outrosNaoBancoValue += val;
+    }
+
+    const sitSigla = sitInfo.sigla;
+    if (sitSigla) {
+      if (obLookupKey && !officialSituacaoByOb.has(obLookupKey)) officialSituacaoByOb.set(obLookupKey, sitSigla);
+      if ((ppLookupKey || docLookupKey) && !officialSituacaoByPp.has(ppLookupKey || docLookupKey)) {
+        officialSituacaoByPp.set(ppLookupKey || docLookupKey, sitSigla);
+      }
+    }
+
+    allRows.push({
+      id: tx.id,
+      sourceType: effectiveSourceType,
+      sourceLabel,
+      sourceFileName: tx.fileName,
+      documentNumber: docNumber || ppNumber || obNumber || 'Sem documento',
+      date: enrichedDate || undefined,
+      value: val,
+      status: rowStatus,
+      situacaoSigla: sitSigla || undefined,
+      situacaoDescricao: sitInfo.descricao || undefined,
+      situacaoGrupo: stage === 'base_pps' || stage === 'pp_prontas' ? sitInfo.grupo : undefined,
+      warnings: rowWarnings,
+      isStaleQueueNl: isStaleQueueNl || undefined,
+      staleQueueLinkedPp,
+      ppncIdadeDias: ppncIdadeDias !== undefined ? ppncIdadeDias : undefined,
+      isPpncAntiga: isPpncAntiga || undefined,
+      isPpncSemData: isPpncSemData || undefined,
+      fonteRecurso: resolvedFonte,
+      pp: ppNumber || undefined,
+      ob: obNumber || undefined,
+      notaEmpenho: neNumber || undefined,
+      isIncompleteAO: isIncompleteAO || undefined,
+      incompleteAOMissingFields,
+      incompleteAOReason,
+      matchedByName: tx.matchedByName || undefined,
+      matchedCnpj: tx.matchedCnpj ? formatCpfCnpj(tx.matchedCnpj) : undefined,
+      rawData: tx.rawData,
+    });
+  });
+
+  // Contabiliza PPs deste fornecedor que existiam APENAS em relatórios antigos da Base de PPs
+  let onlyInOlderBasePpsCount = 0;
+  let onlyInOlderBasePpsValue = 0;
+  if (basePpsSel.olderFiles.length > 0) {
+    const olderPpSeen = new Set<string>();
+    for (const oldFile of basePpsSel.olderFiles) {
+      const favCol = resolveEffectiveFavorecidoCol(oldFile);
+      const valCol = oldFile.detectedValorCol;
+      const ppCol = oldFile.detectedPpCol || oldFile.detectedNumeroCol;
+      for (const row of oldFile.rows || []) {
+        const rawFav = favCol ? row[favCol] : '';
+        const rawPp = ppCol ? String(row[ppCol] || '').trim() : '';
+        if (!rawPp || isTotalizadorRow(row, rawFav, rawPp)) continue;
+        const { cnpj: favCnpj } = parseFavorecidoField(rawFav);
+        const rawColCnpj = oldFile.detectedCnpjCol && row[oldFile.detectedCnpjCol] ? String(row[oldFile.detectedCnpjCol]).trim() : '';
+        const rowCnpj = favCnpj && favCnpj !== 'N/I' ? favCnpj : rawColCnpj || favCnpj;
+        if (!matchesSupplier(targetDoc, targetNormName, rowCnpj, rawFav)) continue;
+        const ppK = cleanDocKey(rawPp);
+        if (!ppK || seenBasePpsPpKeys.has(ppK) || olderPpSeen.has(ppK)) continue;
+        olderPpSeen.add(ppK);
+        onlyInOlderBasePpsCount++;
+        onlyInOlderBasePpsValue += valCol ? parseCurrencyValue(row[valCol]) : 0;
+      }
+    }
+  }
+
+  // Total em andamento idêntico à tabela principal: Em andamento (PPs) + Liquidado Obedece + Liquidado Não Obedece + Outros
   totalConsolidatedValue = ppProntasAOValue + liqObedeceValue + liqNaoObedeceValue + outrosNaoBancoValue;
 
   // 2. Scan Quebra de Ordem / Pagamentos Emitidos (if provided)
@@ -665,7 +986,7 @@ export function buildCompanyAuditSummary(
   if (quebraOrdemItems && quebraOrdemItems.length > 0) {
     quebraOrdemItems.forEach((qo, qoIdx) => {
       const { cnpj: qoCnpj } = parseFavorecidoField(qo.favorecido);
-      if (matchesSupplier(targetCnpjDigits, targetNormName, qo.cnpj || qoCnpj, qo.favorecido)) {
+      if (matchesSupplier(targetDoc, targetNormName, qo.cnpj || qoCnpj, qo.favorecido)) {
         quebraOrdemCount++;
         quebraOrdemValue += qo.valorOB;
 
@@ -681,68 +1002,60 @@ export function buildCompanyAuditSummary(
           sourceFileName: 'Relatório de Pagamentos Emitidos',
           documentNumber: doc,
           value: qo.valorOB,
-          status: 'AO - Quebra de Ordem',
+          status: getSituacaoSigefLabel('AO', 'PP').descricao,
+          situacaoSigla: 'AO',
+          situacaoDescricao: getSituacaoSigefLabel('AO', 'PP').descricao,
+          situacaoGrupo: 'em_andamento',
           fonteRecurso: extractFullFonteRecurso(qo.fonteRecurso) || qo.fonteRecurso || '',
+          pp: qo.pp || undefined,
+          ob: qo.ob || undefined,
           details: qo.liquidacaoCorrespondente
             ? `Liq. vinculada: ${formatBRL(qo.liquidacaoCorrespondente.valorLiquidacao)} (Diferença Impostos: ${formatBRL(qo.liquidacaoCorrespondente.diferencaImpostos)})`
-            : 'Com OB Associada dois Ordenadores',
+            : 'Com OB associada a dois ordenadores',
           rawData: qo.rawRow || {},
         });
       }
     });
   }
 
-  // 3. Scan Bank Status Records & OrdemBancariaItem from "OBs - sigef - Principal"
+  // 3. Scan OrdemBancariaItem from "OBs - sigef - Principal"
+  // Regra estrita: a situação real de cada PP vem SEMPRE da Base de PPs mais recente.
+  // Se a PP já está na Base de PPs, a OB já enriqueceu fonte e data acima e NÃO gera linha nem soma valor adicional.
+  // Se há Base de PPs carregada e a PP não foi encontrada nela, entra apenas como informativa (sem_vinculo),
+  // nunca usando a coluna "Situação" da planilha de OBs para decidir totais.
   let bancoRecordsCount = 0;
   let bancoConfirmedCount = 0;
   let bancoConfirmedValue = 0;
   let bancoPendingAOCount = 0;
   let bancoPendingAOValue = 0;
 
+  const basePpsStatusIndex = buildBasePpsStatusIndex(files);
   const seenBankDocKeys = new Set<string>();
 
   if (effectiveOBList && effectiveOBList.length > 0) {
     effectiveOBList.forEach((obItem, obIdx) => {
-      const match = matchesSupplier(
-        targetCnpjDigits,
+      const matchRes = matchSupplierDetailed(
+        targetDoc,
         targetNormName,
         obItem.favorecidoCnpj,
         obItem.favorecidoRaw || obItem.favorecidoName
       );
-      if (!match) return;
+      if (!matchRes.matched) return;
+      if (matchRes.matchedCnpj14) matchedCnpj14Set.add(matchRes.matchedCnpj14);
 
-      const dedupeKey = `${obItem.ob || ''}_${obItem.pp || ''}_${obItem.valor || 0}`;
-      if (seenBankDocKeys.has(dedupeKey)) return;
-      seenBankDocKeys.add(dedupeKey);
-
-      bancoRecordsCount++;
-
-      // Prioriza sempre a situação oficial registrada em Obedece / Não Obedece / Base de PPs; nunca permite sobrescrita pela planilha de OBs.
       const obK = cleanDocKey(obItem.ob);
       const ppK = cleanDocKey(obItem.pp);
-      const officialSit =
-        (obK && officialSituacaoByOb.get(obK)) ||
-        (ppK && officialSituacaoByPp.get(ppK)) ||
-        '';
-      const effectiveSit = officialSit || (obItem.situacao || '').trim().toUpperCase();
 
-      const isAO = isSituacaoAO(effectiveSit);
-      const isConfirmed =
-        isSituacaoConclusivaPagamento(effectiveSit) ||
-        ['CB', 'PPCB', 'CM', 'LI', 'LD', 'II', 'PAGA', 'PAGO'].includes(effectiveSit);
+      // Se a PP já consta na Base de PPs mais recente, o relatório de OB só complementa fonte/data (já aplicado acima)
+      if (ppK && seenBasePpsPpKeys.has(ppK)) return;
+      // Se não tem PP mas a OB já está representada na Base de PPs, evita duplicar o valor do lote
+      if (!ppK && obK && seenBasePpsObKeys.has(obK)) return;
 
-      if (isConfirmed) {
-        bancoConfirmedCount++;
-        bancoConfirmedValue += obItem.valor || 0;
-      } else if (isAO) {
-        bancoPendingAOCount++;
-        bancoPendingAOValue += obItem.valor || 0;
-      }
-
-      const siglaUpper = effectiveSit;
-      const traduzida = siglaUpper
-        ? (SITUACAO_SIGLAS[siglaUpper] || siglaUpper)
-        : 'Fonte de Recursos (OB)';
+      const dedupeKey = ppK
+        ? `PP_${ppK}`
+        : `${obK || obItem.ob || ''}_${Math.round((obItem.valor || 0) * 100)}_${obItem.dataIso || ''}`;
+      if (seenBankDocKeys.has(dedupeKey)) return;
+      seenBankDocKeys.add(dedupeKey);
 
       const docDisplay =
         [obItem.ob ? `OB: ${obItem.ob}` : '', obItem.pp ? `PP: ${obItem.pp}` : ''].filter(Boolean).join(' / ') ||
@@ -752,15 +1065,104 @@ export function buildCompanyAuditSummary(
         ? (extractFullFonteRecurso(obItem.fonteRecurso) || obItem.fonteRecurso.trim().toUpperCase())
         : (extractFullFonteRecurso(obItem.fonteRecurso) || '');
 
+      const obDateStr = obItem.dataReferencia || (obItem.dataIso ? formatDateCell(obItem.dataIso) : undefined);
+
+      // Quando existe Base de PPs carregada, qualquer OB cuja PP não está lá é "sem_vinculo" e NÃO altera totais.
+      if (basePpsStatusIndex.hasBasePps) {
+        bancoRecordsCount++;
+        allRows.push({
+          id: `aud_ob_${obItem.id || obIdx}`,
+          sourceType: 'status_banco',
+          sourceLabel: 'Ordem Bancária (Sem vínculo na Base de PPs)',
+          sourceFileName: 'OBs - sigef - Principal (Fonte de Recursos)',
+          documentNumber: docDisplay,
+          date: obDateStr,
+          value: obItem.valor || 0,
+          status: 'OB sem vínculo na Base de PPs',
+          warnings: ['PP não encontrada na Base de PPs mais recente (não somada nos totais)'],
+          fonteRecurso: validObFonte,
+          pp: obItem.pp || undefined,
+          ob: obItem.ob || undefined,
+          details: [
+            obItem.ob ? `OB: ${obItem.ob}` : '',
+            obItem.pp ? `PP: ${obItem.pp}` : '',
+            obItem.mesAnoLabel ? `Mês Ref: ${obItem.mesAnoLabel}` : '',
+          ].filter(Boolean).join(' • '),
+          rawData: { ...(obItem as any) },
+        });
+        return;
+      }
+
+      const officialSit =
+        (ppK && officialSituacaoByPp.get(ppK)) ||
+        (obK && officialSituacaoByOb.get(obK)) ||
+        '';
+      const effectiveSit = officialSit || (obItem.situacao || '').trim().toUpperCase();
+      const sitInfo = classifySituacaoSigef(effectiveSit, 'OB');
+
+      bancoRecordsCount++;
+      let obPpncIdadeDias: number | null | undefined;
+      let obIsPpncAntiga = false;
+      let obIsPpncSemData = false;
+
+      if (sitInfo.grupo === 'encerrada') {
+        encerradasCount++;
+      } else if (sitInfo.grupo === 'problema_banco') {
+        problemaBancoCount++;
+        problemaBancoValue += obItem.valor || 0;
+      } else if (sitInfo.grupo === 'pago_aguardando_pp') {
+        pagoAguardandoPpCount++;
+        pagoAguardandoPpValue += obItem.valor || 0;
+        if (contaComoPago(sitInfo)) {
+          bancoConfirmedCount++;
+          bancoConfirmedValue += obItem.valor || 0;
+        }
+        const ageDays = computeObAgeDays(obItem.dataReferencia, obItem.dataIso, referenceDate);
+        if (ageDays === null) {
+          obPpncIdadeDias = null;
+          obIsPpncSemData = true;
+          ppncSemDataCount++;
+          ppncSemDataValue += obItem.valor || 0;
+        } else {
+          obPpncIdadeDias = ageDays;
+          if (ageDays > PPNC_ALERTA_DIAS) {
+            obIsPpncAntiga = true;
+            ppncAntigasCount++;
+            ppncAntigasValue += obItem.valor || 0;
+          }
+        }
+      } else if (contaComoPago(sitInfo)) {
+        bancoConfirmedCount++;
+        bancoConfirmedValue += obItem.valor || 0;
+      } else if (sitInfo.grupo === 'em_andamento') {
+        bancoPendingAOCount++;
+        bancoPendingAOValue += obItem.valor || 0;
+      }
+
       allRows.push({
         id: `aud_ob_${obItem.id || obIdx}`,
         sourceType: 'status_banco',
-        sourceLabel: isAO ? 'Ordem Bancária (AO)' : isConfirmed ? 'Ordem Bancária (Paga)' : 'Ordem Bancária (Fonte)',
+        sourceLabel:
+          sitInfo.grupo === 'pago_aguardando_pp'
+            ? 'Ordem Bancária (Pago, PP aguardando confirmação)'
+            : contaComoPago(sitInfo)
+            ? 'Ordem Bancária (Paga)'
+            : sitInfo.grupo === 'em_andamento'
+            ? 'Ordem Bancária (Em andamento)'
+            : sitInfo.grupo === 'problema_banco'
+            ? 'Ordem Bancária (Rejeitada pelo banco)'
+            : 'Ordem Bancária',
         sourceFileName: 'OBs - sigef - Principal (Fonte de Recursos)',
         documentNumber: docDisplay,
-        date: obItem.dataReferencia || (obItem.dataIso ? formatDateCell(obItem.dataIso) : undefined),
+        date: obDateStr,
         value: obItem.valor || 0,
-        status: siglaUpper ? `${siglaUpper} - ${traduzida}` : 'OB - Fonte de Recursos',
+        status: sitInfo.descricao || 'Ordem bancária',
+        situacaoSigla: sitInfo.sigla || undefined,
+        situacaoDescricao: sitInfo.descricao || undefined,
+        situacaoGrupo: sitInfo.grupo,
+        ppncIdadeDias: obPpncIdadeDias !== undefined ? obPpncIdadeDias : undefined,
+        isPpncAntiga: obIsPpncAntiga || undefined,
+        isPpncSemData: obIsPpncSemData || undefined,
         fonteRecurso: validObFonte,
         pp: obItem.pp || undefined,
         ob: obItem.ob || undefined,
@@ -769,7 +1171,7 @@ export function buildCompanyAuditSummary(
           obItem.pp ? `PP: ${obItem.pp}` : '',
           obItem.mesAnoLabel ? `Mês Ref: ${obItem.mesAnoLabel}` : '',
         ].filter(Boolean).join(' • '),
-        rawData: { ...(obItem as any), situacao: siglaUpper },
+        rawData: { ...(obItem as any), situacao: sitInfo.sigla },
       });
     });
   }
@@ -778,23 +1180,32 @@ export function buildCompanyAuditSummary(
   if (bankRecords && bankRecords.length > 0) {
     bankRecords.forEach((rec, bIdx) => {
       const { cnpj: recCnpj } = parseFavorecidoField(rec.favorecido);
-      if (matchesSupplier(targetCnpjDigits, targetNormName, recCnpj, rec.favorecido)) {
-        const dedupeKey = `${rec.ob || ''}_${rec.pp || ''}_${rec.valor || 0}`;
+      if (matchesSupplier(targetDoc, targetNormName, recCnpj, rec.favorecido)) {
+        const ppK = cleanDocKey(rec.pp);
+        if (ppK && seenBasePpsPpKeys.has(ppK)) return;
+        const dedupeKey = ppK ? `PP_${ppK}` : `${rec.ob || ''}_${rec.pp || ''}_${rec.valor || 0}`;
         if (seenBankDocKeys.has(dedupeKey)) return;
         seenBankDocKeys.add(dedupeKey);
 
         bancoRecordsCount++;
-        const siglaUpper = (rec.sigla || '').trim().toUpperCase();
-        const traduzida = SITUACAO_SIGLAS[siglaUpper] || siglaUpper || 'Sem Situação';
-        const isAO = isSituacaoAO(siglaUpper);
-        const isConfirmed = ['CB', 'PPCB', 'CM', 'LI', 'LD', 'II', 'PAGA', 'PAGO'].includes(siglaUpper);
+        const sitInfo = classifySituacaoSigef(rec.sigla, 'PP');
 
-        if (isConfirmed) {
+        if (sitInfo.grupo === 'pago_aguardando_pp') {
+          pagoAguardandoPpCount++;
+          pagoAguardandoPpValue += rec.valor || 0;
+          if (contaComoPago(sitInfo)) {
+            bancoConfirmedCount++;
+            bancoConfirmedValue += rec.valor || 0;
+          }
+        } else if (contaComoPago(sitInfo)) {
           bancoConfirmedCount++;
           bancoConfirmedValue += rec.valor || 0;
-        } else if (isAO) {
+        } else if (sitInfo.grupo === 'em_andamento') {
           bancoPendingAOCount++;
           bancoPendingAOValue += rec.valor || 0;
+        } else if (sitInfo.grupo === 'problema_banco') {
+          problemaBancoCount++;
+          problemaBancoValue += rec.valor || 0;
         }
 
         const doc =
@@ -805,12 +1216,24 @@ export function buildCompanyAuditSummary(
         allRows.push({
           id: `aud_banco_${bIdx}`,
           sourceType: 'status_banco',
-          sourceLabel: isAO ? 'Status Banco (AO)' : isConfirmed ? 'Status Banco (Pago)' : 'Status Banco',
+          sourceLabel:
+            sitInfo.grupo === 'pago_aguardando_pp'
+              ? 'Status Banco (Pago, PP aguardando confirmação)'
+              : contaComoPago(sitInfo)
+              ? 'Status Banco (Pago)'
+              : sitInfo.grupo === 'em_andamento'
+              ? 'Status Banco (Em andamento)'
+              : 'Status Banco',
           sourceFileName: 'Base de Dados Bancária',
           documentNumber: doc,
           value: rec.valor || 0,
-          status: `${siglaUpper} - ${traduzida}`,
+          status: sitInfo.descricao,
+          situacaoSigla: sitInfo.sigla || undefined,
+          situacaoDescricao: sitInfo.descricao || undefined,
+          situacaoGrupo: sitInfo.grupo,
           fonteRecurso: extractFullFonteRecurso((rec as any).fonteRecurso) || '',
+          pp: rec.pp || undefined,
+          ob: rec.ob || undefined,
           details: rec.notaEmpenho ? `NE: ${rec.notaEmpenho}` : undefined,
           rawData: rec as any,
         });
@@ -819,9 +1242,17 @@ export function buildCompanyAuditSummary(
   }
 
   const resolvedCnpj =
-    supplier.cnpj && supplier.cnpj !== 'N/I' && supplier.cnpj !== '-'
+    targetDoc.formatted ||
+    (supplier.cnpj && supplier.cnpj !== 'N/I' && supplier.cnpj !== '-'
       ? supplier.cnpj
-      : resolveCnpj(supplier.name, undefined, supplier.cnpj);
+      : resolveCnpj(supplier.name, undefined, supplier.cnpj));
+
+  const matchedFiliais =
+    matchedCnpj14Set.size > 1
+      ? Array.from(matchedCnpj14Set)
+          .sort()
+          .map((d) => formatCpfCnpj(d))
+      : [];
 
   return {
     supplierName: supplier.name,
@@ -831,6 +1262,24 @@ export function buildCompanyAuditSummary(
     ppProntasCount,
     ppProntasAOValue,
     ppProntasAOCount,
+    aPagarSemObValue,
+    aPagarSemObCount,
+    problemaBancoValue,
+    problemaBancoCount,
+    pagoAguardandoPpValue,
+    pagoAguardandoPpCount,
+    ppncAntigasCount,
+    ppncAntigasValue,
+    ppncSemDataCount,
+    ppncSemDataValue,
+    encerradasCount,
+    onlyInOlderBasePpsCount,
+    onlyInOlderBasePpsValue,
+    staleQueueNlCount,
+    staleQueueNlValue,
+    unknownSituations: Array.from(unknownSituationsMap.values()).sort((a, b) => b.value - a.value),
+    incompleteAOCount,
+    incompleteAOValue,
     enviadasBancoValue,
     enviadasBancoCount,
     liqObedeceValue,
@@ -844,6 +1293,7 @@ export function buildCompanyAuditSummary(
     bancoPendingAOValue,
     quebraOrdemCount,
     quebraOrdemValue,
+    matchedFiliais,
     allRows,
   };
 }
@@ -871,6 +1321,10 @@ export interface CompanyPaymentsAuditBreakdown {
   totalPago: number;
   totalPendenteAO: number;
   totalLiquidado: number;
+  semDataCount: number;
+  semDataTotal: number;
+  pagoAguardandoPpCount: number;
+  pagoAguardandoPpTotal: number;
 }
 
 export type AuditPeriodMode = 'completo' | 'anual' | 'mensal';
@@ -970,6 +1424,21 @@ export function filterAuditSummaryByPeriod(
   let ppProntasCount = 0;
   let ppProntasAOValue = 0;
   let ppProntasAOCount = 0;
+  let aPagarSemObValue = 0;
+  let aPagarSemObCount = 0;
+  let problemaBancoValue = 0;
+  let problemaBancoCount = 0;
+  let pagoAguardandoPpValue = 0;
+  let pagoAguardandoPpCount = 0;
+  let ppncAntigasCount = 0;
+  let ppncAntigasValue = 0;
+  let ppncSemDataCount = 0;
+  let ppncSemDataValue = 0;
+  let encerradasCount = 0;
+  let staleQueueNlCount = 0;
+  let staleQueueNlValue = 0;
+  let incompleteAOCount = 0;
+  let incompleteAOValue = 0;
   let enviadasBancoValue = 0;
   let enviadasBancoCount = 0;
   let liqObedeceValue = 0;
@@ -987,28 +1456,60 @@ export function filterAuditSummaryByPeriod(
 
   filteredRows.forEach((row) => {
     const val = row.value || 0;
-    const statusStr = row.status || '';
-    const isAO = isSituacaoAO(statusStr) || statusStr.toUpperCase().includes('AO -');
-    const enviadaInfo = isSituacaoEnviadaBanco(statusStr);
-    const isPaid = isPaidStatusCode(statusStr);
+    const tipo = row.sourceType === 'status_banco' ? 'OB' : 'PP';
+    const grupo =
+      row.situacaoGrupo ||
+      classifySituacaoSigef(row.situacaoSigla || row.status || '', tipo).grupo;
+    const rowPaid = contaComoPago({ grupo });
 
     if (row.sourceType === 'base_pps' || row.sourceType === 'pp_prontas') {
-      ppProntasValue += val;
-      ppProntasCount++;
-      if (isAO && !isPaid) {
-        ppProntasAOValue += val;
-        ppProntasAOCount++;
-      } else if (enviadaInfo.isEnviada || isPaid) {
+      if (grupo === 'encerrada') {
+        encerradasCount++;
+      } else if (grupo === 'problema_banco') {
+        problemaBancoCount++;
+        problemaBancoValue += val;
+      } else if (grupo === 'a_pagar') {
+        aPagarSemObCount++;
+        aPagarSemObValue += val;
+      } else if (grupo === 'pago_aguardando_pp') {
+        pagoAguardandoPpCount++;
+        pagoAguardandoPpValue += val;
+        if (row.isPpncAntiga) {
+          ppncAntigasCount++;
+          ppncAntigasValue += val;
+        } else if (row.isPpncSemData) {
+          ppncSemDataCount++;
+          ppncSemDataValue += val;
+        }
+        if (rowPaid) {
+          enviadasBancoValue += val;
+          enviadasBancoCount++;
+        }
+      } else if (rowPaid) {
         enviadasBancoValue += val;
         enviadasBancoCount++;
+      } else if (row.isIncompleteAO) {
+        incompleteAOCount++;
+        incompleteAOValue += val;
+      } else if (grupo === 'em_andamento') {
+        ppProntasValue += val;
+        ppProntasCount++;
+        ppProntasAOValue += val;
+        ppProntasAOCount++;
       }
     } else if (row.sourceType === 'obedece') {
-      if (!isPaid) {
+      if (row.isStaleQueueNl) {
+        staleQueueNlCount++;
+        staleQueueNlValue += val;
+      } else {
         liqObedeceValue += val;
         liqObedeceCount++;
       }
     } else if (row.sourceType === 'nao_obedece') {
-      if (!isPaid) {
+      if (row.isStaleQueueNl) {
+        staleQueueNlCount++;
+        staleQueueNlValue += val;
+      } else {
         liqNaoObedeceValue += val;
         liqNaoObedeceCount++;
       }
@@ -1017,17 +1518,38 @@ export function filterAuditSummaryByPeriod(
       quebraOrdemValue += val;
     } else if (row.sourceType === 'status_banco') {
       bancoRecordsCount++;
-      if (isPaid || enviadaInfo.isEnviada) {
+      if (!row.situacaoGrupo && !row.situacaoSigla) {
+        // OB sem vínculo na Base de PPs — apenas informativa
+      } else if (grupo === 'encerrada') {
+        encerradasCount++;
+      } else if (grupo === 'problema_banco') {
+        problemaBancoCount++;
+        problemaBancoValue += val;
+      } else if (grupo === 'pago_aguardando_pp') {
+        pagoAguardandoPpCount++;
+        pagoAguardandoPpValue += val;
+        if (row.isPpncAntiga) {
+          ppncAntigasCount++;
+          ppncAntigasValue += val;
+        } else if (row.isPpncSemData) {
+          ppncSemDataCount++;
+          ppncSemDataValue += val;
+        }
+        if (rowPaid) {
+          bancoConfirmedCount++;
+          bancoConfirmedValue += val;
+        }
+      } else if (rowPaid) {
         bancoConfirmedCount++;
         bancoConfirmedValue += val;
-      } else if (isAO) {
+      } else if (grupo === 'em_andamento') {
         bancoPendingAOCount++;
         bancoPendingAOValue += val;
       }
     } else if (row.sourceType === 'natureza_despesa' || row.sourceType === 'publicacao') {
       // Excluded from consolidated financial value
     } else {
-      if (enviadaInfo.isEnviada || isPaid) {
+      if (rowPaid) {
         enviadasBancoValue += val;
         enviadasBancoCount++;
       } else {
@@ -1046,6 +1568,21 @@ export function filterAuditSummaryByPeriod(
     ppProntasCount,
     ppProntasAOValue,
     ppProntasAOCount,
+    aPagarSemObValue,
+    aPagarSemObCount,
+    problemaBancoValue,
+    problemaBancoCount,
+    pagoAguardandoPpValue,
+    pagoAguardandoPpCount,
+    ppncAntigasCount,
+    ppncAntigasValue,
+    ppncSemDataCount,
+    ppncSemDataValue,
+    encerradasCount,
+    staleQueueNlCount,
+    staleQueueNlValue,
+    incompleteAOCount,
+    incompleteAOValue,
     enviadasBancoValue,
     enviadasBancoCount,
     liqObedeceValue,
@@ -1064,14 +1601,18 @@ export function filterAuditSummaryByPeriod(
 }
 
 /**
- * Groups paid bank orders by month and separates confirmed payments from pending AO bank orders.
- * Deduplicates confirmedBankOrders by normalized OB number so records appearing in both
- * Base de PPs and OBs - sigef - Principal are never counted twice.
+ * Groups paid bank orders by month and separates confirmed payments from pending in-progress orders.
+ * Deduplicates by PP first (so one OB paying multiple PPs sums every PP without discarding values),
+ * falling back to OB only when no PP number is present.
  */
 export function computeMonthlyPaymentsBreakdown(summary: CompanyAuditSummary): CompanyPaymentsAuditBreakdown {
   const map = new Map<string, { mesAnoKey: string; mesAnoLabel: string; count: number; total: number }>();
   let totalPago = 0;
   let totalPendenteAO = 0;
+  let semDataCount = 0;
+  let semDataTotal = 0;
+  let pagoAguardandoPpCount = 0;
+  let pagoAguardandoPpTotal = 0;
 
   type OrderItem = {
     id: string;
@@ -1081,36 +1622,46 @@ export function computeMonthlyPaymentsBreakdown(summary: CompanyAuditSummary): C
     valor: number;
     situacao: string;
     fonteRecurso: string;
+    isPagoAguardandoPp?: boolean;
   };
 
-  const confirmedByObKey = new Map<string, OrderItem>();
+  const confirmedByKey = new Map<string, OrderItem>();
   const pendingAoByKey = new Map<string, OrderItem>();
 
   summary.allRows.forEach((r) => {
-    if (r.sourceType === 'natureza_despesa' || r.sourceType === 'publicacao') {
+    if (
+      r.sourceType === 'natureza_despesa' ||
+      r.sourceType === 'publicacao' ||
+      r.sourceType === 'obedece' ||
+      r.sourceType === 'nao_obedece' ||
+      r.isIncompleteAO ||
+      r.isStaleQueueNl
+    ) {
       return;
     }
 
-    const statusUpper = (r.status || '').toUpperCase().trim();
     const rawData = r.rawData || {};
+    const tipo = r.sourceType === 'status_banco' ? 'OB' : 'PP';
+    // OB sem vínculo na Base de PPs não entra nos totais de pago nem em andamento
+    if (r.sourceType === 'status_banco' && !r.situacaoGrupo && !r.situacaoSigla) {
+      return;
+    }
+    const sitInfo = r.situacaoGrupo
+      ? { grupo: r.situacaoGrupo, descricao: r.situacaoDescricao || r.status || '' }
+      : classifySituacaoSigef(r.situacaoSigla || rawData.situacao || r.status || '', tipo);
 
-    const isConfirmed =
-      /\b(CB|PPCB|LI|LD|CM)\b/.test(statusUpper) ||
-      statusUpper.includes('PAGA') ||
-      statusUpper.includes('PAGO') ||
-      statusUpper.includes('ENVIADA A BANCO') ||
-      isSituacaoConclusivaPagamento(r.status || '') ||
-      isSituacaoConclusivaPagamento(rawData.situacao || '');
+    if (
+      sitInfo.grupo === 'encerrada' ||
+      sitInfo.grupo === 'problema_banco' ||
+      sitInfo.grupo === 'desconhecida' ||
+      sitInfo.grupo === 'a_pagar'
+    ) {
+      return;
+    }
 
-    const isAO =
-      !isConfirmed &&
-      (isSituacaoAO(r.status || '') ||
-        isSituacaoAO(rawData.situacao || '') ||
-        /\bAO\b/.test(statusUpper) ||
-        r.sourceType === 'pagamentos_emitidos' ||
-        r.sourceType === 'base_pps');
+    const isConfirmed = contaComoPago(sitInfo);
+    const isInProgress = sitInfo.grupo === 'em_andamento';
 
-    // Extract clean OB and PP numbers
     let obNum = r.ob || rawData.ob || '';
     let ppNum = r.pp || rawData.pp || '';
     if (!obNum) {
@@ -1134,10 +1685,16 @@ export function computeMonthlyPaymentsBreakdown(summary: CompanyAuditSummary): C
       rawData.dataPagamento ||
       '-';
     const rowFonte = r.fonteRecurso || rawData.fonteRecurso || '';
+    const normPp = String(ppNum || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    const normOb = normalizeObKey(obNum || r.documentNumber);
 
     if (isConfirmed && r.value > 0) {
-      const normOb = normalizeObKey(obNum || r.documentNumber);
-      const dedupeKey = normOb || `NOOB_${String(ppNum || r.documentNumber || r.id).toUpperCase().replace(/[^A-Z0-9]/g, '')}_${Math.round(r.value * 100)}`;
+      // Chave primária = PP (uma OB pode pagar várias PPs). Só usa OB quando não houver PP.
+      const dedupeKey = normPp
+        ? `PP_${normPp}`
+        : normOb
+        ? `OB_${normOb}_${Math.round(r.value * 100)}`
+        : `DOC_${String(r.documentNumber || r.id).toUpperCase().replace(/[^A-Z0-9]/g, '')}_${Math.round(r.value * 100)}`;
 
       const candidate: OrderItem = {
         id: r.id,
@@ -1145,15 +1702,15 @@ export function computeMonthlyPaymentsBreakdown(summary: CompanyAuditSummary): C
         pp: ppNum || '-',
         data: rowDate,
         valor: r.value,
-        situacao: r.status || 'CB',
+        situacao: sitInfo.descricao || r.status || 'Confirmada banco',
         fonteRecurso: rowFonte,
+        isPagoAguardandoPp: sitInfo.grupo === 'pago_aguardando_pp',
       };
 
-      const existing = confirmedByObKey.get(dedupeKey);
+      const existing = confirmedByKey.get(dedupeKey);
       if (!existing) {
-        confirmedByObKey.set(dedupeKey, candidate);
+        confirmedByKey.set(dedupeKey, candidate);
       } else {
-        // Merge richest metadata (prefer valid full date and explicit fonte/PP without duplicating value)
         const existingHasFullDate = Boolean(parseDateToMonthInfo(existing.data).mesAnoKey);
         const candidateHasFullDate = Boolean(parseDateToMonthInfo(candidate.data).mesAnoKey);
         const mergedDate =
@@ -1168,20 +1725,19 @@ export function computeMonthlyPaymentsBreakdown(summary: CompanyAuditSummary): C
           existing.fonteRecurso && existing.fonteRecurso !== '-'
             ? existing.fonteRecurso
             : candidate.fonteRecurso;
-        confirmedByObKey.set(dedupeKey, {
+        confirmedByKey.set(dedupeKey, {
           ...existing,
           data: mergedDate,
           pp: mergedPp,
           fonteRecurso: mergedFonte,
+          isPagoAguardandoPp: existing.isPagoAguardandoPp ?? candidate.isPagoAguardandoPp,
         });
       }
-    } else if (isAO && r.value > 0) {
-      const normOb = normalizeObKey(obNum || r.documentNumber);
-      const normPp = String(ppNum || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
-      const pendingKey = normOb
-        ? `OB_${normOb}`
-        : normPp
-        ? `PP_${normPp}_${Math.round(r.value * 100)}`
+    } else if (isInProgress && r.value > 0) {
+      const pendingKey = normPp
+        ? `PP_${normPp}`
+        : normOb
+        ? `OB_${normOb}_${Math.round(r.value * 100)}`
         : r.id;
 
       if (!pendingAoByKey.has(pendingKey)) {
@@ -1191,21 +1747,29 @@ export function computeMonthlyPaymentsBreakdown(summary: CompanyAuditSummary): C
           pp: ppNum || (r.documentNumber.includes('PP') ? r.documentNumber : r.documentNumber),
           data: rowDate,
           valor: r.value,
-          situacao: r.status || 'AO - Associada a 2 Ordenadores',
+          situacao: sitInfo.descricao || r.status || 'Em andamento',
           fonteRecurso: rowFonte,
         });
       }
     }
   });
 
-  const confirmedBankOrders = Array.from(confirmedByObKey.values());
+  const confirmedBankOrders = Array.from(confirmedByKey.values());
   const pendingAoBankOrders = Array.from(pendingAoByKey.values());
 
   confirmedBankOrders.forEach((ob) => {
     totalPago += ob.valor;
+    if (ob.isPagoAguardandoPp) {
+      pagoAguardandoPpCount += 1;
+      pagoAguardandoPpTotal += ob.valor;
+    }
     const dInfo = parseDateToMonthInfo(ob.data);
+    if (!dInfo.mesAnoKey) {
+      semDataCount += 1;
+      semDataTotal += ob.valor;
+    }
     const key = dInfo.mesAnoKey || 'sem_data';
-    const label = dInfo.mesAnoLabel || 'Pagamentos sem data informada';
+    const label = dInfo.mesAnoLabel || 'Sem data';
 
     const existing = map.get(key) || {
       mesAnoKey: key,
@@ -1237,13 +1801,18 @@ export function computeMonthlyPaymentsBreakdown(summary: CompanyAuditSummary): C
     totalPago,
     totalPendenteAO,
     totalLiquidado,
+    semDataCount,
+    semDataTotal: Math.round(semDataTotal * 100) / 100,
+    pagoAguardandoPpCount,
+    pagoAguardandoPpTotal: Math.round(pagoAguardandoPpTotal * 100) / 100,
   };
 }
 
 /**
  * Exports complete company audit report to formatted Excel sheet with colors and merged headers
  */
-export function exportCompanyAuditToExcel(summary: CompanyAuditSummary) {
+export async function exportCompanyAuditToExcel(summary: CompanyAuditSummary) {
+  const XLSX = await loadXlsx();
   const { monthlyList, confirmedBankOrders, pendingAoBankOrders, totalPago, totalPendenteAO, totalLiquidado } =
     computeMonthlyPaymentsBreakdown(summary);
 
@@ -1402,10 +1971,11 @@ export function exportCompanyAuditToExcel(summary: CompanyAuditSummary) {
  * Generates an official, publication-ready PDF report for the Supplier statement
  * showing total liquidated, confirmed paid bank orders, pending AO orders, and monthly breakdown.
  */
-export function exportCompanyAuditToPdf(
+export async function exportCompanyAuditToPdf(
   summary: CompanyAuditSummary,
   periodSelection?: AuditPeriodSelection
 ) {
+  const { jsPDF, autoTable } = await loadJsPdf();
   const effectiveSummary = periodSelection
     ? filterAuditSummaryByPeriod(summary, periodSelection)
     : summary;
@@ -1573,7 +2143,7 @@ export function exportCompanyAuditToPdf(
     confirmedBody.push([
       { content: 'TOTAL PAGO NO BANCO:', colSpan: 4, styles: { halign: 'right', fontStyle: 'bold', fillColor: [236, 253, 245], textColor: [6, 95, 70] } },
       { content: formatBRL(totalPago), styles: { halign: 'right', fontStyle: 'bold', fillColor: [236, 253, 245], textColor: [6, 95, 70] } },
-      { content: `${confirmedBankOrders.length} OB(s)`, colSpan: 2, styles: { halign: 'center', fontStyle: 'bold', fillColor: [236, 253, 245], textColor: [6, 95, 70] } },
+      { content: confirmedBankOrders.length === 1 ? '1 OB' : `${confirmedBankOrders.length} OBs`, colSpan: 2, styles: { halign: 'center', fontStyle: 'bold', fillColor: [236, 253, 245], textColor: [6, 95, 70] } },
     ]);
   }
 
@@ -1634,7 +2204,7 @@ export function exportCompanyAuditToPdf(
     pendingBody.push([
       { content: 'TOTAL PENDENTE (AO):', colSpan: 4, styles: { halign: 'right', fontStyle: 'bold', fillColor: [254, 243, 199], textColor: [146, 64, 14] } },
       { content: formatBRL(totalPendenteAO), styles: { halign: 'right', fontStyle: 'bold', fillColor: [254, 243, 199], textColor: [146, 64, 14] } },
-      { content: `${pendingAoBankOrders.length} item(s)`, colSpan: 2, styles: { halign: 'center', fontStyle: 'bold', fillColor: [254, 243, 199], textColor: [146, 64, 14] } },
+      { content: pendingAoBankOrders.length === 1 ? '1 item' : `${pendingAoBankOrders.length} itens`, colSpan: 2, styles: { halign: 'center', fontStyle: 'bold', fillColor: [254, 243, 199], textColor: [146, 64, 14] } },
     ]);
   }
 
@@ -1678,7 +2248,7 @@ export function exportCompanyAuditToPdf(
 
   const monthlyTableBody: any[] = monthlyList.map((m) => [
     m.mesAnoLabel,
-    String(m.count) + ' pagto(s)',
+    m.count === 1 ? '1 pagamento' : `${m.count} pagamentos`,
     formatBRL(m.total),
     totalPago > 0 ? ((m.total / totalPago) * 100).toFixed(1).replace('.', ',') + '%' : '0%',
   ]);
@@ -1690,7 +2260,7 @@ export function exportCompanyAuditToPdf(
   } else {
     // Totalizer row with colSpan 2 so label never wraps
     monthlyTableBody.push([
-      { content: 'TOTAL GERAL PAGO NO BANCO:', colSpan: 2, styles: { halign: 'right', fontStyle: 'bold', fillColor: [236, 253, 245], textColor: [6, 95, 70] } },
+      { content: 'TOTAL GERAL PAGO NO PERÍODO:', colSpan: 2, styles: { halign: 'right', fontStyle: 'bold', fillColor: [236, 253, 245], textColor: [6, 95, 70] } },
       { content: formatBRL(totalPago), styles: { halign: 'right', fontStyle: 'bold', fillColor: [236, 253, 245], textColor: [6, 95, 70] } },
       { content: '100.0%', styles: { halign: 'center', fontStyle: 'bold', fillColor: [236, 253, 245], textColor: [6, 95, 70] } },
     ]);
@@ -1753,7 +2323,7 @@ export function exportCompanyAuditToPdf(
     liqTableBody.push([
       { content: 'TOTAL:', colSpan: 3, styles: { halign: 'right', fontStyle: 'bold', fillColor: [241, 245, 249], textColor: [15, 23, 42] } },
       { content: formatBRL(totalLiquidado), styles: { halign: 'right', fontStyle: 'bold', fillColor: [241, 245, 249], textColor: [15, 23, 42] } },
-      { content: `${liquidacoesRows.length} liquidação(ões)`, colSpan: 2, styles: { halign: 'center', fontStyle: 'bold', fillColor: [241, 245, 249], textColor: [15, 23, 42] } },
+      { content: liquidacoesRows.length === 1 ? '1 liquidação' : `${liquidacoesRows.length} liquidações`, colSpan: 2, styles: { halign: 'center', fontStyle: 'bold', fillColor: [241, 245, 249], textColor: [15, 23, 42] } },
     ]);
   }
 

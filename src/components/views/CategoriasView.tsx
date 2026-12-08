@@ -13,8 +13,9 @@ import {
   Layers,
   Building2,
   RotateCcw,
+  Sparkles,
 } from 'lucide-react';
-import { DashboardMetrics, CategoryDefinition, CategoryMetrics } from '../../types';
+import { DashboardMetrics, CategoryDefinition, FileData } from '../../types';
 import { formatBRL } from '../../utils/excelParser';
 import {
   getCategories,
@@ -24,25 +25,31 @@ import {
   saveMultipleSupplierOverrides,
   removeSupplierOverride,
   groupSuppliersByCategory,
+  resolveSupplierCategoryWithOrigin,
+  autoCategorizeSuppliersFromFiles,
   DEFAULT_CATEGORIES,
   COLOR_MAP,
   COLOR_OPTIONS,
   subscribeToCategories,
+  CATEGORY_SYNC_EVENT,
 } from '../../utils/categoryService';
 import { InfoHelpButton } from '../InfoHelpButton';
 
 interface CategoriasViewProps {
   metrics: DashboardMetrics;
+  files?: FileData[];
 }
 
-export const CategoriasView: React.FC<CategoriasViewProps> = ({ metrics }) => {
+export const CategoriasView: React.FC<CategoriasViewProps> = ({ metrics, files = [] }) => {
   const [categories, setCategoriesState] = useState<CategoryDefinition[]>(() => getCategories());
   const [overrides, setOverrides] = useState<Record<string, string>>(() => getSupplierOverrides());
+  const [syncTick, setSyncTick] = useState(0);
 
   useEffect(() => {
     const unsub = subscribeToCategories(() => {
       setCategoriesState(getCategories());
       setOverrides(getSupplierOverrides());
+      setSyncTick((t) => t + 1);
     });
     return () => unsub();
   }, []);
@@ -71,15 +78,66 @@ export const CategoriasView: React.FC<CategoriasViewProps> = ({ metrics }) => {
 
   const allSuppliers = metrics.consolidatedSuppliers || [];
   const grandTotal = metrics.grandTotalValue || 0;
+  const empenhoFilesCount = useMemo(
+    () => files.filter((f) => f.stage === 'natureza_despesa').length,
+    [files]
+  );
+
+  // Resolve categoria efetiva (Manual > Automática por Empenho Célula > Não Classificados) para cada fornecedor
+  const resolvedBySupplierKey = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        category: CategoryDefinition;
+        origin: 'manual' | 'automatica' | 'padrao';
+        reason?: string;
+        hasAutoSuggestion: boolean;
+        autoCategoryName?: string;
+      }
+    >();
+    const emptyOverrides: Record<string, string> = {};
+
+    for (const s of allSuppliers) {
+      const key = s.cnpj && s.cnpj !== 'N/I' ? s.cnpj : s.name;
+      const resolved = resolveSupplierCategoryWithOrigin(
+        s.name,
+        s.cnpj,
+        categories,
+        overrides,
+        s.naturezasDespesa
+      );
+      const autoOnly = resolveSupplierCategoryWithOrigin(
+        s.name,
+        s.cnpj,
+        categories,
+        emptyOverrides,
+        s.naturezasDespesa
+      );
+      map.set(key, {
+        ...resolved,
+        hasAutoSuggestion: autoOnly.origin === 'automatica' && autoOnly.category.id !== 'cat_outros',
+        autoCategoryName: autoOnly.origin === 'automatica' ? autoOnly.category.name : undefined,
+      });
+    }
+    return map;
+  }, [allSuppliers, categories, overrides, syncTick]);
 
   // Classified / Unclassified counters
-  const classifiedCount = useMemo(() => {
-    return allSuppliers.filter((s) => {
+  const { classifiedCount, autoClassifiedCount } = useMemo(() => {
+    let classified = 0;
+    let autoCount = 0;
+    for (const s of allSuppliers) {
       const key = s.cnpj && s.cnpj !== 'N/I' ? s.cnpj : s.name;
-      const catId = overrides[key];
-      return catId && catId !== 'cat_outros';
-    }).length;
-  }, [allSuppliers, overrides]);
+      const info = resolvedBySupplierKey.get(key);
+      if (info && info.category.id !== 'cat_outros') {
+        classified++;
+        if (info.origin === 'automatica') {
+          autoCount++;
+        }
+      }
+    }
+    return { classifiedCount: classified, autoClassifiedCount: autoCount };
+  }, [allSuppliers, resolvedBySupplierKey]);
 
   const unclassifiedCount = allSuppliers.length - classifiedCount;
 
@@ -87,17 +145,50 @@ export const CategoriasView: React.FC<CategoriasViewProps> = ({ metrics }) => {
   const categoryMetrics = useMemo(() => {
     if (!metrics.isProcessed || !metrics.consolidatedSuppliers) return [];
     return groupSuppliersByCategory(metrics.consolidatedSuppliers, categories, overrides);
-  }, [metrics, categories, overrides]);
+  }, [metrics, categories, overrides, syncTick]);
+
+  // Reclassificar automaticamente (prioridade por nome do fornecedor + apoio pelos empenhos importados)
+  const handleReclassifyFromEmpenhos = () => {
+    autoCategorizeSuppliersFromFiles(files, allSuppliers, { silent: false });
+    setSyncTick((t) => t + 1);
+    const emptyOverrides: Record<string, string> = {};
+    let totalAuto = 0;
+    for (const s of allSuppliers) {
+      const r = resolveSupplierCategoryWithOrigin(
+        s.name,
+        s.cnpj,
+        categories,
+        emptyOverrides,
+        s.naturezasDespesa
+      );
+      if (r.origin === 'automatica' && r.category.id !== 'cat_outros') {
+        totalAuto++;
+      }
+    }
+    setInfoAlert(
+      `Classificação automática atualizada: ${totalAuto} ${
+        totalAuto === 1 ? 'fornecedor classificado' : 'fornecedores classificados'
+      } pelo nome e apoio dos empenhos (alterações manuais foram preservadas).`
+    );
+    setTimeout(() => setInfoAlert(null), 5000);
+  };
 
   // Supplier category change
   const handleSupplierCategoryChange = (cnpj: string, name: string, newCategoryId: string) => {
     const key = cnpj && cnpj !== 'N/I' ? cnpj : name;
+    const info = resolvedBySupplierKey.get(key);
     let updated: Record<string, string>;
-    if (newCategoryId === 'cat_outros' || !newCategoryId) {
+    if ((newCategoryId === 'cat_outros' || !newCategoryId) && !info?.hasAutoSuggestion) {
       updated = removeSupplierOverride(key);
     } else {
-      updated = saveSupplierOverride(key, newCategoryId);
+      updated = saveSupplierOverride(key, newCategoryId || 'cat_outros');
     }
+    setOverrides(updated);
+  };
+
+  const handleRevertToAutomatic = (cnpj: string, name: string) => {
+    const key = cnpj && cnpj !== 'N/I' ? cnpj : name;
+    const updated = removeSupplierOverride(key);
     setOverrides(updated);
   };
 
@@ -110,9 +201,17 @@ export const CategoriasView: React.FC<CategoriasViewProps> = ({ metrics }) => {
       const current = getSupplierOverrides();
       const nextOverrides = { ...current };
       selectedSupplierKeys.forEach((key) => {
-        delete nextOverrides[key];
+        const info = resolvedBySupplierKey.get(key);
+        if (info?.hasAutoSuggestion) {
+          nextOverrides[key] = 'cat_outros';
+        } else {
+          delete nextOverrides[key];
+        }
       });
       localStorage.setItem('sigecon_supplier_category_overrides', JSON.stringify(nextOverrides));
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new Event(CATEGORY_SYNC_EVENT));
+      }
       updated = nextOverrides;
     } else {
       updated = saveMultipleSupplierOverrides(selectedSupplierKeys, bulkTargetCategory);
@@ -132,7 +231,8 @@ export const CategoriasView: React.FC<CategoriasViewProps> = ({ metrics }) => {
   const filteredSuppliers = useMemo(() => {
     return allSuppliers.filter((sup) => {
       const key = sup.cnpj && sup.cnpj !== 'N/I' ? sup.cnpj : sup.name;
-      const currentCatId = overrides[key] || 'cat_outros';
+      const resolved = resolvedBySupplierKey.get(key);
+      const currentCatId = resolved?.category.id || 'cat_outros';
 
       if (categoryFilter === 'unassigned') {
         if (currentCatId !== 'cat_outros') return false;
@@ -144,12 +244,14 @@ export const CategoriasView: React.FC<CategoriasViewProps> = ({ metrics }) => {
         const q = searchTerm.toLowerCase();
         const nameMatch = sup.name.toLowerCase().includes(q);
         const cnpjMatch = sup.cnpj.includes(q);
-        return nameMatch || cnpjMatch;
+        const natMatch = (sup.naturezasDespesa || []).some((n) => n.toLowerCase().includes(q));
+        const reasonMatch = (resolved?.reason || '').toLowerCase().includes(q);
+        return nameMatch || cnpjMatch || natMatch || reasonMatch;
       }
 
       return true;
     });
-  }, [allSuppliers, overrides, categoryFilter, searchTerm]);
+  }, [allSuppliers, resolvedBySupplierKey, categoryFilter, searchTerm]);
 
   const toggleSelectAllFiltered = () => {
     const keys = filteredSuppliers.map((s) => (s.cnpj && s.cnpj !== 'N/I' ? s.cnpj : s.name));
@@ -257,7 +359,7 @@ export const CategoriasView: React.FC<CategoriasViewProps> = ({ metrics }) => {
               variant="dark"
               content={
                 <p>
-                  Permite agrupar os credores importados por segmento de atuação (ex.: Serviços Médicos, Locação, Tecnologia, Medicamentos) com regras automáticas por palavras-chave ou categorização manual individual.
+                  Agrupa os credores por segmento de despesa do FES/SESAP. Os fornecedores são classificados automaticamente pelo nome (razão social), usando a planilha de empenhos ("Imprimir Nota Empenho Célula (2)") como complemento para nomes genéricos, preservando sempre qualquer ajuste manual feito nesta tela.
                 </p>
               }
             />
@@ -273,6 +375,12 @@ export const CategoriasView: React.FC<CategoriasViewProps> = ({ metrics }) => {
               <span className="text-[10px] uppercase font-bold text-emerald-400 block">Classificados</span>
               <span className="text-sm font-black text-emerald-300">{classifiedCount}</span>
             </div>
+            {autoClassifiedCount > 0 && (
+              <div className="px-3 py-1.5 bg-sky-950/60 rounded-xl text-center border border-sky-800/50">
+                <span className="text-[10px] uppercase font-bold text-sky-400 block">Automáticos</span>
+                <span className="text-sm font-black text-sky-300">{autoClassifiedCount}</span>
+              </div>
+            )}
             <div className="px-3 py-1.5 bg-amber-950/60 rounded-xl text-center border border-amber-800/50">
               <span className="text-[10px] uppercase font-bold text-amber-400 block">Pendentes</span>
               <span className="text-sm font-black text-amber-300">{unclassifiedCount}</span>
@@ -411,6 +519,22 @@ export const CategoriasView: React.FC<CategoriasViewProps> = ({ metrics }) => {
                         </option>
                       ))}
                     </select>
+
+                    <button
+                      type="button"
+                      onClick={handleReclassifyFromEmpenhos}
+                      title={
+                        empenhoFilesCount > 0
+                          ? `Reaplicar classificação automática por nome e ${empenhoFilesCount} ${
+                              empenhoFilesCount === 1 ? 'planilha de empenhos' : 'planilhas de empenhos'
+                            } (sem sobrescrever classificações manuais)`
+                          : 'Reaplicar classificação automática pelo nome do fornecedor (e empenhos, quando importados)'
+                      }
+                      className="px-3 py-1.5 bg-sky-50 hover:bg-sky-100 text-sky-800 border border-sky-200 rounded-xl text-xs font-bold transition cursor-pointer flex items-center gap-1.5 shrink-0"
+                    >
+                      <Sparkles className="w-3.5 h-3.5" />
+                      <span>Reclassificar Automaticamente</span>
+                    </button>
                   </div>
                 </div>
 
@@ -422,7 +546,9 @@ export const CategoriasView: React.FC<CategoriasViewProps> = ({ metrics }) => {
                         {selectedSupplierKeys.length}
                       </span>
                       <span className="text-xs font-extrabold text-emerald-950">
-                        fornecedor(es) selecionado(s)
+                        {selectedSupplierKeys.length === 1
+                          ? 'fornecedor selecionado'
+                          : 'fornecedores selecionados'}
                       </span>
                     </div>
 
@@ -496,10 +622,16 @@ export const CategoriasView: React.FC<CategoriasViewProps> = ({ metrics }) => {
                         filteredSuppliers.map((sup, idx) => {
                           const key = sup.cnpj && sup.cnpj !== 'N/I' ? sup.cnpj : sup.name;
                           const isSelected = selectedSupplierKeys.includes(key);
-                          const currentCatId = overrides[key] || 'cat_outros';
+                          const resolved = resolvedBySupplierKey.get(key);
+                          const currentCatId = resolved?.category.id || 'cat_outros';
                           const isUnclassified = currentCatId === 'cat_outros';
-                          const catObj = categories.find((c) => c.id === currentCatId) || categories.find((c) => c.id === 'cat_outros');
+                          const catObj =
+                            resolved?.category ||
+                            categories.find((c) => c.id === currentCatId) ||
+                            categories.find((c) => c.id === 'cat_outros');
                           const theme = COLOR_MAP[catObj?.color || 'slate'] || COLOR_MAP.slate;
+                          const origin = resolved?.origin || 'padrao';
+                          const reason = resolved?.reason;
 
                           return (
                             <tr
@@ -518,7 +650,7 @@ export const CategoriasView: React.FC<CategoriasViewProps> = ({ metrics }) => {
                                   className="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500 cursor-pointer"
                                 />
                               </td>
-                              <td className="py-2.5 px-3.5 font-sans font-extrabold text-slate-900 border-r border-slate-100 max-w-xs truncate">
+                              <td className="py-2.5 px-3.5 font-sans font-extrabold text-slate-900 border-r border-slate-100 max-w-xs">
                                 <div className="flex items-center gap-2">
                                   {!isUnclassified && (
                                     <span
@@ -528,6 +660,14 @@ export const CategoriasView: React.FC<CategoriasViewProps> = ({ metrics }) => {
                                   )}
                                   <span className="truncate">{sup.name}</span>
                                 </div>
+                                {sup.naturezasDespesa && sup.naturezasDespesa.length > 0 && (
+                                  <p
+                                    className="text-[10px] font-medium text-slate-400 truncate mt-0.5"
+                                    title={sup.naturezasDespesa.join(' | ')}
+                                  >
+                                    Empenho: {sup.naturezasDespesa[0]}
+                                  </p>
+                                )}
                               </td>
                               <td className="py-2.5 px-3.5 text-slate-500 border-r border-slate-100">
                                 {sup.cnpj || 'N/I'}
@@ -536,7 +676,7 @@ export const CategoriasView: React.FC<CategoriasViewProps> = ({ metrics }) => {
                                 {formatBRL(sup.totalValue)}
                               </td>
                               <td className="py-2.5 px-4 text-center font-sans">
-                                <div className="flex items-center justify-center">
+                                <div className="flex flex-col items-center justify-center gap-1">
                                   <select
                                     value={currentCatId}
                                     onChange={(e) =>
@@ -558,6 +698,31 @@ export const CategoriasView: React.FC<CategoriasViewProps> = ({ metrics }) => {
                                       </option>
                                     ))}
                                   </select>
+                                  <div className="flex items-center justify-center gap-2 text-[10px] font-semibold">
+                                    {origin === 'automatica' && (
+                                      <span
+                                        className="text-sky-700"
+                                        title={reason || 'Classificado automaticamente pela planilha de empenhos'}
+                                      >
+                                        Automática{reason ? ` · ${reason}` : ' · Empenho'}
+                                      </span>
+                                    )}
+                                    {origin === 'manual' && (
+                                      <>
+                                        <span className="text-slate-500">Manual</span>
+                                        {resolved?.hasAutoSuggestion && (
+                                          <button
+                                            type="button"
+                                            onClick={() => handleRevertToAutomatic(sup.cnpj, sup.name)}
+                                            className="text-sky-700 hover:text-sky-900 underline cursor-pointer"
+                                            title={`Voltar para classificação automática: ${resolved.autoCategoryName}`}
+                                          >
+                                            Usar automática
+                                          </button>
+                                        )}
+                                      </>
+                                    )}
+                                  </div>
                                 </div>
                               </td>
                             </tr>

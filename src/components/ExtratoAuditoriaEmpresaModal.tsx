@@ -1,22 +1,19 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import {
   X,
-  Building,
   Download,
-  FileText,
   Printer,
   Search,
-  Repeat,
   ChevronLeft,
   ChevronRight,
-  Calendar,
-  Target,
-  FolderOpen,
-  Layers,
+  ChevronDown,
+  ChevronUp,
   Code2,
   Edit3,
   Check,
-  Info,
+  RotateCcw,
+  Columns,
+  AlertTriangle,
 } from 'lucide-react';
 import { FileData, QuebraOrdemItem } from '../types';
 import { formatBRL, parseCurrencyValue } from '../utils/excelParser';
@@ -26,7 +23,6 @@ import {
   exportCompanyAuditToExcel,
   exportCompanyAuditToPdf,
   filterAuditSummaryByPeriod,
-  formatCleanNL,
   getAuditRowPeriodInfo,
   AuditPeriodMode,
   AuditPeriodSelection,
@@ -37,11 +33,11 @@ import { paraPublicarService } from '../utils/paraPublicarService';
 import { resolveCnpj } from '../utils/appKnowledgeDirectory';
 import { isAdmin } from '../utils/authService';
 import {
-  GRUPOS_GERENCIAIS,
-  ORIGENS_VALOR_OPCOES,
   MetasMensaisStore,
   getMetasStore,
   upsertManualMetaForSupplier,
+  clearManualMetaOverride,
+  buildSupplierMetaKey,
 } from '../utils/metasMensaisService';
 import {
   PaymentBasis,
@@ -52,9 +48,22 @@ import {
   groupDossierItems,
   exportDossierToExcel,
 } from '../utils/supplierDossierService';
+import { computeProportionalMetaStatus, ProportionalMetaStatus } from '../utils/metaCalculation';
+import {
+  getCategories,
+  saveSupplierOverride,
+  subscribeToCategories,
+} from '../utils/categoryService';
+import { formatCpfCnpj } from '../utils/documentNormalization';
+import { buildSourcesFreshnessSummary } from '../utils/sourceDateUtils';
+import {
+  PAGAMENTOS_FONTE_SITUACAO_OPTIONS,
+  PagamentosPorFonteSituacaoFiltro,
+} from '../utils/obPpStatus';
 
 interface ExtratoAuditoriaEmpresaModalProps {
   supplier: { name: string; cnpj: string } | null;
+  initialSituacaoFiltro?: PagamentosPorFonteSituacaoFiltro;
   onClose: () => void;
   files: FileData[];
   quebraOrdemItems?: QuebraOrdemItem[];
@@ -63,8 +72,62 @@ interface ExtratoAuditoriaEmpresaModalProps {
   isRecurring?: boolean;
 }
 
+type ModalTab = 'resumo' | 'documentos' | 'historico';
+type ObsFilterKey =
+  | 'all'
+  | 'sem_nl'
+  | 'por_nome'
+  | 'ao_incompleta'
+  | 'sem_ce'
+  | 'problema_banco'
+  | 'aguardando_pp'
+  | 'ppnc_antigas'
+  | 'stale_nl'
+  | 'sem_ne';
+
+function pluralize(count: number, singular: string, plural: string): string {
+  return count === 1 ? `1 ${singular}` : `${count} ${plural}`;
+}
+
+function getMetaStatusDotClass(status: ProportionalMetaStatus): string {
+  switch (status) {
+    case 'atingida':
+    case 'atingiu':
+      return 'bg-emerald-500';
+    case 'no_ritmo':
+      return 'bg-sky-500';
+    case 'atrasada':
+    case 'nao_atingiu':
+      return 'bg-amber-500';
+    default:
+      return 'bg-slate-300';
+  }
+}
+
+function getDocumentStatusDotClass(item: SupplierDossierItem): string {
+  if (item.isIncompleteAO) return 'bg-amber-500';
+  if (item.situacaoGrupo === 'pago') return 'bg-emerald-500';
+  if (item.situacaoGrupo === 'pago_aguardando_pp') {
+    return item.isPpncAntiga ? 'bg-amber-500' : 'bg-teal-500';
+  }
+  if (item.situacaoGrupo === 'problema_banco') return 'bg-rose-500';
+  if (item.situacaoGrupo === 'encerrada') return 'bg-slate-400';
+  if (item.situacaoGrupo === 'a_pagar') return 'bg-amber-400';
+  if (item.situacaoGrupo === 'em_andamento') return 'bg-sky-500';
+  if (item.situacaoGrupo === 'desconhecida') return 'bg-amber-500';
+  const st = (item.status || '').toUpperCase();
+  if (st.includes('NÃO OBEDECE') || st.includes('NAO OBEDECE')) {
+    return 'bg-amber-500';
+  }
+  if (st.includes('OBEDECE') || st.includes('LIQUID')) {
+    return 'bg-slate-500';
+  }
+  return 'bg-slate-400';
+}
+
 export const ExtratoAuditoriaEmpresaModal: React.FC<ExtratoAuditoriaEmpresaModalProps> = ({
   supplier,
+  initialSituacaoFiltro,
   onClose,
   files,
   quebraOrdemItems,
@@ -72,37 +135,47 @@ export const ExtratoAuditoriaEmpresaModal: React.FC<ExtratoAuditoriaEmpresaModal
   ordensBancariasList,
   isRecurring,
 }) => {
-  const [activeModalTab, setActiveModalTab] = useState<'extrato' | 'historico' | 'ficha'>('extrato');
-  const [activeFilterStage, setActiveFilterStage] = useState<string>('all');
-  const [searchTerm, setSearchTerm] = useState('');
+  const userIsAdmin = isAdmin();
+  const [activeTab, setActiveTab] = useState<ModalTab>('resumo');
+  const [sourceSituacaoFiltro, setSourceSituacaoFiltro] = useState<PagamentosPorFonteSituacaoFiltro | undefined>(
+    initialSituacaoFiltro
+  );
   const [periodMode, setPeriodMode] = useState<AuditPeriodMode>('completo');
   const [selectedYear, setSelectedYear] = useState<string>(String(new Date().getFullYear()));
   const [selectedMonth, setSelectedMonth] = useState<string>('');
-  const [currentPage, setCurrentPage] = useState(1);
-  const [pageSize] = useState(50);
+  const [obsExpanded, setObsExpanded] = useState(false);
   const [, setPublicarTick] = useState(0);
+  const [categoriesTick, setCategoriesTick] = useState(0);
 
-  // Estados — Aba "Histórico 6 meses e meta"
-  const userIsAdmin = isAdmin();
+  // Filtros — Aba Documentos
+  const [docSearch, setDocSearch] = useState('');
+  const [docFilterStatus, setDocFilterStatus] = useState<string>('all');
+  const [docFilterComp, setDocFilterComp] = useState<string>('all');
+  const [docFilterProc, setDocFilterProc] = useState<string>('all');
+  const [docFilterCe, setDocFilterCe] = useState<string>('all');
+  const [docObsFilter, setDocObsFilter] = useState<ObsFilterKey>('all');
+  const [docGroupBy, setDocGroupBy] = useState<'none' | 'ce' | 'processo' | 'ob'>('none');
+  const [showEncerradas, setShowEncerradas] = useState(false);
+  const [showMoreCols, setShowMoreCols] = useState(false);
+  const [docPage, setDocPage] = useState(1);
+  const pageSize = 50;
+  const [rawInspectionItem, setRawInspectionItem] = useState<SupplierDossierItem | null>(null);
+
+  // Estados — Aba Histórico e meta
   const [metasStore, setMetasStore] = useState<MetasMensaisStore>(() => getMetasStore());
   const [historyPaymentBasis, setHistoryPaymentBasis] = useState<PaymentBasis>('pago_confirmado');
   const [historyDateBasis, setHistoryDateBasis] = useState<DateBasis>('pagamento');
-  const [isEditingMetaInline, setIsEditingMetaInline] = useState(false);
+  const [countZeroMonths, setCountZeroMonths] = useState<boolean>(true);
+  const [isEditingMeta, setIsEditingMeta] = useState(false);
   const [editMetaVal, setEditMetaVal] = useState('');
   const [editMetaSemMeta, setEditMetaSemMeta] = useState(false);
-  const [editMetaGrupo, setEditMetaGrupo] = useState<string>(GRUPOS_GERENCIAIS[0]);
-  const [editMetaOrigem, setEditMetaOrigem] = useState<string>('Média gerencial (editada)');
+  const [editCategoryId, setEditCategoryId] = useState<string>('');
 
-  // Estados — Aba "Ficha completa"
-  const [dossierSearch, setDossierSearch] = useState('');
-  const [dossierFilterComp, setDossierFilterComp] = useState<string>('all');
-  const [dossierFilterProc, setDossierFilterProc] = useState<string>('all');
-  const [dossierFilterCe, setDossierFilterCe] = useState<string>('all');
-  const [dossierFilterStatus, setDossierFilterStatus] = useState<string>('all');
-  const [dossierGroupBy, setDossierGroupBy] = useState<'none' | 'ce' | 'processo'>('none');
-  const [rawInspectionItem, setRawInspectionItem] = useState<SupplierDossierItem | null>(null);
+  useEffect(() => {
+    setSourceSituacaoFiltro(initialSituacaoFiltro);
+  }, [initialSituacaoFiltro, supplier]);
 
-  // Prevent background scrolling when modal is open
+  // Impede rolagem do fundo enquanto o modal está aberto
   useEffect(() => {
     const originalOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
@@ -111,20 +184,24 @@ export const ExtratoAuditoriaEmpresaModal: React.FC<ExtratoAuditoriaEmpresaModal
     };
   }, []);
 
-  // Subscribe to changes in paraPublicarService & metasMensais
+  // Assina atualizações externas (Para Publicar, Metas e Categorias)
   useEffect(() => {
-    const unsub = paraPublicarService.subscribe(() => {
+    const unsubPub = paraPublicarService.subscribe(() => {
       setPublicarTick((t) => t + 1);
+    });
+    const unsubCat = subscribeToCategories(() => {
+      setCategoriesTick((t) => t + 1);
     });
     const onMetasChange = () => setMetasStore(getMetasStore());
     window.addEventListener('finance_metas_mensais_changed', onMetasChange);
     return () => {
-      unsub();
+      unsubPub();
+      unsubCat();
       window.removeEventListener('finance_metas_mensais_changed', onMetasChange);
     };
   }, []);
 
-  // Close on Escape key (first close raw data drawer if open)
+  // Fecha com tecla Escape
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -139,161 +216,24 @@ export const ExtratoAuditoriaEmpresaModal: React.FC<ExtratoAuditoriaEmpresaModal
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [onClose, rawInspectionItem]);
 
-  // Compute the full audit summary
+  const categories = useMemo(() => {
+    void categoriesTick;
+    return getCategories();
+  }, [categoriesTick]);
+
+  // Resumo completo de auditoria (mesma regra AO compartilhada com o painel principal)
   const baseSummary = useMemo(() => {
     if (!supplier) return null;
-    return buildCompanyAuditSummary(supplier, files, quebraOrdemItems, bankRecords, ordensBancariasList);
+    return buildCompanyAuditSummary(
+      supplier,
+      files,
+      quebraOrdemItems,
+      bankRecords,
+      ordensBancariasList
+    );
   }, [supplier, files, quebraOrdemItems, bankRecords, ordensBancariasList]);
 
-  // Discover available years and months from rows
-  const { availableYears, availableMonths } = useMemo(() => {
-    if (!baseSummary) {
-      return { availableYears: [] as string[], availableMonths: [] as Array<{ key: string; label: string }> };
-    }
-    const yearSet = new Set<string>();
-    const monthMap = new Map<string, string>();
-    baseSummary.allRows.forEach((row) => {
-      const info = getAuditRowPeriodInfo(row);
-      if (info.year) yearSet.add(info.year);
-      if (info.mesAnoKey) {
-        monthMap.set(info.mesAnoKey, info.mesAnoLabel || info.mesAnoKey);
-      }
-    });
-    const years = Array.from(yearSet).sort((a, b) => b.localeCompare(a));
-    if (years.length === 0) years.push(String(new Date().getFullYear()));
-    const months = Array.from(monthMap.entries())
-      .map(([key, label]) => ({ key, label }))
-      .sort((a, b) => b.key.localeCompare(a.key));
-    return { availableYears: years, availableMonths: months };
-  }, [baseSummary]);
-
-  // Keep selectedYear and selectedMonth aligned with available options
-  useEffect(() => {
-    if (availableYears.length > 0 && !availableYears.includes(selectedYear)) {
-      setSelectedYear(availableYears[0]);
-    }
-  }, [availableYears, selectedYear]);
-
-  useEffect(() => {
-    if (availableMonths.length > 0 && (!selectedMonth || !availableMonths.some((m) => m.key === selectedMonth))) {
-      setSelectedMonth(availableMonths[0].key);
-    }
-  }, [availableMonths, selectedMonth]);
-
-  // Active period selection object
-  const activePeriodSelection: AuditPeriodSelection = useMemo(() => {
-    if (periodMode === 'anual') {
-      return {
-        mode: 'anual',
-        year: selectedYear,
-        label: `Total Anual (${selectedYear})`,
-      };
-    }
-    if (periodMode === 'mensal') {
-      const mObj = availableMonths.find((m) => m.key === selectedMonth);
-      return {
-        mode: 'mensal',
-        month: selectedMonth,
-        label: mObj ? `Mensal — ${mObj.label}` : 'Mensal',
-      };
-    }
-    return {
-      mode: 'completo',
-      label: 'Completo (Todos os Registros)',
-    };
-  }, [periodMode, selectedYear, selectedMonth, availableMonths]);
-
-  // Recalculated summary for the chosen period
-  const summary = useMemo(() => {
-    if (!baseSummary) return null;
-    return filterAuditSummaryByPeriod(baseSummary, activePeriodSelection);
-  }, [baseSummary, activePeriodSelection]);
-
-  // Deduplicated bank payment totals for the chosen period
-  const paymentsBreakdown = useMemo(() => {
-    if (!summary) return null;
-    return computeMonthlyPaymentsBreakdown(summary);
-  }, [summary]);
-
-  // Active consolidated count (matches Valor Total card)
-  const consolidatedActiveCount = useMemo(() => {
-    if (!summary) return 0;
-    return (summary.ppProntasAOCount || 0) + (summary.liqObedeceCount || 0) + (summary.liqNaoObedeceCount || 0);
-  }, [summary]);
-
-  // Filter rows by stage & search term
-  const filteredRows = useMemo(() => {
-    if (!summary) return [];
-
-    return summary.allRows.filter((r) => {
-      if (activeFilterStage === 'ordens_bancarias') {
-        const isOB =
-          r.sourceType === 'status_banco' ||
-          r.sourceType === 'pagamentos_emitidos' ||
-          r.sourceType === 'ordem_bancaria' ||
-          (r.status && (r.status.includes('PPCB') || r.status.includes('PAGA') || r.status.includes('PAGO') || r.status.includes('CB')));
-        if (!isOB) return false;
-      } else if (activeFilterStage !== 'all' && r.sourceType !== activeFilterStage) {
-        return false;
-      }
-
-      const q = searchTerm.toLowerCase().trim();
-      if (!q) return true;
-
-      const matchesDoc = (r.documentNumber || '').toLowerCase().includes(q);
-      const matchesPp = (r.pp || '').toLowerCase().includes(q);
-      const matchesOb = (r.ob || '').toLowerCase().includes(q);
-      const matchesFile = (r.sourceFileName || '').toLowerCase().includes(q);
-      const matchesStatus = (r.status || '').toLowerCase().includes(q);
-      const matchesFonte = (r.fonteRecurso || '').toLowerCase().includes(q);
-      const matchesDate = (r.date || '').toLowerCase().includes(q);
-      const matchesDetails = (r.details || '').toLowerCase().includes(q);
-
-      return (
-        matchesDoc ||
-        matchesPp ||
-        matchesOb ||
-        matchesFile ||
-        matchesStatus ||
-        matchesFonte ||
-        matchesDate ||
-        matchesDetails
-      );
-    });
-  }, [summary, activeFilterStage, searchTerm]);
-
-  const filteredSubtotal = useMemo(() => {
-    return filteredRows.reduce((acc, r) => acc + (r.value || 0), 0);
-  }, [filteredRows]);
-
-  // Reset page when filter or period changes
-  useEffect(() => {
-    setCurrentPage(1);
-  }, [activeFilterStage, searchTerm, periodMode, selectedYear, selectedMonth, pageSize]);
-
-  // Paginated rows
-  const totalPages = pageSize === 0 ? 1 : Math.ceil(filteredRows.length / pageSize) || 1;
-  const paginatedRows = useMemo(() => {
-    if (pageSize === 0) return filteredRows;
-    const start = (currentPage - 1) * pageSize;
-    return filteredRows.slice(start, start + pageSize);
-  }, [filteredRows, currentPage, pageSize]);
-
-  // Histórico 6 meses e meta para este fornecedor
-  const sixMonthHistory = useMemo(() => {
-    if (!supplier) return null;
-    return buildSupplierSixMonthHistory({
-      supplierName: supplier.name,
-      supplierCnpj: supplier.cnpj,
-      files,
-      ordensBancariasList,
-      paymentBasis: historyPaymentBasis,
-      dateBasis: historyDateBasis,
-      metasStore,
-    });
-  }, [supplier, files, ordensBancariasList, historyPaymentBasis, historyDateBasis, metasStore]);
-
-  // Ficha completa (dossiê unificado) para este fornecedor
+  // Documentos consolidados do fornecedor
   const dossier = useMemo(() => {
     if (!supplier) return null;
     return buildSupplierCompleteDossier({
@@ -305,79 +245,275 @@ export const ExtratoAuditoriaEmpresaModal: React.FC<ExtratoAuditoriaEmpresaModal
     });
   }, [supplier, files, ordensBancariasList, metasStore]);
 
-  const dossierFilterOptions = useMemo(() => {
-    if (!dossier) {
+  // Histórico de 6 meses e meta mensal
+  const sixMonthHistory = useMemo(() => {
+    void categoriesTick;
+    if (!supplier) return null;
+    return buildSupplierSixMonthHistory({
+      supplierName: supplier.name,
+      supplierCnpj: supplier.cnpj,
+      files,
+      ordensBancariasList,
+      paymentBasis: historyPaymentBasis,
+      dateBasis: historyDateBasis,
+      metasStore,
+      countZeroMonths,
+    });
+  }, [
+    supplier,
+    files,
+    ordensBancariasList,
+    historyPaymentBasis,
+    historyDateBasis,
+    metasStore,
+    countZeroMonths,
+    categoriesTick,
+  ]);
+
+  // Anos e meses disponíveis considerando auditoria e documentos
+  const { availableYears, availableMonths } = useMemo(() => {
+    const yearSet = new Set<string>();
+    const monthMap = new Map<string, string>();
+    const monthNames = [
+      'Jan',
+      'Fev',
+      'Mar',
+      'Abr',
+      'Mai',
+      'Jun',
+      'Jul',
+      'Ago',
+      'Set',
+      'Out',
+      'Nov',
+      'Dez',
+    ];
+
+    if (baseSummary) {
+      baseSummary.allRows.forEach((row) => {
+        const info = getAuditRowPeriodInfo(row);
+        if (info.year) yearSet.add(info.year);
+        if (info.mesAnoKey) {
+          monthMap.set(info.mesAnoKey, info.mesAnoLabel || info.mesAnoKey);
+        }
+      });
+    }
+    if (dossier) {
+      dossier.items.forEach((it) => {
+        if (it.periodYear) yearSet.add(it.periodYear);
+        if (it.periodMonthKey && /^\d{4}-\d{2}$/.test(it.periodMonthKey)) {
+          if (!monthMap.has(it.periodMonthKey)) {
+            const [y, m] = it.periodMonthKey.split('-');
+            const mIdx = Number(m) - 1;
+            const label =
+              mIdx >= 0 && mIdx < 12 ? `${monthNames[mIdx]}/${y}` : it.periodMonthKey;
+            monthMap.set(it.periodMonthKey, label);
+          }
+        }
+      });
+    }
+
+    const years = Array.from(yearSet).sort((a, b) => b.localeCompare(a));
+    if (years.length === 0) years.push(String(new Date().getFullYear()));
+    const months = Array.from(monthMap.entries())
+      .map(([key, label]) => ({ key, label }))
+      .sort((a, b) => b.key.localeCompare(a.key));
+    return { availableYears: years, availableMonths: months };
+  }, [baseSummary, dossier]);
+
+  useEffect(() => {
+    if (availableYears.length > 0 && !availableYears.includes(selectedYear)) {
+      setSelectedYear(availableYears[0]);
+    }
+  }, [availableYears, selectedYear]);
+
+  useEffect(() => {
+    if (
+      availableMonths.length > 0 &&
+      (!selectedMonth || !availableMonths.some((m) => m.key === selectedMonth))
+    ) {
+      setSelectedMonth(availableMonths[0].key);
+    }
+  }, [availableMonths, selectedMonth]);
+
+  // Seleção de período ativa
+  const activePeriodSelection: AuditPeriodSelection = useMemo(() => {
+    if (periodMode === 'anual') {
       return {
-        competencias: [] as string[],
-        processos: [] as string[],
-        ces: [] as string[],
-        statuses: [] as string[],
+        mode: 'anual',
+        year: selectedYear,
+        label: `Total anual (${selectedYear})`,
       };
     }
+    if (periodMode === 'mensal') {
+      const mObj = availableMonths.find((m) => m.key === selectedMonth);
+      return {
+        mode: 'mensal',
+        month: selectedMonth,
+        label: mObj ? mObj.label : 'Mensal',
+      };
+    }
+    return {
+      mode: 'completo',
+      label: 'Completo',
+    };
+  }, [periodMode, selectedYear, selectedMonth, availableMonths]);
+
+  // Resumo filtrado pelo período
+  const summary = useMemo(() => {
+    if (!baseSummary) return null;
+    return filterAuditSummaryByPeriod(baseSummary, activePeriodSelection);
+  }, [baseSummary, activePeriodSelection]);
+
+  // Pagamentos confirmados no período
+  const paymentsBreakdown = useMemo(() => {
+    if (!summary) return null;
+    return computeMonthlyPaymentsBreakdown(summary);
+  }, [summary]);
+
+  const sourcesFreshness = useMemo(() => buildSourcesFreshnessSummary(files), [files]);
+
+  // Itens da aba Documentos filtrados pelo período selecionado
+  const periodDossierItems = useMemo(() => {
+    if (!dossier) return [];
+    if (periodMode === 'completo') return dossier.items;
+    return dossier.items.filter((it) => {
+      if (periodMode === 'anual') {
+        return it.periodYear === selectedYear;
+      }
+      if (periodMode === 'mensal') {
+        return it.periodMonthKey === selectedMonth;
+      }
+      return true;
+    });
+  }, [dossier, periodMode, selectedYear, selectedMonth]);
+
+  const encerradasCount = useMemo(
+    () => periodDossierItems.filter((it) => it.isEncerrada || it.situacaoGrupo === 'encerrada').length,
+    [periodDossierItems]
+  );
+
+  const visiblePeriodDossierItems = useMemo(
+    () =>
+      showEncerradas
+        ? periodDossierItems
+        : periodDossierItems.filter((it) => !it.isEncerrada && it.situacaoGrupo !== 'encerrada'),
+    [periodDossierItems, showEncerradas]
+  );
+
+  // Opções de filtros da aba Documentos
+  const docFilterOptions = useMemo(() => {
+    const statusSet = new Set<string>();
     const compSet = new Set<string>();
     const procSet = new Set<string>();
     const ceSet = new Set<string>();
-    const statusSet = new Set<string>();
-    dossier.items.forEach((it) => {
-      if (it.competenciaLabel) compSet.add(it.competenciaLabel);
+    let hasProblemaBanco = false;
+    let hasAguardandoPp = false;
+    let hasPpncAntigas = false;
+
+    for (const it of visiblePeriodDossierItems) {
+      if (it.isProblemaBanco || it.situacaoGrupo === 'problema_banco') {
+        hasProblemaBanco = true;
+      }
+      if (it.isPagoAguardandoPp || it.situacaoGrupo === 'pago_aguardando_pp') {
+        hasAguardandoPp = true;
+      }
+      if (it.isPpncAntiga) {
+        hasPpncAntigas = true;
+      }
+      const stLabel = it.isIncompleteAO
+        ? 'PP incompleta'
+        : it.situacaoDescricao || it.status;
+      if (stLabel) statusSet.add(stLabel);
+      if (it.competencia) compSet.add(it.competencia);
       if (it.processoSei) procSet.add(it.processoSei);
       if (it.despesaCertificada) ceSet.add(it.despesaCertificada);
-      if (it.status) statusSet.add(it.status);
-    });
-    return {
-      competencias: Array.from(compSet),
-      processos: Array.from(procSet).sort(),
-      ces: Array.from(ceSet).sort(),
-      statuses: Array.from(statusSet).sort(),
-    };
-  }, [dossier]);
+    }
 
-  // Ocultar automaticamente colunas que estiverem 100% vazias nas linhas deste fornecedor
-  const visibleDossierCols = useMemo(() => {
-    const items = dossier?.items || [];
     return {
-      dataAceite: items.some((i) => Boolean(i.dataAceite)),
-      dataVencimento: items.some((i) => Boolean(i.dataVencimento)),
-      dataPagamento: items.some((i) => Boolean(i.dataPagamento)),
-      competencia: items.some((i) => Boolean(i.competenciaLabel || i.competencia)),
-      processoSei: items.some((i) => Boolean(i.processoSei)),
-      idJustificativa: items.some((i) => Boolean(i.idJustificativa)),
-      ce: items.some((i) => Boolean(i.despesaCertificada)),
-      nf: items.some((i) => i.nfs.length > 0),
-      notaEmpenho: items.some((i) => Boolean(i.notaEmpenho)),
-      fonteRecurso: items.some((i) => Boolean(i.fonteRecurso)),
-      categorizacao: items.some((i) => Boolean(i.categorizacao)),
+      statuses: Array.from(statusSet).sort((a, b) => a.localeCompare(b, 'pt-BR')),
+      competencias: Array.from(compSet).sort((a, b) => b.localeCompare(a)),
+      processos: Array.from(procSet).sort((a, b) => a.localeCompare(b, 'pt-BR')),
+      ces: Array.from(ceSet).sort((a, b) => a.localeCompare(b, 'pt-BR')),
+      hasProblemaBanco,
+      hasAguardandoPp,
+      hasPpncAntigas,
     };
-  }, [dossier]);
+  }, [visiblePeriodDossierItems]);
 
+  // Itens filtrados na aba Documentos
   const filteredDossierItems = useMemo(() => {
-    if (!dossier) return [];
-    const q = dossierSearch
+    const q = docSearch
       .trim()
       .toLowerCase()
       .normalize('NFD')
       .replace(/[\u0300-\u036f]/g, '');
 
-    return dossier.items.filter((it) => {
-      if (dossierFilterComp !== 'all' && it.competenciaLabel !== dossierFilterComp) return false;
-      if (dossierFilterProc !== 'all' && it.processoSei !== dossierFilterProc) return false;
-      if (dossierFilterCe !== 'all' && it.despesaCertificada !== dossierFilterCe) return false;
-      if (dossierFilterStatus !== 'all' && it.status !== dossierFilterStatus) return false;
+    return visiblePeriodDossierItems.filter((it) => {
+      if (docObsFilter === 'sem_nl' && !it.semNl) return false;
+      if (docObsFilter === 'por_nome' && !it.vinculoPorNome) return false;
+      if (docObsFilter === 'ao_incompleta' && !it.isIncompleteAO) return false;
+      if (docObsFilter === 'sem_ce' && Boolean(it.despesaCertificada)) return false;
+      if (
+        docObsFilter === 'problema_banco' &&
+        !it.isProblemaBanco &&
+        it.situacaoGrupo !== 'problema_banco'
+      ) {
+        return false;
+      }
+      if (
+        docObsFilter === 'aguardando_pp' &&
+        !it.isPagoAguardandoPp &&
+        it.situacaoGrupo !== 'pago_aguardando_pp'
+      ) {
+        return false;
+      }
+      if (docObsFilter === 'ppnc_antigas' && !it.isPpncAntiga && !it.isPpncSemData) {
+        return false;
+      }
+      if (docObsFilter === 'stale_nl' && !it.isStaleQueueNl) return false;
+      if (
+        docObsFilter === 'sem_ne' &&
+        !(it.warnings || []).some((w) => w.toLowerCase().includes('sem nota de empenho'))
+      ) {
+        return false;
+      }
+
+      if (docFilterStatus === '__problema_banco__') {
+        if (!it.isProblemaBanco && it.situacaoGrupo !== 'problema_banco') return false;
+      } else if (docFilterStatus === '__aguardando_pp__') {
+        if (!it.isPagoAguardandoPp && it.situacaoGrupo !== 'pago_aguardando_pp') return false;
+      } else if (docFilterStatus !== 'all') {
+        const stLabel = it.isIncompleteAO
+          ? 'PP incompleta'
+          : it.situacaoDescricao || it.status;
+        if (stLabel !== docFilterStatus) return false;
+      }
+      if (docFilterComp !== 'all' && it.competencia !== docFilterComp) return false;
+      if (docFilterProc !== 'all' && it.processoSei !== docFilterProc) return false;
+      if (docFilterCe !== 'all' && it.despesaCertificada !== docFilterCe) return false;
+
       if (!q) return true;
       const haystack = [
         it.documentoPrincipal,
         it.nlNumero,
         it.ppNumero,
         it.obNumero,
-        it.processoSei,
-        it.idJustificativa,
         it.despesaCertificada,
+        it.processoSei,
+        it.competenciaLabel,
+        it.competencia,
         it.nfs.join(' '),
         it.notaEmpenho,
         it.fonteRecurso,
         it.categorizacao,
+        it.idJustificativa,
         it.status,
-        it.competenciaLabel,
+        it.situacaoSigla || '',
+        it.situacaoDescricao || '',
+        (it.warnings || []).join(' '),
+        it.incompleteAOReason,
+        it.dateDisplay,
         it.origens.join(' '),
       ]
         .join(' ')
@@ -386,1520 +522,1676 @@ export const ExtratoAuditoriaEmpresaModal: React.FC<ExtratoAuditoriaEmpresaModal
         .replace(/[\u0300-\u036f]/g, '');
       return haystack.includes(q);
     });
-  }, [dossier, dossierSearch, dossierFilterComp, dossierFilterProc, dossierFilterCe, dossierFilterStatus]);
+  }, [
+    visiblePeriodDossierItems,
+    docSearch,
+    docFilterStatus,
+    docFilterComp,
+    docFilterProc,
+    docFilterCe,
+    docObsFilter,
+  ]);
 
+  const filteredDossierSubtotal = useMemo(() => {
+    return filteredDossierItems.reduce((acc, it) => acc + (it.valor || 0), 0);
+  }, [filteredDossierItems]);
+
+  // Auto-esconde colunas que estiverem vazias em todas as linhas visíveis
+  const visibleColumns = useMemo(() => {
+    const has = (fn: (it: SupplierDossierItem) => boolean) =>
+      filteredDossierItems.some((it) => fn(it));
+
+    return {
+      competencia: has((it) => Boolean(it.competenciaLabel || it.competencia)),
+      processoSei: has((it) => Boolean(it.processoSei)),
+      publicar: userIsAdmin && has((it) => it.canMarkParaPublicar),
+      ce: showMoreCols && has((it) => Boolean(it.despesaCertificada)),
+      nf: showMoreCols && has((it) => it.nfs.length > 0),
+      notaEmpenho: showMoreCols && has((it) => Boolean(it.notaEmpenho)),
+      fonte: showMoreCols && has((it) => Boolean(it.fonteRecurso)),
+      categorizacao: showMoreCols && has((it) => Boolean(it.categorizacao)),
+      idJustificativa: showMoreCols && has((it) => Boolean(it.idJustificativa)),
+      dataAceite: showMoreCols && has((it) => Boolean(it.dataAceite)),
+      dataVencimento: showMoreCols && has((it) => Boolean(it.dataVencimento)),
+      origem: showMoreCols && has((it) => it.origens.length > 0),
+    };
+  }, [filteredDossierItems, showMoreCols, userIsAdmin]);
+
+  // Agrupamento (quando ativado)
   const groupedDossier = useMemo(() => {
-    if (dossierGroupBy === 'none') return null;
-    return groupDossierItems(filteredDossierItems, dossierGroupBy);
-  }, [filteredDossierItems, dossierGroupBy]);
+    if (docGroupBy === 'none') return [];
+    return groupDossierItems(filteredDossierItems, docGroupBy);
+  }, [filteredDossierItems, docGroupBy]);
 
-  if (!supplier || !summary || !baseSummary || !paymentsBreakdown) return null;
+  // Paginação na aba Documentos
+  useEffect(() => {
+    setDocPage(1);
+  }, [
+    docSearch,
+    docFilterStatus,
+    docFilterComp,
+    docFilterProc,
+    docFilterCe,
+    docObsFilter,
+    periodMode,
+    selectedYear,
+    selectedMonth,
+  ]);
 
-  const handleExportExcel = () => {
-    exportCompanyAuditToExcel(summary);
+  const totalDocPages = Math.max(1, Math.ceil(filteredDossierItems.length / pageSize));
+  const paginatedDossierItems = useMemo(() => {
+    const start = (docPage - 1) * pageSize;
+    return filteredDossierItems.slice(start, start + pageSize);
+  }, [filteredDossierItems, docPage]);
+
+  // Observações discretas para a aba Resumo (calculadas sobre os itens do período ativo)
+  const observations = useMemo(() => {
+    const activeItems = periodDossierItems.filter((it) => !it.isEncerrada && it.situacaoGrupo !== 'encerrada');
+    const semNlCount = activeItems.filter((it) => it.semNl).length;
+    const porNomeCount = activeItems.filter((it) => it.vinculoPorNome).length;
+    const aoIncompletaItems = activeItems.filter((it) => it.isIncompleteAO);
+    const aoIncompletaCount = aoIncompletaItems.length;
+    const aoIncompletaValue = aoIncompletaItems.reduce((acc, it) => acc + (it.valor || 0), 0);
+    const problemaBancoItems = activeItems.filter(
+      (it) => it.isProblemaBanco || it.situacaoGrupo === 'problema_banco'
+    );
+    const problemaBancoCount = problemaBancoItems.length;
+    const problemaBancoValue = problemaBancoItems.reduce((acc, it) => acc + (it.valor || 0), 0);
+    const aguardandoPpItems = activeItems.filter(
+      (it) => it.isPagoAguardandoPp || it.situacaoGrupo === 'pago_aguardando_pp'
+    );
+    const aguardandoPpCount = aguardandoPpItems.length;
+    const aguardandoPpValue = aguardandoPpItems.reduce((acc, it) => acc + (it.valor || 0), 0);
+    const ppncAntigasItems = aguardandoPpItems.filter((it) => it.isPpncAntiga);
+    const ppncAntigasCount = ppncAntigasItems.length;
+    const ppncAntigasValue = ppncAntigasItems.reduce((acc, it) => acc + (it.valor || 0), 0);
+    const ppncSemDataItems = aguardandoPpItems.filter((it) => it.isPpncSemData);
+    const ppncSemDataCount = ppncSemDataItems.length;
+    const ppncSemDataValue = ppncSemDataItems.reduce((acc, it) => acc + (it.valor || 0), 0);
+    const staleNlItems = activeItems.filter((it) => it.isStaleQueueNl);
+    const semNeCount = activeItems.filter((it) =>
+      (it.warnings || []).some((w) => w.toLowerCase().includes('sem nota de empenho'))
+    ).length;
+    const semCeCount = activeItems.filter((it) => !it.despesaCertificada).length;
+
+    const filiaisSet = new Set<string>([
+      ...(summary?.matchedFiliais || []),
+      ...(dossier?.matchedFiliais || []),
+    ]);
+    const matchedFiliais = Array.from(filiaisSet).filter(Boolean);
+    const hasFiliais = matchedFiliais.length > 1;
+
+    const entries: Array<{
+      key: string;
+      label: string;
+      detail?: string;
+      tooltip?: string;
+      filterKey?: ObsFilterKey;
+    }> = [];
+
+    if (problemaBancoCount > 0) {
+      entries.push({
+        key: 'problema_banco',
+        label: `${pluralize(problemaBancoCount, 'PP rejeitada pelo banco (RJ)', 'PPs rejeitadas pelo banco (RJ)')} (fora dos totais)`,
+        detail: `${formatBRL(problemaBancoValue)} — situação RJ`,
+        filterKey: 'problema_banco',
+      });
+    }
+    if (ppncAntigasCount > 0 || ppncSemDataCount > 0) {
+      const label =
+        ppncAntigasCount > 0
+          ? `${pluralize(ppncAntigasCount, 'PP aguardando confirmação há mais de 15 dias', 'PPs aguardando confirmação há mais de 15 dias')} (${formatBRL(ppncAntigasValue)}): podem precisar de regularização no SIGEF`
+          : `${pluralize(ppncSemDataCount, 'PP aguardando confirmação sem data de OB', 'PPs aguardando confirmação sem data de OB')} (${formatBRL(ppncSemDataValue)})`;
+      const detail =
+        ppncAntigasCount > 0 && ppncSemDataCount > 0
+          ? `Além disso, sem data de OB: ${pluralize(ppncSemDataCount, 'PP', 'PPs')} (${formatBRL(ppncSemDataValue)})`
+          : ppncAntigasCount > 0
+          ? 'Situação PPNC/CBNC — OB confirmada pelo banco, PP pendente há mais de 15 dias'
+          : 'Situação PPNC/CBNC — sem data de referência no relatório de OB';
+      entries.push({
+        key: 'ppnc_antigas',
+        label,
+        detail,
+        filterKey: 'ppnc_antigas',
+      });
+    }
+    if (aguardandoPpCount > 0) {
+      entries.push({
+        key: 'aguardando_pp',
+        label: `${pluralize(aguardandoPpCount, 'PP aguardando confirmação (PPNC/CBNC)', 'PPs aguardando confirmação (PPNC/CBNC)')}`,
+        detail: `${formatBRL(aguardandoPpValue)} — OB confirmada pelo banco, PP ainda não confirmada`,
+        filterKey: 'aguardando_pp',
+      });
+    }
+    if (summary?.unknownSituations && summary.unknownSituations.length > 0) {
+      for (const unk of summary.unknownSituations) {
+        entries.push({
+          key: `unk_${unk.sigla}`,
+          label: `Situação não reconhecida: ${unk.sigla}`,
+          detail: `${pluralize(unk.count, 'registro', 'registros')} · ${formatBRL(unk.value)} (fora dos totais)`,
+        });
+      }
+    }
+    if ((summary?.onlyInOlderBasePpsCount || 0) > 0) {
+      entries.push({
+        key: 'older_base_pps',
+        label: `${pluralize(summary!.onlyInOlderBasePpsCount!, 'PP aparece', 'PPs aparecem')} só em relatórios antigos`,
+        detail: `${formatBRL(summary!.onlyInOlderBasePpsValue || 0)} (fora dos totais)`,
+      });
+    }
+    if (staleNlItems.length > 0) {
+      const staleVal = staleNlItems.reduce((acc, it) => acc + (it.valor || 0), 0);
+      entries.push({
+        key: 'stale_nl',
+        label: `${pluralize(staleNlItems.length, 'NL na fila já com PP gerada', 'NLs na fila já com PP gerada')} (fila desatualizada)`,
+        detail: `${formatBRL(staleVal)} excluídos do total "Em andamento"`,
+        filterKey: 'stale_nl',
+      });
+    }
+    if (aoIncompletaCount > 0) {
+      entries.push({
+        key: 'ao_incompleta',
+        label: `${pluralize(aoIncompletaCount, 'PP incompleta', 'PPs incompletas')} fora do total "Em andamento"`,
+        detail: `${formatBRL(aoIncompletaValue)} — falta campo obrigatório na planilha de PPs`,
+        filterKey: 'ao_incompleta',
+      });
+    }
+    if (semNeCount > 0) {
+      entries.push({
+        key: 'sem_ne',
+        label: `${pluralize(semNeCount, 'PP sem nota de empenho', 'PPs sem nota de empenho')}`,
+        detail: 'Entra normalmente em "Em andamento", com alerta para conferência',
+        filterKey: 'sem_ne',
+      });
+    }
+    if (paymentsBreakdown && (paymentsBreakdown.semDataCount || 0) > 0) {
+      entries.push({
+        key: 'sem_data',
+        label: `${pluralize(paymentsBreakdown.semDataCount || 0, 'pagamento confirmado sem data', 'pagamentos confirmados sem data')} no relatório de OB`,
+        detail: `${formatBRL(paymentsBreakdown.semDataTotal || 0)} — fora das colunas mensais`,
+      });
+    }
+    if (semNlCount > 0) {
+      entries.push({
+        key: 'sem_nl',
+        label: `${pluralize(semNlCount, 'documento', 'documentos')} sem número de NL`,
+        filterKey: 'sem_nl',
+      });
+    }
+    if (porNomeCount > 0) {
+      entries.push({
+        key: 'por_nome',
+        label: `${pluralize(porNomeCount, 'documento identificado', 'documentos identificados')} pelo nome`,
+        tooltip: 'o documento de origem não tem CNPJ',
+        filterKey: 'por_nome',
+      });
+    }
+    if (semCeCount > 0) {
+      entries.push({
+        key: 'sem_ce',
+        label: `${pluralize(semCeCount, 'documento', 'documentos')} sem Despesa Certificada (CE)`,
+        filterKey: 'sem_ce',
+      });
+    }
+    if (hasFiliais) {
+      entries.push({
+        key: 'filiais',
+        label: `Inclui ${matchedFiliais.length} CNPJs/filiais da mesma raiz`,
+        detail: matchedFiliais.map((c) => formatCpfCnpj(c) || c).join(', '),
+      });
+    }
+
+    return {
+      count: entries.length,
+      entries,
+    };
+  }, [periodDossierItems, summary, dossier, paymentsBreakdown]);
+
+  if (!supplier || !baseSummary || !summary || !paymentsBreakdown || !dossier || !sixMonthHistory) {
+    return null;
+  }
+
+  const formattedCnpj =
+    summary.cnpj && summary.cnpj !== 'Sem CNPJ'
+      ? formatCpfCnpj(summary.cnpj) || summary.cnpj
+      : 'Sem CNPJ/CPF';
+
+  const activeInProgressCount =
+    (summary.ppProntasAOCount || 0) +
+    (summary.liqObedeceCount || 0) +
+    (summary.liqNaoObedeceCount || 0);
+
+  const confirmedOrdersCount = paymentsBreakdown.confirmedBankOrders.length;
+  const histRow = sixMonthHistory.row;
+  const currentMonthMeta = sixMonthHistory.months[sixMonthHistory.months.length - 1];
+
+  const openDocumentsWithObservation = (filterKey: ObsFilterKey) => {
+    setDocObsFilter(filterKey);
+    setDocFilterStatus('all');
+    setDocFilterComp('all');
+    setDocFilterProc('all');
+    setDocFilterCe('all');
+    setDocSearch('');
+    setActiveTab('documentos');
   };
 
-  const handleExportPdf = () => {
-    exportCompanyAuditToPdf(baseSummary, activePeriodSelection);
+  const hasActiveDocFilters =
+    Boolean(docSearch.trim()) ||
+    docFilterStatus !== 'all' ||
+    docFilterComp !== 'all' ||
+    docFilterProc !== 'all' ||
+    docFilterCe !== 'all' ||
+    docObsFilter !== 'all';
+
+  const clearDocFilters = () => {
+    setDocSearch('');
+    setDocFilterStatus('all');
+    setDocFilterComp('all');
+    setDocFilterProc('all');
+    setDocFilterCe('all');
+    setDocObsFilter('all');
   };
 
-  const handlePrint = () => {
-    window.print();
+  const startEditMeta = () => {
+    setEditMetaVal(
+      histRow.metaMensal !== null ? histRow.metaMensal.toFixed(2).replace('.', ',') : ''
+    );
+    setEditMetaSemMeta(histRow.metaMensal === null);
+    setEditCategoryId(histRow.categoryId || (categories[0]?.id ?? ''));
+    setIsEditingMeta(true);
   };
 
-  const getSourceBadgeStyle = (sourceType: string) => {
-    switch (sourceType) {
-      case 'base_pps':
-      case 'pp_prontas':
-        return 'bg-emerald-50 text-emerald-900 border-emerald-300';
-      case 'obedece':
-        return 'bg-blue-50 text-blue-900 border-blue-300';
-      case 'nao_obedece':
-        return 'bg-amber-50 text-amber-900 border-amber-300';
-      case 'pagamentos_emitidos':
-        return 'bg-purple-50 text-purple-900 border-purple-300';
-      case 'status_banco':
-        return 'bg-teal-50 text-teal-900 border-teal-300';
-      case 'publicacao':
-        return 'bg-indigo-50 text-indigo-900 border-indigo-300';
-      case 'natureza_despesa':
-        return 'bg-violet-50 text-violet-900 border-violet-300';
-      default:
-        return 'bg-slate-100 text-slate-800 border-slate-200';
-    }
+  const handleAcceptSuggestedMeta = () => {
+    if (!userIsAdmin || histRow.suggestedMeta === null || histRow.suggestedMeta <= 0) return;
+    upsertManualMetaForSupplier({
+      empresa: supplier.name,
+      cnpj: supplier.cnpj !== 'Sem CNPJ' ? supplier.cnpj : undefined,
+      metaMensal: histRow.suggestedMeta,
+      categoria: histRow.categoryName,
+    });
+    setMetasStore(getMetasStore());
   };
 
-  const getStatusBadgeStyle = (status?: string) => {
-    const up = (status || '').toUpperCase();
-    if (up.includes('PPCB') || up.includes('CB') || up.includes('PAGA') || up.includes('PAGO') || up.includes('CONFIRMADA')) {
-      return 'bg-teal-100 text-teal-950 border-teal-300';
+  const handleSaveMetaAndCategory = () => {
+    if (!userIsAdmin) return;
+    const parsedVal = editMetaSemMeta ? null : parseCurrencyValue(editMetaVal);
+    const selectedCat = categories.find((c) => c.id === editCategoryId);
+    upsertManualMetaForSupplier({
+      empresa: supplier.name,
+      cnpj: supplier.cnpj !== 'Sem CNPJ' ? supplier.cnpj : undefined,
+      metaMensal: parsedVal && parsedVal > 0 ? parsedVal : null,
+      categoria: selectedCat?.name || histRow.categoryName,
+    });
+    if (editCategoryId && editCategoryId !== histRow.categoryId) {
+      const catKey =
+        supplier.cnpj && supplier.cnpj !== 'Sem CNPJ' ? supplier.cnpj : supplier.name;
+      saveSupplierOverride(catKey, editCategoryId);
     }
-    if (up.includes('AO') || up.includes('PP PRONTA')) {
-      return 'bg-emerald-100 text-emerald-950 border-emerald-300';
-    }
-    if (up.includes('CANCEL') || up.includes('REJEIT') || up.includes('RJ') || up.includes('ERRO')) {
-      return 'bg-rose-100 text-rose-900 border-rose-300';
-    }
-    if (up.includes('OBEDECE') && !up.includes('NÃO')) {
-      return 'bg-blue-100 text-blue-900 border-blue-300';
-    }
-    if (up.includes('NÃO OBEDECE') || up.includes('NAO OBEDECE') || up.includes('PENDENTE')) {
-      return 'bg-amber-100 text-amber-950 border-amber-300';
-    }
-    return 'bg-slate-100 text-slate-700 border-slate-200';
+    setMetasStore(getMetasStore());
+    setIsEditingMeta(false);
   };
 
-  const getRowHighlightClass = (status?: string) => {
-    const up = (status || '').toUpperCase();
-    if (up.includes('PPCB') || up.includes('CB') || up.includes('PAGA') || up.includes('PAGO')) {
-      return 'bg-teal-50/25 hover:bg-teal-50/60';
+  const handleRevertToSuggested = () => {
+    if (!userIsAdmin) return;
+    const { key } = buildSupplierMetaKey(
+      supplier.name,
+      supplier.cnpj !== 'Sem CNPJ' ? supplier.cnpj : undefined
+    );
+    if (key) {
+      clearManualMetaOverride(key);
+      setMetasStore(getMetasStore());
     }
-    if (up.includes('AO') || up.includes('PP PRONTA')) {
-      return 'bg-emerald-50/25 hover:bg-emerald-50/60';
-    }
-    if (up.includes('CANCEL') || up.includes('REJEIT') || up.includes('RJ')) {
-      return 'bg-rose-50/25 hover:bg-rose-50/50';
-    }
-    return 'hover:bg-slate-50';
+    setIsEditingMeta(false);
   };
 
-  const renderDocumentDisplay = (row: (typeof paginatedRows)[number]) => {
-    const parts: Array<{ label: string; value: string; cls: string }> = [];
-    const cleanMain = formatCleanNL(row.documentNumber);
-    const hasMainNl = cleanMain && cleanMain !== 'NL Pendente' && !cleanMain.startsWith('OB:') && !cleanMain.startsWith('PP:');
+  const renderDocRow = (item: SupplierDossierItem) => {
+    const docKey = item.nlNumero || item.documentoPrincipal;
+    const cnpjForPub = resolveCnpj(summary.supplierName, docKey, summary.cnpj);
+    const isSelectedPub =
+      item.canMarkParaPublicar && paraPublicarService.isSelected(docKey, cnpjForPub);
 
-    if (hasMainNl && cleanMain !== row.pp && cleanMain !== row.ob) {
-      parts.push({ label: '', value: cleanMain, cls: 'bg-slate-100 text-slate-900 border-slate-200' });
-    }
-    if (row.pp) {
-      parts.push({ label: 'PP', value: row.pp, cls: 'bg-emerald-50 text-emerald-900 border-emerald-200' });
-    }
-    if (row.ob) {
-      parts.push({ label: 'OB', value: row.ob, cls: 'bg-teal-50 text-teal-900 border-teal-200' });
-    }
+    const statusText = item.isIncompleteAO
+      ? item.incompleteAOReason || 'PP incompleta'
+      : item.situacaoDescricao || item.status || '—';
 
-    if (parts.length === 0) {
-      return (
-        <span className="bg-slate-100 px-2 py-0.5 rounded border border-slate-200 text-[11px] font-mono font-bold text-slate-800 inline-block">
-          {cleanMain || '—'}
-        </span>
-      );
-    }
+    const statusTooltip = item.situacaoSigla
+      ? `${item.situacaoSigla} — ${item.situacaoDescricao || item.status || ''}`
+      : statusText;
 
     return (
-      <div className="flex flex-wrap items-center gap-1">
-        {parts.map((p, i) => (
-          <span
-            key={i}
-            className={`px-1.5 py-0.5 rounded border text-[11px] font-mono font-bold inline-block ${p.cls}`}
-          >
-            {p.label ? `${p.label}: ${p.value}` : p.value}
+      <tr key={item.id} className="bg-white hover:bg-slate-50 border-b border-slate-100">
+        <td className="py-2.5 px-3 text-xs text-slate-600 tabular-nums whitespace-nowrap">
+          {item.dateDisplay || '—'}
+        </td>
+
+        <td className="py-2.5 px-3 text-xs text-slate-800">
+          <div className="flex flex-col gap-0.5">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-xs">
+              {item.nlNumero && (
+                <span className="font-medium text-slate-900">{item.nlNumero}</span>
+              )}
+              {item.ppNumero && (
+                <span className="text-slate-700">{item.ppNumero}</span>
+              )}
+              {item.obNumero && (
+                <span className="text-slate-600" title="Ordem Bancária">
+                  {item.obNumero}
+                </span>
+              )}
+              {!item.nlNumero && !item.ppNumero && !item.obNumero && (
+                <span className="text-slate-500">{item.documentoPrincipal || 'Sem número'}</span>
+              )}
+            </div>
+            {(item.semNl ||
+              item.vinculoPorNome ||
+              item.isPpncAntiga ||
+              item.isPpncSemData ||
+              (item.warnings && item.warnings.length > 0)) && (
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500">
+                {item.semNl && <span>Sem NL</span>}
+                {item.vinculoPorNome && (
+                  <span
+                    className="underline decoration-dotted cursor-help"
+                    title="o documento de origem não tem CNPJ"
+                  >
+                    Identificado pelo nome
+                  </span>
+                )}
+                {item.isPpncAntiga && typeof item.ppncIdadeDias === 'number' && (
+                  <span className="text-amber-700 font-medium">
+                    Aguardando confirmação há {item.ppncIdadeDias} dias
+                  </span>
+                )}
+                {item.isPpncSemData && (
+                  <span className="text-amber-700">Aguardando confirmação (sem data de OB)</span>
+                )}
+                {(item.warnings || []).map((w, idx) => (
+                  <span key={`${item.id}_w_${idx}`} className="text-amber-700">
+                    {w}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+        </td>
+
+        <td className="py-2.5 px-3 text-xs text-slate-700">
+          <span className="inline-flex items-center gap-2" title={statusTooltip}>
+            <span
+              className={`w-2 h-2 rounded-full shrink-0 ${getDocumentStatusDotClass(item)}`}
+              aria-hidden="true"
+            />
+            <span
+              className={
+                item.isIncompleteAO
+                  ? 'text-amber-800 font-medium'
+                  : item.situacaoGrupo === 'problema_banco'
+                  ? 'text-rose-700 font-medium'
+                  : 'text-slate-800'
+              }
+            >
+              {statusText}
+            </span>
           </span>
-        ))}
-      </div>
+        </td>
+
+        <td className="py-2.5 px-3 text-xs text-right font-medium text-slate-900 tabular-nums whitespace-nowrap">
+          {formatBRL(item.valor)}
+        </td>
+
+        {visibleColumns.competencia && (
+          <td className="py-2.5 px-3 text-xs text-slate-700 whitespace-nowrap">
+            {item.competenciaLabel || item.competencia || '—'}
+          </td>
+        )}
+
+        {visibleColumns.processoSei && (
+          <td className="py-2.5 px-3 text-xs font-mono text-slate-700 whitespace-nowrap">
+            {item.processoSei || '—'}
+          </td>
+        )}
+
+        {visibleColumns.ce && (
+          <td className="py-2.5 px-3 text-xs font-mono text-slate-700 whitespace-nowrap">
+            {item.despesaCertificada || '—'}
+          </td>
+        )}
+
+        {visibleColumns.nf && (
+          <td className="py-2.5 px-3 text-xs font-mono text-slate-700">
+            {item.nfs.length > 0 ? item.nfs.join(', ') : '—'}
+          </td>
+        )}
+
+        {visibleColumns.notaEmpenho && (
+          <td className="py-2.5 px-3 text-xs font-mono text-slate-700 whitespace-nowrap">
+            {item.notaEmpenho || '—'}
+          </td>
+        )}
+
+        {visibleColumns.fonte && (
+          <td className="py-2.5 px-3 text-xs font-mono text-slate-700 whitespace-nowrap">
+            {item.fonteRecurso || '—'}
+          </td>
+        )}
+
+        {visibleColumns.categorizacao && (
+          <td className="py-2.5 px-3 text-xs text-slate-700">
+            {item.categorizacao || '—'}
+          </td>
+        )}
+
+        {visibleColumns.idJustificativa && (
+          <td className="py-2.5 px-3 text-xs font-mono text-slate-700 whitespace-nowrap">
+            {item.idJustificativa || '—'}
+          </td>
+        )}
+
+        {visibleColumns.dataAceite && (
+          <td className="py-2.5 px-3 text-xs text-slate-600 tabular-nums whitespace-nowrap">
+            {item.dataAceite || '—'}
+          </td>
+        )}
+
+        {visibleColumns.dataVencimento && (
+          <td className="py-2.5 px-3 text-xs text-slate-600 tabular-nums whitespace-nowrap">
+            {item.dataVencimento || '—'}
+          </td>
+        )}
+
+        {visibleColumns.origem && (
+          <td className="py-2.5 px-3 text-xs text-slate-600">
+            {item.origens.length > 0 ? item.origens.join(' · ') : '—'}
+          </td>
+        )}
+
+        {visibleColumns.publicar && (
+          <td className="py-2.5 px-3 text-center whitespace-nowrap">
+            {item.canMarkParaPublicar ? (
+              <label className="inline-flex items-center gap-1.5 cursor-pointer select-none text-xs text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={isSelectedPub}
+                  onChange={() =>
+                    paraPublicarService.toggleItem({
+                      documentNumber: docKey,
+                      supplierName: summary.supplierName,
+                      cnpj: cnpjForPub,
+                      value: item.valor,
+                      fonteRecurso: item.fonteRecurso,
+                      sourceType:
+                        item.sourceStage === 'obedece' ||
+                        item.sourceStage === 'nao_obedece' ||
+                        item.sourceStage === 'publicacao'
+                          ? item.sourceStage
+                          : 'obedece',
+                      sourceLabel: item.origens[0] || item.sourceStage,
+                      status: item.status,
+                      date: item.dateDisplay,
+                    })
+                  }
+                  className="w-4 h-4 rounded border-slate-300 text-slate-900 focus:ring-slate-500 cursor-pointer"
+                />
+                <span>{isSelectedPub ? 'Sim' : 'Publicar'}</span>
+              </label>
+            ) : (
+              <span className="text-slate-300">—</span>
+            )}
+          </td>
+        )}
+
+        <td className="py-2.5 px-3 text-right whitespace-nowrap">
+          <button
+            type="button"
+            onClick={() => setRawInspectionItem(item)}
+            className="inline-flex items-center gap-1 text-xs text-slate-600 hover:text-slate-900 px-2 py-1 rounded border border-slate-200 hover:bg-slate-100 transition cursor-pointer"
+            title="Ver dados brutos das planilhas de origem"
+          >
+            <Code2 className="w-3.5 h-3.5" />
+            <span>Ver dados brutos</span>
+          </button>
+        </td>
+      </tr>
     );
   };
 
+  const renderTableHeader = () => (
+    <thead className="bg-slate-50 border-b border-slate-200 sticky top-0 z-10">
+      <tr>
+        <th className="py-2.5 px-3 text-left text-xs font-semibold text-slate-700 whitespace-nowrap">
+          Data
+        </th>
+        <th className="py-2.5 px-3 text-left text-xs font-semibold text-slate-700 whitespace-nowrap">
+          Documento (NL / PP / OB)
+        </th>
+        <th className="py-2.5 px-3 text-left text-xs font-semibold text-slate-700 whitespace-nowrap">
+          Situação
+        </th>
+        <th className="py-2.5 px-3 text-right text-xs font-semibold text-slate-700 whitespace-nowrap">
+          Valor
+        </th>
+        {visibleColumns.competencia && (
+          <th className="py-2.5 px-3 text-left text-xs font-semibold text-slate-700 whitespace-nowrap">
+            Competência
+          </th>
+        )}
+        {visibleColumns.processoSei && (
+          <th className="py-2.5 px-3 text-left text-xs font-semibold text-slate-700 whitespace-nowrap">
+            Processo SEI
+          </th>
+        )}
+        {visibleColumns.ce && (
+          <th className="py-2.5 px-3 text-left text-xs font-semibold text-slate-700 whitespace-nowrap">
+            CE
+          </th>
+        )}
+        {visibleColumns.nf && (
+          <th className="py-2.5 px-3 text-left text-xs font-semibold text-slate-700 whitespace-nowrap">
+            NF
+          </th>
+        )}
+        {visibleColumns.notaEmpenho && (
+          <th className="py-2.5 px-3 text-left text-xs font-semibold text-slate-700 whitespace-nowrap">
+            Nota de empenho
+          </th>
+        )}
+        {visibleColumns.fonte && (
+          <th className="py-2.5 px-3 text-left text-xs font-semibold text-slate-700 whitespace-nowrap">
+            Fonte
+          </th>
+        )}
+        {visibleColumns.categorizacao && (
+          <th className="py-2.5 px-3 text-left text-xs font-semibold text-slate-700 whitespace-nowrap">
+            Categorização
+          </th>
+        )}
+        {visibleColumns.idJustificativa && (
+          <th className="py-2.5 px-3 text-left text-xs font-semibold text-slate-700 whitespace-nowrap">
+            Id. justificativa
+          </th>
+        )}
+        {visibleColumns.dataAceite && (
+          <th className="py-2.5 px-3 text-left text-xs font-semibold text-slate-700 whitespace-nowrap">
+            Data aceite
+          </th>
+        )}
+        {visibleColumns.dataVencimento && (
+          <th className="py-2.5 px-3 text-left text-xs font-semibold text-slate-700 whitespace-nowrap">
+            Data vencimento
+          </th>
+        )}
+        {visibleColumns.origem && (
+          <th className="py-2.5 px-3 text-left text-xs font-semibold text-slate-700 whitespace-nowrap">
+            Origem
+          </th>
+        )}
+        {visibleColumns.publicar && (
+          <th className="py-2.5 px-3 text-center text-xs font-semibold text-slate-700 whitespace-nowrap">
+            Publicar
+          </th>
+        )}
+        <th className="py-2.5 px-3 text-right text-xs font-semibold text-slate-700 whitespace-nowrap">
+          Detalhes
+        </th>
+      </tr>
+    </thead>
+  );
+
   return (
-    <div className="fixed inset-0 z-50 overflow-y-auto overscroll-contain bg-black/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-6 animate-in fade-in-50 duration-200">
+    <div
+      className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-[1px] flex items-center justify-center p-2 sm:p-4"
+      onClick={onClose}
+    >
       <div
-        className="bg-white rounded-3xl shadow-2xl border border-slate-200 w-full max-w-6xl max-h-[92vh] flex flex-col overflow-hidden overscroll-contain animate-in zoom-in-95 duration-200"
-        role="dialog"
-        aria-modal="true"
+        className="bg-slate-50 w-full max-w-[1320px] max-h-[94vh] rounded-xl border border-slate-200 shadow-2xl flex flex-col overflow-hidden"
+        onClick={(e) => e.stopPropagation()}
       >
-        {/* Modal Header */}
-        <div className="bg-[#061d15] text-white p-6 border-b border-emerald-900 flex items-start justify-between gap-4 shrink-0">
-          <div className="flex items-start space-x-3.5">
-            <div className="w-11 h-11 rounded-2xl bg-emerald-600/30 text-emerald-400 border border-emerald-500/30 flex items-center justify-center shrink-0 mt-0.5">
-              <Building className="w-6 h-6" />
+        {/* Cabeçalho neutro */}
+        <header className="bg-white border-b border-slate-200 px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shrink-0">
+          <div className="min-w-0">
+            <p className="text-xs text-slate-500">Extrato do fornecedor</p>
+            <h2 className="text-lg font-semibold text-slate-900 truncate" title={summary.supplierName}>
+              {summary.supplierName}
+            </h2>
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mt-0.5 text-xs text-slate-600">
+              <span className="font-mono">{formattedCnpj}</span>
+              <span className="text-slate-300">·</span>
+              <span>{histRow.categoryName}</span>
+              {isRecurring && (
+                <>
+                  <span className="text-slate-300">·</span>
+                  <span className="inline-flex items-center gap-1.5 text-slate-700">
+                    <span className="w-2 h-2 rounded-full bg-emerald-500" />
+                    Fornecedor recorrente
+                  </span>
+                </>
+              )}
             </div>
-            <div>
-              <div className="flex items-center gap-2 flex-wrap">
-                <span className="text-[10px] font-black uppercase tracking-wider px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
-                  Extrato Geral de Auditoria
-                </span>
-                {isRecurring && (
-                  <span className="text-[10px] font-black uppercase tracking-wider px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30 flex items-center gap-1">
-                    <Repeat className="w-2.5 h-2.5" />
-                    <span>Fornecedor Recorrente</span>
+            {sourcesFreshness.formattedLine && (
+              <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-slate-500">
+                <span>{sourcesFreshness.formattedLine}</span>
+                {sourcesFreshness.hasStaleSource && (
+                  <span className="px-1.5 py-0.5 rounded border border-amber-300 bg-amber-50 text-amber-800 font-medium">
+                    dados desatualizados
                   </span>
                 )}
               </div>
-              <h2 className="text-xl sm:text-2xl font-black tracking-tight text-white mt-1">
-                {summary.supplierName}
-              </h2>
-              <p className="text-xs text-emerald-200/80 font-mono mt-0.5">
-                CNPJ/CPF:{' '}
-                <strong className="text-white">
-                  {summary.cnpj && summary.cnpj !== 'N/I'
-                    ? summary.cnpj
-                    : resolveCnpj(summary.supplierName) || 'Não informado'}
-                </strong>
-              </p>
-            </div>
+            )}
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={handleExportPdf}
-              className="px-3.5 py-2 bg-red-600 hover:bg-red-500 text-white text-xs font-bold rounded-xl transition flex items-center gap-1.5 cursor-pointer shadow-md shadow-red-600/20 active:scale-95"
-              title="Gerar Relatório em PDF conforme o período selecionado"
-            >
-              <FileText className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Exportar PDF</span>
-            </button>
-            <button
-              type="button"
-              onClick={handleExportExcel}
-              className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold rounded-xl transition flex items-center gap-1.5 cursor-pointer shadow-md shadow-emerald-600/20 active:scale-95"
-              title="Exportar Extrato Geral para Excel"
+              onClick={() => void exportCompanyAuditToExcel(summary)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700 transition cursor-pointer"
             >
               <Download className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Exportar Excel</span>
+              <span>Exportar Excel</span>
             </button>
             <button
               type="button"
-              onClick={handlePrint}
-              className="p-2 bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white rounded-xl transition cursor-pointer active:scale-95 hidden sm:flex"
-              title="Imprimir extrato"
+              onClick={() => void exportCompanyAuditToPdf(baseSummary, activePeriodSelection)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700 transition cursor-pointer"
             >
-              <Printer className="w-4 h-4" />
+              <Printer className="w-3.5 h-3.5" />
+              <span>Exportar PDF</span>
             </button>
             <button
               type="button"
               onClick={onClose}
-              className="p-2 text-slate-400 hover:text-white hover:bg-slate-800 rounded-xl transition cursor-pointer active:scale-95"
-              title="Fechar (Esc)"
+              className="p-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-600 hover:text-slate-900 transition cursor-pointer"
+              aria-label="Fechar extrato"
             >
-              <X className="w-5 h-5" />
+              <X className="w-4 h-4" />
             </button>
           </div>
-        </div>
+        </header>
 
-        {/* Modal Navigation Tabs */}
-        <div className="bg-slate-900 px-6 border-b border-slate-800 flex items-center gap-2 overflow-x-auto shrink-0">
-          <button
-            type="button"
-            onClick={() => setActiveModalTab('extrato')}
-            className={`px-4 py-3 text-xs font-bold border-b-2 transition flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
-              activeModalTab === 'extrato'
-                ? 'border-emerald-400 text-white'
-                : 'border-transparent text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            <FileText className="w-3.5 h-3.5" />
-            <span>Extrato Geral ({summary.allRows.length})</span>
-          </button>
+        {/* Barra de navegação (3 abas) + seletor de período */}
+        <div className="bg-white border-b border-slate-200 px-5 py-2.5 flex flex-col md:flex-row md:items-center justify-between gap-3 shrink-0">
+          <nav className="flex items-center gap-1" aria-label="Seções do extrato">
+            {(
+              [
+                { id: 'resumo', label: 'Resumo' },
+                { id: 'documentos', label: `Documentos (${visiblePeriodDossierItems.length})` },
+                { id: 'historico', label: 'Histórico e meta' },
+              ] as Array<{ id: ModalTab; label: string }>
+            ).map((tab) => {
+              const active = activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setActiveTab(tab.id)}
+                  className={`px-3.5 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer ${
+                    active
+                      ? 'bg-slate-900 text-white'
+                      : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
+          </nav>
 
-          <button
-            type="button"
-            onClick={() => setActiveModalTab('historico')}
-            className={`px-4 py-3 text-xs font-bold border-b-2 transition flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
-              activeModalTab === 'historico'
-                ? 'border-emerald-400 text-white'
-                : 'border-transparent text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            <Target className="w-3.5 h-3.5" />
-            <span>Histórico 6 meses e meta</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setActiveModalTab('ficha')}
-            className={`px-4 py-3 text-xs font-bold border-b-2 transition flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
-              activeModalTab === 'ficha'
-                ? 'border-emerald-400 text-white'
-                : 'border-transparent text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            <FolderOpen className="w-3.5 h-3.5" />
-            <span>Ficha completa ({dossier?.totalRegistros || 0})</span>
-          </button>
-        </div>
-
-        {/* Modal Scrollable Body */}
-        <div className="overflow-y-auto flex-1 p-6 space-y-5">
-          {activeModalTab === 'extrato' && (
-            <>
-          {/* Period Selector Bar */}
-          <div className="bg-slate-50 border border-slate-200 rounded-2xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="flex items-center gap-2 text-xs font-bold text-slate-700">
-              <Calendar className="w-4 h-4 text-emerald-700 shrink-0" />
-              <span>Período de Apuração:</span>
-            </div>
-
+          {activeTab !== 'historico' && (
             <div className="flex flex-wrap items-center gap-2">
-              <div className="inline-flex items-center bg-white border border-slate-200 rounded-xl p-1 gap-1">
-                <button
-                  type="button"
-                  onClick={() => setPeriodMode('completo')}
-                  className={`px-3 py-1 rounded-lg text-xs font-bold transition cursor-pointer ${
-                    periodMode === 'completo'
-                      ? 'bg-slate-900 text-white shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
-                  }`}
-                >
-                  Completo
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setPeriodMode('anual')}
-                  className={`px-3 py-1 rounded-lg text-xs font-bold transition cursor-pointer ${
-                    periodMode === 'anual'
-                      ? 'bg-slate-900 text-white shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
-                  }`}
-                >
-                  Total Anual
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setPeriodMode('mensal')}
-                  className={`px-3 py-1 rounded-lg text-xs font-bold transition cursor-pointer ${
-                    periodMode === 'mensal'
-                      ? 'bg-slate-900 text-white shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
-                  }`}
-                >
-                  Mensal
-                </button>
+              <span className="text-xs text-slate-500">Período:</span>
+              <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5">
+                {(
+                  [
+                    { id: 'completo', label: 'Completo' },
+                    { id: 'anual', label: 'Anual' },
+                    { id: 'mensal', label: 'Mensal' },
+                  ] as Array<{ id: AuditPeriodMode; label: string }>
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setPeriodMode(opt.id)}
+                    className={`px-2.5 py-1 rounded-md text-xs font-medium transition cursor-pointer ${
+                      periodMode === opt.id
+                        ? 'bg-white text-slate-900 shadow-2xs border border-slate-200'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
               </div>
 
               {periodMode === 'anual' && (
                 <select
                   value={selectedYear}
                   onChange={(e) => setSelectedYear(e.target.value)}
-                  className="px-3 py-1.5 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 cursor-pointer"
+                  className="text-xs border border-slate-200 rounded-lg px-2.5 py-1.5 bg-white text-slate-800"
                 >
-                  {availableYears.map((yr) => (
-                    <option key={yr} value={yr}>
-                      Ano {yr}
+                  {availableYears.map((y) => (
+                    <option key={y} value={y}>
+                      {y}
                     </option>
                   ))}
                 </select>
               )}
 
-              {periodMode === 'mensal' && (
+              {periodMode === 'mensal' && availableMonths.length > 0 && (
                 <select
                   value={selectedMonth}
                   onChange={(e) => setSelectedMonth(e.target.value)}
-                  className="px-3 py-1.5 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 cursor-pointer"
-                  disabled={availableMonths.length === 0}
+                  className="text-xs border border-slate-200 rounded-lg px-2.5 py-1.5 bg-white text-slate-800"
                 >
-                  {availableMonths.length === 0 ? (
-                    <option value="">Sem datas mensais</option>
-                  ) : (
-                    availableMonths.map((m) => (
-                      <option key={m.key} value={m.key}>
-                        {m.label}
-                      </option>
-                    ))
-                  )}
+                  {availableMonths.map((m) => (
+                    <option key={m.key} value={m.key}>
+                      {m.label}
+                    </option>
+                  ))}
                 </select>
               )}
             </div>
-          </div>
-
-          {/* 5 Aligned Financial Summary Cards (Matching Main Panel Columns) */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
-            {/* 1. Valor Total */}
-            <div className="bg-slate-900 text-white rounded-2xl p-3.5 space-y-1 shadow-xs border border-slate-800">
-              <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">
-                Valor Total
-              </span>
-              <span
-                className="text-sm sm:text-base font-black tabular-nums block text-emerald-400 break-words leading-tight"
-                title={formatBRL(summary.totalConsolidatedValue)}
-              >
-                {formatBRL(summary.totalConsolidatedValue)}
-              </span>
-              <span className="text-[10px] text-slate-400 tabular-nums block">
-                {consolidatedActiveCount} registro(s) ativos
-              </span>
-            </div>
-
-            {/* 2. Base de PPs */}
-            <div className="bg-emerald-50/70 rounded-2xl p-3.5 space-y-1 border border-emerald-200">
-              <span className="text-[10px] font-bold text-emerald-800 uppercase tracking-wider block">
-                Base de PPs
-              </span>
-              <span
-                className="text-sm sm:text-base font-black tabular-nums block text-emerald-950 break-words leading-tight"
-                title={formatBRL(summary.ppProntasAOValue || 0)}
-              >
-                {formatBRL(summary.ppProntasAOValue || 0)}
-              </span>
-              <span className="text-[10px] text-emerald-700 tabular-nums block">
-                {summary.ppProntasAOCount || 0} registro(s) AO
-              </span>
-            </div>
-
-            {/* 3. Liquidado - Obedece */}
-            <div className="bg-blue-50/70 rounded-2xl p-3.5 space-y-1 border border-blue-200">
-              <span className="text-[10px] font-bold text-blue-800 uppercase tracking-wider block">
-                Liquidado - Obedece
-              </span>
-              <span
-                className="text-sm sm:text-base font-black tabular-nums block text-blue-950 break-words leading-tight"
-                title={formatBRL(summary.liqObedeceValue)}
-              >
-                {formatBRL(summary.liqObedeceValue)}
-              </span>
-              <span className="text-[10px] text-blue-700 tabular-nums block">
-                {summary.liqObedeceCount} registro(s)
-              </span>
-            </div>
-
-            {/* 4. Liquidado - Não Obedece */}
-            <div className="bg-amber-50/70 rounded-2xl p-3.5 space-y-1 border border-amber-200">
-              <span className="text-[10px] font-bold text-amber-800 uppercase tracking-wider block">
-                Liquidado - Não Obedece
-              </span>
-              <span
-                className="text-sm sm:text-base font-black tabular-nums block text-amber-950 break-words leading-tight"
-                title={formatBRL(summary.liqNaoObedeceValue)}
-              >
-                {formatBRL(summary.liqNaoObedeceValue)}
-              </span>
-              <span className="text-[10px] text-amber-700 tabular-nums block">
-                {summary.liqNaoObedeceCount} registro(s)
-              </span>
-            </div>
-
-            {/* 5. Pago no Banco (OBs) */}
-            <div className="bg-teal-50/70 rounded-2xl p-3.5 space-y-1 border border-teal-200">
-              <span className="text-[10px] font-bold text-teal-800 uppercase tracking-wider block">
-                Pago no Banco (OBs)
-              </span>
-              <span
-                className="text-sm sm:text-base font-black tabular-nums block text-teal-950 break-words leading-tight"
-                title={formatBRL(paymentsBreakdown.totalPago)}
-              >
-                {formatBRL(paymentsBreakdown.totalPago)}
-              </span>
-              <span className="text-[10px] text-teal-700 tabular-nums block">
-                {paymentsBreakdown.confirmedBankOrders.length} OB(s) confirmada(s)
-              </span>
-            </div>
-          </div>
-
-          {/* Filter Bar */}
-          <div className="bg-slate-50 p-4 rounded-2xl border border-slate-200 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
-            {/* Stage filter buttons */}
-            <div className="flex items-center gap-1.5 overflow-x-auto pb-1 sm:pb-0">
-              <button
-                type="button"
-                onClick={() => setActiveFilterStage('all')}
-                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer shrink-0 ${
-                  activeFilterStage === 'all'
-                    ? 'bg-slate-900 text-white shadow-xs'
-                    : 'bg-white text-slate-600 hover:text-slate-900 border border-slate-200'
-                }`}
-              >
-                Todas ({summary.allRows.length})
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setActiveFilterStage('obedece')}
-                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer shrink-0 ${
-                  activeFilterStage === 'obedece'
-                    ? 'bg-blue-700 text-white shadow-xs'
-                    : 'bg-white text-blue-800 hover:bg-blue-50 border border-blue-200'
-                }`}
-              >
-                Obedece ({summary.liqObedeceCount})
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setActiveFilterStage('nao_obedece')}
-                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer shrink-0 ${
-                  activeFilterStage === 'nao_obedece'
-                    ? 'bg-amber-700 text-white shadow-xs'
-                    : 'bg-white text-amber-800 hover:bg-amber-50 border border-amber-200'
-                }`}
-              >
-                Não Obedece ({summary.liqNaoObedeceCount})
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setActiveFilterStage('ordens_bancarias')}
-                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer shrink-0 ${
-                  activeFilterStage === 'ordens_bancarias'
-                    ? 'bg-teal-700 text-white shadow-xs'
-                    : 'bg-white text-teal-800 hover:bg-teal-50 border border-teal-200'
-                }`}
-              >
-                Ordens Bancárias ({summary.bancoRecordsCount || 0})
-              </button>
-
-              {summary.ppProntasCount > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setActiveFilterStage('base_pps')}
-                  className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer shrink-0 ${
-                    activeFilterStage === 'base_pps'
-                      ? 'bg-emerald-700 text-white shadow-xs'
-                      : 'bg-white text-emerald-800 hover:bg-emerald-50 border border-emerald-200'
-                  }`}
-                >
-                  Base de PPs ({summary.ppProntasCount})
-                </button>
-              )}
-            </div>
-
-            {/* Quick search input */}
-            <div className="relative w-full sm:w-64 shrink-0">
-              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={searchTerm}
-                onChange={(e) => setSearchTerm(e.target.value)}
-                placeholder="Buscar NL, PP, OB, situação, fonte..."
-                className="w-full pl-8 pr-3 py-1.5 bg-white border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
-              />
-            </div>
-          </div>
-
-          {/* Occurrences Table */}
-          {(() => {
-            const hidePublicarColumn = activeFilterStage === 'base_pps';
-            const isFromBasePps = (r: (typeof paginatedRows)[number]) =>
-              r.sourceType === 'base_pps' ||
-              r.sourceType === 'pp_prontas' ||
-              (r.sourceLabel || '').toLowerCase().includes('base de pps') ||
-              (r.sourceLabel || '').toLowerCase().includes('pp pronta');
-
-            return (
-              <div className="border border-slate-200 rounded-2xl overflow-hidden">
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left border-collapse text-xs">
-                    <thead>
-                      <tr className="bg-slate-100/90 text-slate-700 font-extrabold uppercase tracking-wider border-b border-slate-200 text-[11px]">
-                        <th className="py-3 px-3 text-center w-10">#</th>
-                        <th className="py-3 px-3 w-24 text-center">Data</th>
-                        <th className="py-3 px-3 w-40">Etapa / Origem</th>
-                        <th className="py-3 px-3 min-w-[180px]">Documento (NL / PP / OB)</th>
-                        <th className="py-3 px-3 min-w-[140px]">Situação</th>
-                        <th className="py-3 px-3 min-w-[120px] text-center">Fonte</th>
-                        <th className="py-3 px-3 text-right w-32">Valor (R$)</th>
-                        {!hidePublicarColumn && (
-                          <th className="py-3 px-3 text-center w-28">Publicar</th>
-                        )}
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100 font-medium">
-                      {paginatedRows.length === 0 ? (
-                        <tr>
-                          <td colSpan={hidePublicarColumn ? 7 : 8} className="py-10 text-center text-slate-400 italic">
-                            Nenhuma ocorrência encontrada para o período e filtro selecionados.
-                          </td>
-                        </tr>
-                      ) : (
-                        paginatedRows.map((row, idx) => {
-                          const realIndex = pageSize === 0 ? idx + 1 : (currentPage - 1) * pageSize + idx + 1;
-                          const rowFromBasePps = isFromBasePps(row);
-                          const isSelected = !rowFromBasePps && paraPublicarService.isSelected(row.documentNumber, summary.cnpj);
-                          return (
-                            <tr key={row.id} className={`transition-colors ${getRowHighlightClass(row.status)}`}>
-                              <td className="py-2.5 px-3 text-center tabular-nums text-[11px] text-slate-400 border-r border-slate-100">
-                                {realIndex}
-                              </td>
-                              <td className="py-2.5 px-3 text-center tabular-nums text-[11px] text-slate-600 border-r border-slate-100 whitespace-nowrap">
-                                {row.date || '—'}
-                              </td>
-                              <td className="py-2.5 px-3 border-r border-slate-100">
-                                <span
-                                  className={`inline-block px-2 py-0.5 rounded-md text-[10px] font-bold border ${getSourceBadgeStyle(row.sourceType)}`}
-                                  title={row.sourceFileName}
-                                >
-                                  {row.sourceLabel}
-                                </span>
-                              </td>
-                              <td className="py-2.5 px-3 border-r border-slate-100">
-                                {renderDocumentDisplay(row)}
-                              </td>
-                              <td className="py-2.5 px-3 border-r border-slate-100">
-                                <span
-                                  className={`inline-block px-2 py-0.5 rounded-md text-[10px] font-bold border ${getStatusBadgeStyle(row.status)}`}
-                                >
-                                  {row.status || '—'}
-                                </span>
-                              </td>
-                              <td className="py-2.5 px-3 text-center text-slate-700 text-[11px] font-mono font-bold border-r border-slate-100 whitespace-nowrap">
-                                {row.fonteRecurso || '—'}
-                              </td>
-                              <td className="py-2.5 px-3 text-right tabular-nums font-bold text-slate-900 border-r border-slate-100 whitespace-nowrap">
-                                {formatBRL(row.value)}
-                              </td>
-                              {!hidePublicarColumn && (
-                                <td className="py-2.5 px-3 text-center">
-                                  {rowFromBasePps ? (
-                                    <span className="text-slate-300 text-[11px]">—</span>
-                                  ) : (
-                                    <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
-                                      <input
-                                        type="checkbox"
-                                        checked={isSelected}
-                                        onChange={() =>
-                                          paraPublicarService.toggleItem({
-                                            documentNumber: row.documentNumber,
-                                            supplierName: summary.supplierName,
-                                            cnpj: resolveCnpj(summary.supplierName, row.documentNumber, summary.cnpj),
-                                            value: row.value,
-                                            fonteRecurso: row.fonteRecurso,
-                                            sourceType: row.sourceType,
-                                            sourceLabel: row.sourceLabel,
-                                            status: row.status,
-                                            date: row.date,
-                                          })
-                                        }
-                                        className="w-4 h-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500 cursor-pointer"
-                                      />
-                                      <span
-                                        className={`text-[10px] font-bold px-1.5 py-0.5 rounded transition ${
-                                          isSelected
-                                            ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
-                                            : 'text-slate-500 hover:text-slate-800'
-                                        }`}
-                                      >
-                                        {isSelected ? 'Sim' : 'Publicar'}
-                                      </span>
-                                    </label>
-                                  )}
-                                </td>
-                              )}
-                            </tr>
-                          );
-                        })
-                      )}
-                    </tbody>
-                    {filteredRows.length > 0 && (
-                      <tfoot>
-                        <tr className="bg-slate-100/90 border-t-2 border-slate-300 font-extrabold text-slate-900">
-                          <td colSpan={6} className="py-3 px-3 text-right uppercase text-[11px] tracking-wider">
-                            Subtotal Filtrado ({filteredRows.length} {filteredRows.length === 1 ? 'registro' : 'registros'}):
-                          </td>
-                          <td className="py-3 px-3 text-right tabular-nums text-xs text-emerald-900 whitespace-nowrap border-l border-slate-200">
-                            {formatBRL(filteredSubtotal)}
-                          </td>
-                          {!hidePublicarColumn && <td className="py-3 px-3" />}
-                        </tr>
-                      </tfoot>
-                    )}
-                  </table>
-                </div>
-              </div>
-            );
-          })()}
-
-          {/* Pagination */}
-          {pageSize > 0 && totalPages > 1 && (
-            <div className="flex items-center justify-between text-xs text-slate-500 pt-2">
-              <div className="tabular-nums">
-                Página <strong>{currentPage}</strong> de <strong>{totalPages}</strong> ({filteredRows.length} registros)
-              </div>
-              <div className="flex items-center gap-1.5">
-                <button
-                  onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
-                  disabled={currentPage === 1}
-                  className="p-1.5 rounded-lg border border-slate-200 hover:bg-slate-100 disabled:opacity-40 disabled:pointer-events-none transition cursor-pointer"
-                >
-                  <ChevronLeft className="w-4 h-4" />
-                </button>
-                <span className="font-bold text-slate-800 px-2 tabular-nums">
-                  {currentPage} / {totalPages}
-                </span>
-                <button
-                  onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
-                  disabled={currentPage === totalPages}
-                  className="p-1.5 rounded-lg border border-slate-200 hover:bg-slate-100 disabled:opacity-40 disabled:pointer-events-none transition cursor-pointer"
-                >
-                  <ChevronRight className="w-4 h-4" />
-                </button>
-              </div>
-            </div>
           )}
-            </>
-          )}
+        </div>
 
-          {/* ABA 2: HISTÓRICO 6 MESES E META */}
-          {activeModalTab === 'historico' && sixMonthHistory && (
-            <div className="space-y-5">
-              {/* Seletores de Base */}
-              <div className="bg-slate-50 border border-slate-200 rounded-2xl p-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-bold text-slate-600">Base:</span>
-                  <div className="inline-flex bg-white border border-slate-200 rounded-xl p-0.5 gap-0.5">
-                    <button
-                      type="button"
-                      onClick={() => setHistoryPaymentBasis('pago_confirmado')}
-                      className={`px-2.5 py-1 rounded-lg font-bold transition cursor-pointer ${
-                        historyPaymentBasis === 'pago_confirmado'
-                          ? 'bg-emerald-700 text-white'
-                          : 'text-slate-600 hover:bg-slate-100'
-                      }`}
-                    >
-                      OBs Confirmadas (PPs + OBs)
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setHistoryPaymentBasis('enviado')}
-                      className={`px-2.5 py-1 rounded-lg font-bold transition cursor-pointer ${
-                        historyPaymentBasis === 'enviado'
-                          ? 'bg-emerald-700 text-white'
-                          : 'text-slate-600 hover:bg-slate-100'
-                      }`}
-                    >
-                      Todas Emitidas (Conf. + AO)
-                    </button>
-                  </div>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-bold text-slate-600">Data:</span>
-                  <div className="inline-flex bg-white border border-slate-200 rounded-xl p-0.5 gap-0.5">
-                    <button
-                      type="button"
-                      onClick={() => setHistoryDateBasis('pagamento')}
-                      className={`px-2.5 py-1 rounded-lg font-bold transition cursor-pointer ${
-                        historyDateBasis === 'pagamento'
-                          ? 'bg-slate-900 text-white'
-                          : 'text-slate-600 hover:bg-slate-100'
-                      }`}
-                    >
-                      Mês de Pagamento
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setHistoryDateBasis('competencia')}
-                      className={`px-2.5 py-1 rounded-lg font-bold transition cursor-pointer ${
-                        historyDateBasis === 'competencia'
-                          ? 'bg-slate-900 text-white'
-                          : 'text-slate-600 hover:bg-slate-100'
-                      }`}
-                    >
-                      Competência
-                    </button>
-                  </div>
-                </div>
-              </div>
-
-              {historyDateBasis === 'competencia' && sixMonthHistory.row.unmappedCompetenciaCount > 0 && (
-                <div className="p-3 bg-blue-50 border border-blue-200 rounded-xl text-xs text-blue-900 flex items-center gap-2">
-                  <Info className="w-4 h-4 text-blue-600 shrink-0" />
+        {/* Conteúdo da aba ativa */}
+        <div className="flex-1 overflow-y-auto p-5 space-y-5">
+          {/* ============================================================== */}
+          {/* ABA 1: RESUMO                                                   */}
+          {/* ============================================================== */}
+          {activeTab === 'resumo' && (
+            <div className="space-y-4">
+              {sourceSituacaoFiltro && (
+                <div className="bg-slate-100 border border-slate-200 rounded-lg px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-700">
                   <span>
-                    {sixMonthHistory.row.unmappedCompetenciaCount} ordem(ns) bancária(s) ({formatBRL(sixMonthHistory.row.unmappedCompetenciaValue)}) sem competência vinculada não foram alocadas em mês específico.
+                    Aberto de Pagamentos por Fonte com o filtro{' '}
+                    <strong className="font-semibold text-slate-900">
+                      {PAGAMENTOS_FONTE_SITUACAO_OPTIONS.find((o) => o.value === sourceSituacaoFiltro)?.label ||
+                        sourceSituacaoFiltro}
+                    </strong>
+                    {sourceSituacaoFiltro === 'somente_pp_confirmada'
+                      ? ' (excluindo PPNC e CBNC do total pago).'
+                      : sourceSituacaoFiltro === 'pago_e_em_andamento'
+                      ? ' (somando pago + em andamento).'
+                      : '.'}
                   </span>
+                  <button
+                    type="button"
+                    onClick={() => setSourceSituacaoFiltro(undefined)}
+                    className="text-xs font-medium text-slate-600 hover:text-slate-900 underline cursor-pointer"
+                  >
+                    Usar visão padrão
+                  </button>
                 </div>
               )}
 
-              {/* Cards de Meta e Resumo */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                <div className="bg-white border border-slate-200 rounded-2xl p-4 space-y-1.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[10px] font-bold uppercase text-slate-500">Meta Mensal</span>
-                    {userIsAdmin && !isEditingMetaInline && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const r = sixMonthHistory.row;
-                          setEditMetaSemMeta(r.metaMensal === null || r.metaMensal <= 0);
-                          setEditMetaVal(r.metaMensal ? r.metaMensal.toFixed(2).replace('.', ',') : '');
-                          setEditMetaGrupo(
-                            r.grupoGerencial !== 'Sem grupo definido'
-                              ? r.grupoGerencial
-                              : 'Outros fornecedores'
-                          );
-                          setEditMetaOrigem(
-                            r.origemValor && r.origemValor !== 'Sem meta'
-                              ? r.origemValor
-                              : 'Média gerencial (editada)'
-                          );
-                          setIsEditingMetaInline(true);
-                        }}
-                        className="text-[11px] font-bold text-emerald-700 hover:text-emerald-900 inline-flex items-center gap-1 cursor-pointer"
-                      >
-                        <Edit3 className="w-3 h-3" /> Editar
-                      </button>
-                    )}
+              {/* 3 cards neutros */}
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                {/* Card 1: Em andamento */}
+                <div className="bg-white border border-slate-200 rounded-lg p-5 flex flex-col justify-between gap-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-medium text-slate-600">Em andamento</span>
+                    <span className="text-[11px] text-slate-500">
+                      {pluralize(activeInProgressCount, 'registro', 'registros')}
+                    </span>
                   </div>
-                  <div className="text-lg font-black text-slate-900">
-                    {sixMonthHistory.row.metaMensal !== null && sixMonthHistory.row.metaMensal > 0
-                      ? formatBRL(sixMonthHistory.row.metaMensal)
-                      : 'Sem meta'}
+                  <div className="text-2xl font-semibold text-slate-900 tabular-nums">
+                    {formatBRL(summary.totalConsolidatedValue)}
                   </div>
-                  <div className="text-[11px] text-slate-500">
-                    Origem: <strong className="text-slate-700">{sixMonthHistory.row.origemValor}</strong>
-                  </div>
-                  <div className="text-[11px] text-slate-500 truncate" title={sixMonthHistory.row.grupoGerencial}>
-                    Grupo: <strong className="text-slate-700">{sixMonthHistory.row.grupoGerencial}</strong>
-                  </div>
-                  <div className="flex flex-wrap gap-1 pt-0.5">
-                    {sixMonthHistory.row.isAutoCalculatedMeta && (
-                      <span className="px-1.5 py-0.5 bg-emerald-100 text-emerald-800 text-[10px] font-bold rounded">
-                        calculada (OBs confirmadas)
-                      </span>
-                    )}
-                    {sixMonthHistory.row.vinculoPorNome && (
-                      <span className="px-1.5 py-0.5 bg-blue-100 text-blue-800 text-[10px] font-bold rounded">
-                        vínculo por nome
-                      </span>
-                    )}
-                    {sixMonthHistory.row.isManualOverride && (
-                      <span className="px-1.5 py-0.5 bg-indigo-100 text-indigo-800 text-[10px] font-bold rounded">
-                        editada manualmente
-                      </span>
-                    )}
-                  </div>
-                </div>
-
-                <div className="bg-emerald-50/70 border border-emerald-200 rounded-2xl p-4 space-y-1">
-                  <span className="text-[10px] font-bold uppercase text-emerald-800">
-                    Mês Atual ({sixMonthHistory.months[5]?.shortLabel})
-                  </span>
-                  <div className="text-lg font-black text-emerald-950">
-                    {formatBRL(sixMonthHistory.row.valorMesAtual)}
-                  </div>
-                  <div className="text-[11px] text-emerald-700">
-                    {historyPaymentBasis === 'pago_confirmado'
-                      ? 'OBs confirmadas (PPs + OBs)'
-                      : 'Todas as OBs emitidas (Conf. + AO)'}
-                  </div>
-                </div>
-
-                <div className="bg-amber-50/70 border border-amber-200 rounded-2xl p-4 space-y-1.5">
-                  <span className="text-[10px] font-bold uppercase text-amber-800">
-                    Falta para a Meta ({sixMonthHistory.months[5]?.shortLabel})
-                  </span>
-                  <div className="text-lg font-black text-amber-950">
-                    {sixMonthHistory.row.faltaMeta !== null
-                      ? sixMonthHistory.row.faltaMeta === 0
-                        ? 'Meta Atingida!'
-                        : formatBRL(sixMonthHistory.row.faltaMeta)
-                      : 'Sem meta'}
-                  </div>
-                  {sixMonthHistory.row.percentualAtingido !== null && (
-                    <div className="space-y-1">
-                      <div className="w-full h-2 bg-slate-200 rounded-full overflow-hidden">
-                        <div
-                          className={`h-full rounded-full ${
-                            sixMonthHistory.row.statusMeta === 'green'
-                              ? 'bg-emerald-500'
-                              : sixMonthHistory.row.statusMeta === 'yellow'
-                              ? 'bg-amber-500'
-                              : 'bg-rose-500'
-                          }`}
-                          style={{ width: `${Math.min(100, Math.max(0, sixMonthHistory.row.percentualAtingido))}%` }}
-                        />
-                      </div>
-                      <span className="text-[11px] font-bold text-slate-700 block">
-                        {sixMonthHistory.row.percentualAtingido.toFixed(1).replace('.', ',')}% atingido
-                      </span>
-                    </div>
+                  <p className="text-xs text-slate-600 leading-relaxed">
+                    PPs {formatBRL(summary.ppProntasAOValue)} · Obedece{' '}
+                    {formatBRL(summary.liqObedeceValue)} · Não obedece{' '}
+                    {formatBRL(summary.liqNaoObedeceValue)}
+                  </p>
+                  {(summary.aPagarSemObValue || 0) > 0 && (
+                    <p className="text-[11px] text-slate-500 tabular-nums">
+                      A pagar, sem OB: {formatBRL(summary.aPagarSemObValue || 0)}
+                    </p>
                   )}
                 </div>
 
-                <div className="bg-slate-50 border border-slate-200 rounded-2xl p-4 space-y-1">
-                  <span className="text-[10px] font-bold uppercase text-slate-500">
-                    Média Mensal ({sixMonthHistory.row.mediaBaseMesesCount || 0}m)
-                  </span>
-                  <div className="text-lg font-black text-slate-900">
-                    {formatBRL(sixMonthHistory.row.media6Meses)}
+                {/* Card 2: Pago no período */}
+                {(() => {
+                  const excludeAguardando = sourceSituacaoFiltro === 'somente_pp_confirmada';
+                  const displayedPago = excludeAguardando
+                    ? Math.max(0, paymentsBreakdown.totalPago - (paymentsBreakdown.pagoAguardandoPpTotal || 0))
+                    : sourceSituacaoFiltro === 'pago_e_em_andamento'
+                    ? paymentsBreakdown.totalPago + (summary.ppProntasAOValue || 0)
+                    : paymentsBreakdown.totalPago;
+                  const displayedOrdersCount = excludeAguardando
+                    ? Math.max(0, confirmedOrdersCount - (paymentsBreakdown.pagoAguardandoPpCount || 0))
+                    : confirmedOrdersCount;
+
+                  return (
+                    <div className="bg-white border border-slate-200 rounded-lg p-5 flex flex-col justify-between gap-2">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-medium text-slate-600">
+                          {sourceSituacaoFiltro === 'somente_pp_confirmada'
+                            ? 'Pago (somente PP confirmada)'
+                            : sourceSituacaoFiltro === 'pago_e_em_andamento'
+                            ? 'Pago + PPs em andamento'
+                            : 'Pago no período'}
+                        </span>
+                        <span className="text-[11px] text-slate-500">
+                          {activePeriodSelection.label}
+                        </span>
+                      </div>
+                      <div className="text-2xl font-semibold text-slate-900 tabular-nums">
+                        {formatBRL(displayedPago)}
+                      </div>
+                      <p className="text-xs text-slate-600">
+                        {displayedOrdersCount === 0
+                          ? 'Nenhum pagamento confirmado no período'
+                          : pluralize(displayedOrdersCount, 'pagamento confirmado', 'pagamentos confirmados')}
+                      </p>
+                      {!excludeAguardando && (paymentsBreakdown.pagoAguardandoPpCount || 0) > 0 && (
+                        <p className="text-[11px] text-slate-500 tabular-nums">
+                          inclui {formatBRL(paymentsBreakdown.pagoAguardandoPpTotal || 0)} (
+                          {pluralize(paymentsBreakdown.pagoAguardandoPpCount || 0, 'PP', 'PPs')}) aguardando confirmação da PP
+                        </p>
+                      )}
+                      {(paymentsBreakdown.semDataCount || 0) > 0 && (
+                        <p className="text-[11px] text-amber-700 tabular-nums">
+                          Sem data: {pluralize(paymentsBreakdown.semDataCount || 0, 'registro', 'registros')} ({formatBRL(paymentsBreakdown.semDataTotal || 0)})
+                        </p>
+                      )}
+                    </div>
+                  );
+                })()}
+
+                {/* Card 3: Meta do mês */}
+                <div className="bg-white border border-slate-200 rounded-lg p-5 flex flex-col justify-between gap-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-medium text-slate-600">
+                      Meta do mês ({currentMonthMeta.shortLabel})
+                    </span>
+                    <span className="inline-flex items-center gap-1.5 text-xs text-slate-700">
+                      <span
+                        className={`w-2 h-2 rounded-full ${getMetaStatusDotClass(histRow.statusMeta)}`}
+                      />
+                      <span>{histRow.statusMetaLabel}</span>
+                    </span>
                   </div>
-                  <div className="text-[11px] text-slate-500">
-                    Total 6m: <strong className="text-slate-700">{formatBRL(sixMonthHistory.row.total6Meses)}</strong>
+                  <div className="text-2xl font-semibold text-slate-900 tabular-nums">
+                    {histRow.metaMensal !== null ? formatBRL(histRow.metaMensal) : 'Sem meta'}
+                  </div>
+                  <div className="text-xs text-slate-600 space-y-0.5">
+                    <p>
+                      Pago no mês: <span className="font-medium text-slate-800 tabular-nums">{formatBRL(histRow.valorMesAtual)}</span>
+                      {histRow.faltaMeta !== null && (
+                        <>
+                          {' '}· Falta:{' '}
+                          <span className="font-medium text-slate-800 tabular-nums">
+                            {formatBRL(histRow.faltaMeta)}
+                          </span>
+                        </>
+                      )}
+                    </p>
+                    <p className="text-[11px] text-slate-500">
+                      {histRow.metaOrigin === 'definida'
+                        ? 'Meta definida'
+                        : histRow.metaOrigin === 'sugerida'
+                        ? `Sugerida: média dos últimos ${pluralize(histRow.suggestedBaseMonthsCount, 'mês', 'meses')}`
+                        : 'Sem meta definida'}
+                      {histRow.isCurrentMonthRef && histRow.esperadoAteHoje !== null && (
+                        <> · Esperado até hoje: {formatBRL(histRow.esperadoAteHoje)}</>
+                      )}
+                    </p>
                   </div>
                 </div>
               </div>
 
-              {/* Edição rápida de meta (Admin) */}
-              {isEditingMetaInline && userIsAdmin && (
-                <div className="bg-emerald-50/60 border-2 border-emerald-300 rounded-2xl p-4 space-y-3 text-xs">
-                  <div className="font-black text-slate-900">Editar Meta Mensal deste Fornecedor</div>
-                  <label className="flex items-center gap-2 font-semibold text-slate-700 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={editMetaSemMeta}
-                      onChange={(e) => setEditMetaSemMeta(e.target.checked)}
-                      className="rounded border-slate-300 text-emerald-600"
-                    />
-                    <span>Marcar como &ldquo;Sem meta&rdquo;</span>
-                  </label>
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                    {!editMetaSemMeta && (
-                      <div>
-                        <label className="block font-bold text-slate-700 mb-1">Meta Mensal (R$)</label>
-                        <input
-                          type="text"
-                          value={editMetaVal}
-                          onChange={(e) => setEditMetaVal(e.target.value)}
-                          placeholder="Ex.: 120000,00"
-                          className="w-full px-3 py-1.5 bg-white border border-slate-300 rounded-xl font-bold text-slate-900"
-                        />
-                      </div>
-                    )}
-                    <div>
-                      <label className="block font-bold text-slate-700 mb-1">Grupo Gerencial</label>
-                      <select
-                        value={editMetaGrupo}
-                        onChange={(e) => setEditMetaGrupo(e.target.value)}
-                        className="w-full px-3 py-1.5 bg-white border border-slate-300 rounded-xl font-medium text-slate-900"
-                      >
-                        {GRUPOS_GERENCIAIS.map((g) => (
-                          <option key={g} value={g}>
-                            {g}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                    {!editMetaSemMeta && (
-                      <div>
-                        <label className="block font-bold text-slate-700 mb-1">Origem do Valor</label>
-                        <select
-                          value={editMetaOrigem}
-                          onChange={(e) => setEditMetaOrigem(e.target.value)}
-                          className="w-full px-3 py-1.5 bg-white border border-slate-300 rounded-xl font-medium text-slate-900"
-                        >
-                          {ORIGENS_VALOR_OPCOES.map((o) => (
-                            <option key={o} value={o}>
-                              {o}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                    )}
-                  </div>
-                  <div className="flex justify-end gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setIsEditingMetaInline(false)}
-                      className="px-3 py-1.5 bg-white border border-slate-300 text-slate-700 font-bold rounded-xl cursor-pointer"
-                    >
-                      Cancelar
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const parsed = editMetaSemMeta ? null : parseCurrencyValue(editMetaVal);
-                        const saved = upsertManualMetaForSupplier({
-                          empresa: supplier.name,
-                          cnpj: supplier.cnpj,
-                          metaMensal: parsed && parsed > 0 ? parsed : null,
-                          grupoGerencial: editMetaGrupo,
-                          origemValor: editMetaSemMeta ? 'Sem referência mensal' : editMetaOrigem,
-                        });
-                        setMetasStore(saved);
-                        setIsEditingMetaInline(false);
-                      }}
-                      className="px-4 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white font-bold rounded-xl inline-flex items-center gap-1 cursor-pointer"
-                    >
-                      <Check className="w-3.5 h-3.5" /> Salvar
-                    </button>
-                  </div>
+              {/* Aviso de reimportação quando planilhas de liquidação antigas não têm CE/Competência */}
+              {dossier.needsReimportForCeOrComp && (
+                <div className="bg-white border border-amber-300 rounded-lg px-4 py-3 flex items-center gap-2.5 text-xs text-slate-700">
+                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                  <span>
+                    Reimporte as planilhas de liquidação para trazer CE e competência.
+                  </span>
                 </div>
               )}
 
-              {/* Tabela dos Últimos 6 Meses */}
-              <div className="border border-slate-200 rounded-2xl overflow-hidden">
-                <table className="w-full text-left text-xs border-collapse">
-                  <thead className="bg-slate-100 text-slate-700 font-extrabold uppercase text-[10px] border-b border-slate-200">
-                    <tr>
-                      <th className="py-3 px-4">Mês de Referência</th>
-                      <th className="py-3 px-4 text-right">
-                        {historyPaymentBasis === 'enviado' ? 'Valor Enviado (OBs)' : 'Valor Pago (Banco)'}
-                      </th>
-                      <th className="py-3 px-4 text-right">Meta Mensal</th>
-                      <th className="py-3 px-4 text-right">Falta p/ Meta</th>
-                      <th className="py-3 px-4 min-w-[160px]">Atingimento</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {sixMonthHistory.months.map((m) => {
-                      const val = sixMonthHistory.row.valoresPorMes[m.key] ?? 0;
-                      const meta = sixMonthHistory.row.metaMensal;
-                      const falta = meta && meta > 0 ? Math.max(0, meta - val) : null;
-                      const pct = meta && meta > 0 ? (val / meta) * 100 : null;
-                      const barCls =
-                        pct === null
-                          ? 'bg-slate-300'
-                          : pct >= 100
-                          ? 'bg-emerald-500'
-                          : pct >= 50
-                          ? 'bg-amber-500'
-                          : 'bg-rose-500';
-                      return (
-                        <tr
-                          key={m.key}
-                          className={m.isCurrentMonth ? 'bg-emerald-50/50 font-semibold' : 'hover:bg-slate-50'}
+              {/* Linha única recolhida: Observações sobre os dados */}
+              {observations.count > 0 && (
+                <div className="bg-white border border-slate-200 rounded-lg">
+                  <button
+                    type="button"
+                    onClick={() => setObsExpanded((v) => !v)}
+                    className="w-full px-4 py-3 flex items-center justify-between text-left text-xs font-medium text-slate-700 hover:bg-slate-50 rounded-lg transition cursor-pointer"
+                  >
+                    <span>Observações sobre os dados ({observations.count})</span>
+                    {obsExpanded ? (
+                      <ChevronUp className="w-4 h-4 text-slate-400" />
+                    ) : (
+                      <ChevronDown className="w-4 h-4 text-slate-400" />
+                    )}
+                  </button>
+
+                  {obsExpanded && (
+                    <div className="border-t border-slate-200 divide-y divide-slate-100">
+                      {observations.entries.map((obs) => (
+                        <div
+                          key={obs.key}
+                          className="px-4 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
                         >
-                          <td className="py-3 px-4 text-slate-900">
-                            <span className="font-bold">{m.fullLabel}</span>
-                            {m.isCurrentMonth && (
-                              <span className="ml-2 px-1.5 py-0.5 text-[10px] font-bold bg-emerald-100 text-emerald-800 rounded">
-                                Mês atual
+                          <div className="text-slate-700">
+                            <span
+                              className={
+                                obs.tooltip ? 'underline decoration-dotted cursor-help' : ''
+                              }
+                              title={obs.tooltip}
+                            >
+                              {obs.label}
+                            </span>
+                            {obs.detail && (
+                              <span className="block text-[11px] text-slate-500 mt-0.5">
+                                {obs.detail}
                               </span>
                             )}
-                          </td>
-                          <td className="py-3 px-4 text-right font-mono font-bold text-slate-900">
-                            {formatBRL(val)}
-                          </td>
-                          <td className="py-3 px-4 text-right font-mono text-slate-600">
-                            {meta && meta > 0 ? formatBRL(meta) : 'Sem meta'}
-                          </td>
-                          <td className="py-3 px-4 text-right font-mono font-bold text-slate-800">
-                            {falta !== null ? (falta === 0 ? 'Atingida' : formatBRL(falta)) : '—'}
-                          </td>
-                          <td className="py-3 px-4">
-                            {pct !== null ? (
-                              <div className="flex items-center gap-2">
-                                <div className="flex-1 h-2 bg-slate-200 rounded-full overflow-hidden">
-                                  <div
-                                    className={`h-full rounded-full ${barCls}`}
-                                    style={{ width: `${Math.min(100, Math.max(0, pct))}%` }}
-                                  />
-                                </div>
-                                <span className="font-mono font-bold text-[11px] text-slate-700 w-12 text-right">
-                                  {pct.toFixed(0)}%
-                                </span>
-                              </div>
-                            ) : (
-                              <span className="text-slate-400">Sem meta</span>
-                            )}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                  <tfoot>
-                    <tr className="bg-slate-100 border-t-2 border-slate-300 font-black text-slate-900">
-                      <td className="py-3 px-4">Total / Média nos 6 Meses</td>
-                      <td className="py-3 px-4 text-right font-mono">
-                        {formatBRL(sixMonthHistory.row.total6Meses)}
-                      </td>
-                      <td colSpan={3} className="py-3 px-4 text-right text-slate-700">
-                        Média mensal (6m): <span className="font-mono text-emerald-900">{formatBRL(sixMonthHistory.row.media6Meses)}</span>
-                      </td>
-                    </tr>
-                  </tfoot>
-                </table>
-              </div>
+                          </div>
+
+                          {obs.filterKey && (
+                            <button
+                              type="button"
+                              onClick={() => openDocumentsWithObservation(obs.filterKey!)}
+                              className="self-start sm:self-auto px-2.5 py-1 rounded border border-slate-200 bg-white hover:bg-slate-100 text-xs font-medium text-slate-700 transition cursor-pointer"
+                            >
+                              Filtrar
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
 
-          {/* ABA 3: FICHA COMPLETA (DOSSIÊ UNIFICADO DO FORNECEDOR) */}
-          {activeModalTab === 'ficha' && dossier && (
+          {/* ============================================================== */}
+          {/* ABA 2: DOCUMENTOS                                               */}
+          {/* ============================================================== */}
+          {activeTab === 'documentos' && (
             <div className="space-y-4">
-              {/* Resumo no Topo */}
-              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 text-xs">
-                <div className="bg-slate-900 text-white rounded-xl p-3">
-                  <div className="text-[10px] font-bold uppercase text-slate-400">Despesas Unificadas</div>
-                  <div className="text-base font-black text-emerald-400">{dossier.totalRegistros}</div>
-                  <div className="text-[10px] text-slate-300 font-mono">{formatBRL(dossier.valorTotal)}</div>
+              {dossier.needsReimportForCeOrComp && (
+                <div className="bg-white border border-amber-300 rounded-lg px-4 py-2.5 flex items-center gap-2 text-xs text-slate-700">
+                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                  <span>
+                    Reimporte as planilhas de liquidação para trazer CE e competência.
+                  </span>
                 </div>
-                <div className="bg-indigo-50 border border-indigo-200 rounded-xl p-3">
-                  <div className="text-[10px] font-bold uppercase text-indigo-800">Processos SEI</div>
-                  <div className="text-base font-black text-indigo-950">{dossier.processosDistintosCount}</div>
-                  <div className="text-[10px] text-indigo-700">distinto(s)</div>
-                </div>
-                <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-3">
-                  <div className="text-[10px] font-bold uppercase text-emerald-800">Competências</div>
-                  <div className="text-base font-black text-emerald-950">{dossier.competenciasEnvolvidas.length}</div>
-                  <div className="text-[10px] text-emerald-700 truncate" title={dossier.competenciasEnvolvidas.join(', ')}>
-                    {dossier.competenciasEnvolvidas.slice(0, 3).join(', ') || 'Não informadas'}
-                  </div>
-                </div>
-                <div className="bg-blue-50 border border-blue-200 rounded-xl p-3">
-                  <div className="text-[10px] font-bold uppercase text-blue-800">Com CE / Sem CE</div>
-                  <div className="text-base font-black text-blue-950">
-                    {dossier.comCeCount} <span className="text-xs font-semibold text-blue-600">/ {dossier.semCeCount}</span>
-                  </div>
-                  <div className="text-[10px] text-blue-700">Despesa Certificada</div>
-                </div>
-                <div className="bg-amber-50 border border-amber-200 rounded-xl p-3">
-                  <div className="text-[10px] font-bold uppercase text-amber-800">Sem NL</div>
-                  <div className="text-base font-black text-amber-950">{dossier.semNlCount}</div>
-                  <div className="text-[10px] text-amber-700">registro(s) sem NL</div>
-                </div>
-                <div className="bg-sky-50 border border-sky-200 rounded-xl p-3">
-                  <div className="text-[10px] font-bold uppercase text-sky-800">Vínculo por Nome</div>
-                  <div className="text-base font-black text-sky-950">{dossier.vinculoPorNomeCount}</div>
-                  <div className="text-[10px] text-sky-700">sem CNPJ na origem</div>
-                </div>
-              </div>
+              )}
 
-              {/* Barra de Filtros, Agrupamento e Exportação */}
-              <div className="bg-slate-50 border border-slate-200 rounded-2xl p-3.5 space-y-3 text-xs">
-                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
-                  <div className="relative flex-1 max-w-md">
-                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              {/* Barra de filtros e controles */}
+              <div className="bg-white border border-slate-200 rounded-lg p-3.5 space-y-3">
+                <div className="flex flex-col lg:flex-row lg:items-center gap-2.5">
+                  <div className="relative flex-1 min-w-[220px]">
+                    <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                     <input
                       type="text"
-                      value={dossierSearch}
-                      onChange={(e) => setDossierSearch(e.target.value)}
-                      placeholder="Buscar NL, PP, OB, Processo SEI, CE, NF, Empenho..."
-                      className="w-full pl-8 pr-3 py-1.5 bg-white border border-slate-300 rounded-xl text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                      value={docSearch}
+                      onChange={(e) => setDocSearch(e.target.value)}
+                      placeholder="Buscar por NL, PP, OB, CE, NF, processo SEI ou situação..."
+                      className="w-full pl-9 pr-3 py-1.5 text-xs border border-slate-200 rounded-lg bg-white text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-slate-400"
                     />
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
-                    <div className="inline-flex items-center bg-white border border-slate-300 rounded-xl p-0.5 gap-0.5">
-                      <span className="px-2 text-[10px] font-bold uppercase text-slate-500 flex items-center gap-1">
-                        <Layers className="w-3 h-3" /> Agrupar:
-                      </span>
+                    <select
+                      value={docFilterStatus}
+                      onChange={(e) => setDocFilterStatus(e.target.value)}
+                      className="text-xs border border-slate-200 rounded-lg px-2.5 py-1.5 bg-white text-slate-700"
+                    >
+                      <option value="all">Todas as situações</option>
+                      {docFilterOptions.hasAguardandoPp && (
+                        <option value="__aguardando_pp__">Aguardando confirmação da PP</option>
+                      )}
+                      {docFilterOptions.hasProblemaBanco && (
+                        <option value="__problema_banco__">Com problema no banco (RJ)</option>
+                      )}
+                      {docFilterOptions.statuses.map((s) => (
+                        <option key={s} value={s}>
+                          {s}
+                        </option>
+                      ))}
+                    </select>
+
+                    {docFilterOptions.competencias.length > 0 && (
+                      <select
+                        value={docFilterComp}
+                        onChange={(e) => setDocFilterComp(e.target.value)}
+                        className="text-xs border border-slate-200 rounded-lg px-2.5 py-1.5 bg-white text-slate-700"
+                      >
+                        <option value="all">Todas as competências</option>
+                        {docFilterOptions.competencias.map((c) => (
+                          <option key={c} value={c}>
+                            {c}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+
+                    {docFilterOptions.processos.length > 0 && (
+                      <select
+                        value={docFilterProc}
+                        onChange={(e) => setDocFilterProc(e.target.value)}
+                        className="text-xs border border-slate-200 rounded-lg px-2.5 py-1.5 bg-white text-slate-700 max-w-[200px]"
+                      >
+                        <option value="all">Todos os processos SEI</option>
+                        {docFilterOptions.processos.map((p) => (
+                          <option key={p} value={p}>
+                            {p}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+
+                    {docFilterOptions.ces.length > 0 && (
+                      <select
+                        value={docFilterCe}
+                        onChange={(e) => setDocFilterCe(e.target.value)}
+                        className="text-xs border border-slate-200 rounded-lg px-2.5 py-1.5 bg-white text-slate-700 max-w-[180px]"
+                      >
+                        <option value="all">Todas as CEs</option>
+                        {docFilterOptions.ces.map((ce) => (
+                          <option key={ce} value={ce}>
+                            {ce}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+
+                    <select
+                      value={docObsFilter}
+                      onChange={(e) => setDocObsFilter(e.target.value as ObsFilterKey)}
+                      className="text-xs border border-slate-200 rounded-lg px-2.5 py-1.5 bg-white text-slate-700"
+                    >
+                      <option value="all">Todas as observações</option>
+                      <option value="aguardando_pp">Aguardando confirmação da PP (PPNC/CBNC)</option>
+                      <option value="ppnc_antigas">Aguardando confirmação &gt; 15 dias / sem data</option>
+                      <option value="problema_banco">Com problema no banco (RJ)</option>
+                      <option value="stale_nl">Fila desatualizada (NL com PP)</option>
+                      <option value="sem_ne">Sem nota de empenho</option>
+                      <option value="ao_incompleta">PP incompleta</option>
+                      <option value="sem_nl">Sem NL</option>
+                      <option value="por_nome">Identificado pelo nome</option>
+                      <option value="sem_ce">Sem CE</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
+                  <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600">
+                    <span>
+                      <strong className="font-semibold text-slate-900">
+                        {pluralize(filteredDossierItems.length, 'documento', 'documentos')}
+                      </strong>{' '}
+                      · Soma exibida:{' '}
+                      <strong className="font-semibold text-slate-900 tabular-nums">
+                        {formatBRL(filteredDossierSubtotal)}
+                      </strong>
+                    </span>
+                    {encerradasCount > 0 && (
+                      <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={showEncerradas}
+                          onChange={(e) => setShowEncerradas(e.target.checked)}
+                          className="w-3.5 h-3.5 rounded border-slate-300 text-slate-900 cursor-pointer"
+                        />
+                        <span>Mostrar encerradas ({encerradasCount})</span>
+                      </label>
+                    )}
+                    {hasActiveDocFilters && (
                       <button
                         type="button"
-                        onClick={() => setDossierGroupBy('none')}
-                        className={`px-2.5 py-1 rounded-lg font-bold transition cursor-pointer ${
-                          dossierGroupBy === 'none'
-                            ? 'bg-slate-900 text-white'
-                            : 'text-slate-600 hover:bg-slate-100'
-                        }`}
+                        onClick={clearDocFilters}
+                        className="text-xs text-slate-600 hover:text-slate-900 underline cursor-pointer"
                       >
-                        Nenhum
+                        Limpar filtros
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => setDossierGroupBy('ce')}
-                        className={`px-2.5 py-1 rounded-lg font-bold transition cursor-pointer ${
-                          dossierGroupBy === 'ce'
-                            ? 'bg-blue-700 text-white'
-                            : 'text-slate-600 hover:bg-slate-100'
-                        }`}
-                      >
-                        Por CE
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setDossierGroupBy('processo')}
-                        className={`px-2.5 py-1 rounded-lg font-bold transition cursor-pointer ${
-                          dossierGroupBy === 'processo'
-                            ? 'bg-indigo-700 text-white'
-                            : 'text-slate-600 hover:bg-slate-100'
-                        }`}
-                      >
-                        Por Processo SEI
-                      </button>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-xs">
+                      {(
+                        [
+                          { id: 'none', label: 'Lista' },
+                          { id: 'ob', label: 'Por OB' },
+                          { id: 'ce', label: 'Por CE' },
+                          { id: 'processo', label: 'Por processo SEI' },
+                        ] as Array<{ id: 'none' | 'ob' | 'ce' | 'processo'; label: string }>
+                      ).map((g) => (
+                        <button
+                          key={g.id}
+                          type="button"
+                          onClick={() => setDocGroupBy(g.id)}
+                          className={`px-2.5 py-1 rounded-md font-medium transition cursor-pointer ${
+                            docGroupBy === g.id
+                              ? 'bg-white text-slate-900 border border-slate-200'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          {g.label}
+                        </button>
+                      ))}
                     </div>
 
                     <button
                       type="button"
-                      onClick={() => exportDossierToExcel(dossier, filteredDossierItems)}
-                      className="px-3 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white font-bold rounded-xl inline-flex items-center gap-1.5 cursor-pointer transition"
+                      onClick={() => setShowMoreCols((v) => !v)}
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition cursor-pointer ${
+                        showMoreCols
+                          ? 'bg-slate-900 text-white border-slate-900'
+                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                      }`}
                     >
-                      <Download className="w-3.5 h-3.5" />
-                      <span>Exportar Ficha (Excel)</span>
+                      <Columns className="w-3.5 h-3.5" />
+                      <span>{showMoreCols ? 'Menos colunas' : 'Mais colunas'}</span>
                     </button>
-                  </div>
-                </div>
 
-                <div className="flex flex-wrap items-center gap-2">
-                  {dossierFilterOptions.competencias.length > 0 && (
-                    <select
-                      value={dossierFilterComp}
-                      onChange={(e) => setDossierFilterComp(e.target.value)}
-                      className="bg-white border border-slate-300 rounded-lg px-2.5 py-1 text-xs font-semibold text-slate-700 cursor-pointer"
-                    >
-                      <option value="all">Todas as Competências</option>
-                      {dossierFilterOptions.competencias.map((c) => (
-                        <option key={c} value={c}>
-                          {c}
-                        </option>
-                      ))}
-                    </select>
-                  )}
-
-                  {dossierFilterOptions.processos.length > 0 && (
-                    <select
-                      value={dossierFilterProc}
-                      onChange={(e) => setDossierFilterProc(e.target.value)}
-                      className="bg-white border border-slate-300 rounded-lg px-2.5 py-1 text-xs font-semibold text-slate-700 max-w-[230px] cursor-pointer"
-                    >
-                      <option value="all">Todos os Processos SEI</option>
-                      {dossierFilterOptions.processos.map((p) => (
-                        <option key={p} value={p}>
-                          {p}
-                        </option>
-                      ))}
-                    </select>
-                  )}
-
-                  {dossierFilterOptions.ces.length > 0 && (
-                    <select
-                      value={dossierFilterCe}
-                      onChange={(e) => setDossierFilterCe(e.target.value)}
-                      className="bg-white border border-slate-300 rounded-lg px-2.5 py-1 text-xs font-semibold text-slate-700 cursor-pointer"
-                    >
-                      <option value="all">Todas as CEs</option>
-                      {dossierFilterOptions.ces.map((ce) => (
-                        <option key={ce} value={ce}>
-                          {ce}
-                        </option>
-                      ))}
-                    </select>
-                  )}
-
-                  {dossierFilterOptions.statuses.length > 0 && (
-                    <select
-                      value={dossierFilterStatus}
-                      onChange={(e) => setDossierFilterStatus(e.target.value)}
-                      className="bg-white border border-slate-300 rounded-lg px-2.5 py-1 text-xs font-semibold text-slate-700 cursor-pointer"
-                    >
-                      <option value="all">Todos os Status</option>
-                      {dossierFilterOptions.statuses.map((st) => (
-                        <option key={st} value={st}>
-                          {st}
-                        </option>
-                      ))}
-                    </select>
-                  )}
-
-                  {(dossierSearch ||
-                    dossierFilterComp !== 'all' ||
-                    dossierFilterProc !== 'all' ||
-                    dossierFilterCe !== 'all' ||
-                    dossierFilterStatus !== 'all') && (
                     <button
                       type="button"
-                      onClick={() => {
-                        setDossierSearch('');
-                        setDossierFilterComp('all');
-                        setDossierFilterProc('all');
-                        setDossierFilterCe('all');
-                        setDossierFilterStatus('all');
-                      }}
-                      className="text-xs font-bold text-rose-700 hover:underline cursor-pointer"
+                      onClick={() => void exportDossierToExcel(dossier, filteredDossierItems)}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700 transition cursor-pointer"
                     >
-                      Limpar filtros
+                      <Download className="w-3.5 h-3.5" />
+                      <span>Exportar Excel</span>
                     </button>
-                  )}
+                  </div>
                 </div>
               </div>
 
-              {/* Tabela da Ficha Completa (com ocultação automática de colunas vazias) */}
-              {(() => {
-                const renderItemRow = (item: SupplierDossierItem) => (
-                  <tr key={item.id} className="hover:bg-slate-50/90 transition-colors">
-                    <td className="py-2.5 px-3 border-r border-slate-100">
-                      <div className="flex flex-wrap items-center gap-1">
-                        {item.nlNumero && (
-                          <span className="px-1.5 py-0.5 bg-slate-100 text-slate-900 border border-slate-200 rounded font-mono text-[11px] font-bold">
-                            {item.nlNumero}
-                          </span>
-                        )}
-                        {item.ppNumero && (
-                          <span className="px-1.5 py-0.5 bg-emerald-50 text-emerald-900 border border-emerald-200 rounded font-mono text-[11px] font-bold">
-                            PP: {item.ppNumero}
-                          </span>
-                        )}
-                        {item.obNumero && (
-                          <span className="px-1.5 py-0.5 bg-teal-50 text-teal-900 border border-teal-200 rounded font-mono text-[11px] font-bold">
-                            OB: {item.obNumero}
-                          </span>
-                        )}
-                        {item.semNl && (
-                          <span className="px-1.5 py-0.5 bg-amber-100 text-amber-900 border border-amber-300 rounded text-[10px] font-bold">
-                            sem NL
-                          </span>
-                        )}
-                        {item.vinculoPorNome && (
-                          <span className="px-1.5 py-0.5 bg-sky-100 text-sky-900 border border-sky-200 rounded text-[10px] font-bold">
-                            vínculo por nome
-                          </span>
-                        )}
-                      </div>
-                    </td>
-                    <td className="py-2.5 px-3 text-right font-mono font-bold text-slate-900 border-r border-slate-100 whitespace-nowrap">
-                      {formatBRL(item.valor)}
-                    </td>
-                    {visibleDossierCols.dataAceite && (
-                      <td className="py-2.5 px-2.5 text-center font-mono text-[11px] text-slate-600 border-r border-slate-100 whitespace-nowrap">
-                        {item.dataAceite || '—'}
-                      </td>
-                    )}
-                    {visibleDossierCols.dataVencimento && (
-                      <td className="py-2.5 px-2.5 text-center font-mono text-[11px] text-slate-600 border-r border-slate-100 whitespace-nowrap">
-                        {item.dataVencimento || '—'}
-                      </td>
-                    )}
-                    {visibleDossierCols.dataPagamento && (
-                      <td className="py-2.5 px-2.5 text-center font-mono text-[11px] text-slate-600 border-r border-slate-100 whitespace-nowrap">
-                        {item.dataPagamento || '—'}
-                      </td>
-                    )}
-                    {visibleDossierCols.competencia && (
-                      <td className="py-2.5 px-2.5 text-center text-[11px] font-bold text-emerald-800 border-r border-slate-100 whitespace-nowrap">
-                        {item.competenciaLabel || '—'}
-                      </td>
-                    )}
-                    {visibleDossierCols.processoSei && (
-                      <td className="py-2.5 px-2.5 font-mono text-[11px] text-indigo-900 border-r border-slate-100 whitespace-nowrap">
-                        {item.processoSei || '—'}
-                      </td>
-                    )}
-                    {visibleDossierCols.idJustificativa && (
-                      <td className="py-2.5 px-2.5 font-mono text-[11px] text-slate-700 border-r border-slate-100 whitespace-nowrap">
-                        {item.idJustificativa || '—'}
-                      </td>
-                    )}
-                    {visibleDossierCols.ce && (
-                      <td className="py-2.5 px-2.5 font-mono text-[11px] font-bold text-blue-900 border-r border-slate-100 whitespace-nowrap">
-                        {item.despesaCertificada || '—'}
-                      </td>
-                    )}
-                    {visibleDossierCols.nf && (
-                      <td className="py-2.5 px-2.5 text-[11px] text-slate-700 border-r border-slate-100 min-w-[130px]">
-                        {item.nfs.length > 0 ? (
-                          <div className="flex flex-wrap gap-1">
-                            {item.nfs.map((nf) => (
-                              <span
-                                key={nf}
-                                className="px-1.5 py-0.5 bg-slate-100 border border-slate-200 rounded font-mono text-[10px] font-bold text-slate-800"
-                              >
-                                NF {nf}
-                              </span>
-                            ))}
-                          </div>
-                        ) : (
-                          '—'
-                        )}
-                      </td>
-                    )}
-                    {visibleDossierCols.notaEmpenho && (
-                      <td className="py-2.5 px-2.5 font-mono text-[11px] text-slate-700 border-r border-slate-100 whitespace-nowrap">
-                        {item.notaEmpenho || '—'}
-                      </td>
-                    )}
-                    {visibleDossierCols.fonteRecurso && (
-                      <td className="py-2.5 px-2.5 text-center font-mono text-[11px] font-bold text-slate-700 border-r border-slate-100 whitespace-nowrap">
-                        {item.fonteRecurso || '—'}
-                      </td>
-                    )}
-                    {visibleDossierCols.categorizacao && (
-                      <td className="py-2.5 px-2.5 text-[11px] text-slate-700 border-r border-slate-100 max-w-[180px] truncate" title={item.categorizacao}>
-                        {item.categorizacao || '—'}
-                      </td>
-                    )}
-                    <td className="py-2.5 px-2.5 border-r border-slate-100 whitespace-nowrap">
-                      <span className={`inline-block px-2 py-0.5 rounded-md text-[10px] font-bold border ${getStatusBadgeStyle(item.status)}`}>
-                        {item.status || '—'}
+              {/* Tabela única de documentos */}
+              {filteredDossierItems.length === 0 ? (
+                <div className="bg-white border border-slate-200 rounded-lg p-8 text-center text-xs text-slate-500">
+                  Nenhum documento encontrado para os filtros selecionados.
+                </div>
+              ) : docGroupBy === 'none' ? (
+                <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+                  <div className="overflow-x-auto">
+                    <table className="w-full border-collapse">
+                      {renderTableHeader()}
+                      <tbody>{paginatedDossierItems.map((it) => renderDocRow(it))}</tbody>
+                    </table>
+                  </div>
+
+                  {totalDocPages > 1 && (
+                    <div className="px-4 py-2.5 bg-slate-50 border-t border-slate-200 flex items-center justify-between text-xs text-slate-600">
+                      <span>
+                        Página {docPage} de {totalDocPages}
                       </span>
-                    </td>
-                    <td className="py-2.5 px-2.5 border-r border-slate-100 max-w-[200px]">
-                      <div className="flex flex-col gap-0.5">
-                        {item.origens.map((orig, oIdx) => (
-                          <span
-                            key={oIdx}
-                            className="text-[10px] font-semibold text-slate-600 truncate"
-                            title={orig}
-                          >
-                            • {orig}
-                          </span>
-                        ))}
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={docPage <= 1}
+                          onClick={() => setDocPage((p) => Math.max(1, p - 1))}
+                          className="p-1.5 rounded border border-slate-200 bg-white disabled:opacity-40 cursor-pointer"
+                        >
+                          <ChevronLeft className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={docPage >= totalDocPages}
+                          onClick={() => setDocPage((p) => Math.min(totalDocPages, p + 1))}
+                          className="p-1.5 rounded border border-slate-200 bg-white disabled:opacity-40 cursor-pointer"
+                        >
+                          <ChevronRight className="w-4 h-4" />
+                        </button>
                       </div>
-                    </td>
-                    <td className="py-2.5 px-2.5 text-center whitespace-nowrap">
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {groupedDossier.map((group) => (
+                    <div
+                      key={group.groupKey}
+                      className="bg-white border border-slate-200 rounded-lg overflow-hidden"
+                    >
+                      <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-xs">
+                        <div className="font-semibold text-slate-800">
+                          {group.groupLabel}{' '}
+                          <span className="font-normal text-slate-500">
+                            ({pluralize(group.itemsCount, 'documento', 'documentos')})
+                          </span>
+                        </div>
+                        <div className="font-semibold text-slate-900 tabular-nums">
+                          {formatBRL(group.totalValue)}
+                        </div>
+                      </div>
+                      <div className="overflow-x-auto">
+                        <table className="w-full border-collapse">
+                          {renderTableHeader()}
+                          <tbody>{group.items.map((it) => renderDocRow(it))}</tbody>
+                        </table>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* ============================================================== */}
+          {/* ABA 3: HISTÓRICO E META                                         */}
+          {/* ============================================================== */}
+          {activeTab === 'historico' && (
+            <div className="space-y-4">
+              {/* Controles de cálculo */}
+              <div className="bg-white border border-slate-200 rounded-lg p-3.5 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-3 text-xs">
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-slate-500">Base:</span>
+                    <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5">
                       <button
                         type="button"
-                        onClick={() => setRawInspectionItem(item)}
-                        className="px-2 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-[10px] rounded-lg inline-flex items-center gap-1 cursor-pointer transition"
-                        title="Inspecionar todas as colunas brutas das planilhas de origem"
+                        onClick={() => setHistoryPaymentBasis('pago_confirmado')}
+                        className={`px-2.5 py-1 rounded-md font-medium transition cursor-pointer ${
+                          historyPaymentBasis === 'pago_confirmado'
+                            ? 'bg-white text-slate-900 border border-slate-200'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
                       >
-                        <Code2 className="w-3 h-3" />
-                        <span>Bruto</span>
+                        OBs confirmadas
                       </button>
-                    </td>
-                  </tr>
-                );
-
-                const totalVisibleColsCount =
-                  5 +
-                  Object.values(visibleDossierCols).filter(Boolean).length;
-
-                return (
-                  <div className="border border-slate-200 rounded-2xl overflow-hidden">
-                    <div className="overflow-x-auto">
-                      <table className="w-full text-left border-collapse text-xs">
-                        <thead>
-                          <tr className="bg-slate-100/90 text-slate-700 font-extrabold uppercase tracking-wider border-b border-slate-200 text-[10px]">
-                            <th className="py-3 px-3 min-w-[175px]">Documento (NL / PP / OB)</th>
-                            <th className="py-3 px-3 text-right whitespace-nowrap">Valor</th>
-                            {visibleDossierCols.dataAceite && <th className="py-3 px-2.5 text-center whitespace-nowrap">Data Aceite</th>}
-                            {visibleDossierCols.dataVencimento && <th className="py-3 px-2.5 text-center whitespace-nowrap">Data Venc.</th>}
-                            {visibleDossierCols.dataPagamento && <th className="py-3 px-2.5 text-center whitespace-nowrap">Data Pagto.</th>}
-                            {visibleDossierCols.competencia && <th className="py-3 px-2.5 text-center whitespace-nowrap">Competência</th>}
-                            {visibleDossierCols.processoSei && <th className="py-3 px-2.5 whitespace-nowrap">Processo SEI</th>}
-                            {visibleDossierCols.idJustificativa && <th className="py-3 px-2.5 whitespace-nowrap">id. Justificativa</th>}
-                            {visibleDossierCols.ce && <th className="py-3 px-2.5 whitespace-nowrap">CE</th>}
-                            {visibleDossierCols.nf && <th className="py-3 px-2.5 whitespace-nowrap">NF</th>}
-                            {visibleDossierCols.notaEmpenho && <th className="py-3 px-2.5 whitespace-nowrap">Empenho</th>}
-                            {visibleDossierCols.fonteRecurso && <th className="py-3 px-2.5 text-center whitespace-nowrap">Fonte</th>}
-                            {visibleDossierCols.categorizacao && <th className="py-3 px-2.5 whitespace-nowrap">Categorização</th>}
-                            <th className="py-3 px-2.5 whitespace-nowrap">Status</th>
-                            <th className="py-3 px-2.5 whitespace-nowrap">Origem dos Dados</th>
-                            <th className="py-3 px-2.5 text-center whitespace-nowrap">Dados Brutos</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-100">
-                          {filteredDossierItems.length === 0 ? (
-                            <tr>
-                              <td colSpan={totalVisibleColsCount} className="py-10 text-center text-slate-400 italic">
-                                Nenhum registro encontrado na ficha completa com os filtros aplicados.
-                              </td>
-                            </tr>
-                          ) : groupedDossier ? (
-                            groupedDossier.map((grp) => (
-                              <React.Fragment key={grp.groupKey}>
-                                <tr className="bg-slate-800 text-white font-bold">
-                                  <td colSpan={totalVisibleColsCount} className="py-2 px-3">
-                                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                                      <div className="flex items-center gap-2">
-                                        <span className="px-2 py-0.5 bg-emerald-600/30 text-emerald-300 border border-emerald-500/40 rounded font-mono text-[11px]">
-                                          {dossierGroupBy === 'ce' ? 'CE' : 'SEI'}
-                                        </span>
-                                        <span className="font-mono">{grp.groupLabel}</span>
-                                        <span className="text-[11px] text-slate-300 font-normal">
-                                          ({grp.itemsCount} {grp.itemsCount === 1 ? 'despesa' : 'despesas'})
-                                        </span>
-                                      </div>
-                                      <span className="font-mono font-black text-emerald-300">
-                                        Total do Grupo: {formatBRL(grp.totalValue)}
-                                      </span>
-                                    </div>
-                                  </td>
-                                </tr>
-                                {grp.items.map((it) => renderItemRow(it))}
-                              </React.Fragment>
-                            ))
-                          ) : (
-                            filteredDossierItems.map((it) => renderItemRow(it))
-                          )}
-                        </tbody>
-                        {filteredDossierItems.length > 0 && (
-                          <tfoot>
-                            <tr className="bg-slate-100 border-t-2 border-slate-300 font-black text-slate-900">
-                              <td className="py-3 px-3 uppercase text-[11px]">
-                                Total ({filteredDossierItems.length} registro(s)):
-                              </td>
-                              <td className="py-3 px-3 text-right font-mono text-emerald-900 whitespace-nowrap">
-                                {formatBRL(
-                                  filteredDossierItems.reduce((acc, i) => acc + (i.valor || 0), 0)
-                                )}
-                              </td>
-                              <td colSpan={totalVisibleColsCount - 2} />
-                            </tr>
-                          </tfoot>
-                        )}
-                      </table>
+                      <button
+                        type="button"
+                        onClick={() => setHistoryPaymentBasis('enviado')}
+                        className={`px-2.5 py-1 rounded-md font-medium transition cursor-pointer ${
+                          historyPaymentBasis === 'enviado'
+                            ? 'bg-white text-slate-900 border border-slate-200'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        Todas emitidas
+                      </button>
                     </div>
                   </div>
-                );
-              })()}
+
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-slate-500">Data:</span>
+                    <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5">
+                      <button
+                        type="button"
+                        onClick={() => setHistoryDateBasis('pagamento')}
+                        className={`px-2.5 py-1 rounded-md font-medium transition cursor-pointer ${
+                          historyDateBasis === 'pagamento'
+                            ? 'bg-white text-slate-900 border border-slate-200'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        Mês de pagamento
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setHistoryDateBasis('competencia')}
+                        className={`px-2.5 py-1 rounded-md font-medium transition cursor-pointer ${
+                          historyDateBasis === 'competencia'
+                            ? 'bg-white text-slate-900 border border-slate-200'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        Competência
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-slate-500">Contar meses sem pagamento:</span>
+                    <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5">
+                      <button
+                        type="button"
+                        onClick={() => setCountZeroMonths(true)}
+                        className={`px-2.5 py-1 rounded-md font-medium transition cursor-pointer ${
+                          countZeroMonths
+                            ? 'bg-white text-slate-900 border border-slate-200'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        Sim
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setCountZeroMonths(false)}
+                        className={`px-2.5 py-1 rounded-md font-medium transition cursor-pointer ${
+                          !countZeroMonths
+                            ? 'bg-white text-slate-900 border border-slate-200'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        Não
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                {userIsAdmin && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    {histRow.metaOrigin !== 'definida' &&
+                      histRow.suggestedMeta !== null &&
+                      histRow.suggestedMeta > 0 && (
+                        <button
+                          type="button"
+                          onClick={handleAcceptSuggestedMeta}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium transition cursor-pointer"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                          <span>Aceitar sugestão</span>
+                        </button>
+                      )}
+                    <button
+                      type="button"
+                      onClick={startEditMeta}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700 transition cursor-pointer"
+                    >
+                      <Edit3 className="w-3.5 h-3.5" />
+                      <span>Editar meta e categoria</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {/* Formulário inline de edição (somente Admin) */}
+              {userIsAdmin && isEditingMeta && (
+                <div className="bg-white border border-slate-300 rounded-lg p-4 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-sm font-semibold text-slate-900">
+                      Definir meta mensal e categoria
+                    </h3>
+                    <button
+                      type="button"
+                      onClick={() => setIsEditingMeta(false)}
+                      className="text-slate-400 hover:text-slate-700 cursor-pointer"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">
+                        Meta mensal (R$)
+                      </label>
+                      <input
+                        type="text"
+                        disabled={editMetaSemMeta}
+                        value={editMetaVal}
+                        onChange={(e) => setEditMetaVal(e.target.value)}
+                        placeholder="Ex.: 150.000,00"
+                        className="w-full px-3 py-1.5 text-xs border border-slate-200 rounded-lg bg-white text-slate-900 disabled:bg-slate-100 disabled:text-slate-400 tabular-nums"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">
+                        Categoria
+                      </label>
+                      <select
+                        value={editCategoryId}
+                        onChange={(e) => setEditCategoryId(e.target.value)}
+                        className="w-full px-3 py-1.5 text-xs border border-slate-200 rounded-lg bg-white text-slate-900"
+                      >
+                        {categories.map((cat) => (
+                          <option key={cat.id} value={cat.id}>
+                            {cat.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div className="flex items-center h-8">
+                      <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={editMetaSemMeta}
+                          onChange={(e) => setEditMetaSemMeta(e.target.checked)}
+                          className="w-4 h-4 rounded border-slate-300 text-slate-900"
+                        />
+                        <span>Sem meta</span>
+                      </label>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
+                    <div>
+                      {histRow.isManualOverride && (
+                        <button
+                          type="button"
+                          onClick={handleRevertToSuggested}
+                          className="inline-flex items-center gap-1.5 text-xs text-slate-600 hover:text-slate-900 cursor-pointer"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          <span>Voltar à sugestão</span>
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setIsEditingMeta(false)}
+                        className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700 cursor-pointer"
+                      >
+                        Cancelar
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleSaveMetaAndCategory}
+                        className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium cursor-pointer"
+                      >
+                        Salvar
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* 4 cards neutros de resumo da meta */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-1">
+                  <p className="text-xs text-slate-500">Meta mensal</p>
+                  <p className="text-xl font-semibold text-slate-900 tabular-nums">
+                    {histRow.metaMensal !== null ? formatBRL(histRow.metaMensal) : 'Sem meta'}
+                  </p>
+                  <p className="text-[11px] text-slate-500">
+                    {histRow.metaOrigin === 'definida'
+                      ? 'Definida'
+                      : histRow.metaOrigin === 'sugerida'
+                      ? `Sugerida: média dos últimos ${pluralize(histRow.suggestedBaseMonthsCount, 'mês', 'meses')}`
+                      : 'Sem histórico fechado para sugerir'}
+                  </p>
+                </div>
+
+                <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-1">
+                  <p className="text-xs text-slate-500">
+                    Pago em {currentMonthMeta.shortLabel}
+                  </p>
+                  <p className="text-xl font-semibold text-slate-900 tabular-nums">
+                    {formatBRL(histRow.valorMesAtual)}
+                  </p>
+                  <p className="text-[11px] text-slate-500">
+                    {histRow.percentualAtingido !== null
+                      ? `${histRow.percentualAtingido.toFixed(1).replace('.', ',')}% da meta`
+                      : 'Sem meta definida'}
+                  </p>
+                </div>
+
+                <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-1">
+                  <p className="text-xs text-slate-500">Situação no mês</p>
+                  <p className="text-lg font-semibold text-slate-900 inline-flex items-center gap-2">
+                    <span
+                      className={`w-2.5 h-2.5 rounded-full ${getMetaStatusDotClass(histRow.statusMeta)}`}
+                    />
+                    <span>{histRow.statusMetaLabel}</span>
+                  </p>
+                  <p className="text-[11px] text-slate-500 tabular-nums">
+                    {histRow.faltaMeta !== null
+                      ? `Falta ${formatBRL(histRow.faltaMeta)}`
+                      : '—'}
+                    {histRow.isCurrentMonthRef && histRow.esperadoAteHoje !== null
+                      ? ` · Esperado até hoje: ${formatBRL(histRow.esperadoAteHoje)}`
+                      : ''}
+                  </p>
+                </div>
+
+                <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-1">
+                  <p className="text-xs text-slate-500">Média 6 meses fechados</p>
+                  <p className="text-xl font-semibold text-slate-900 tabular-nums">
+                    {formatBRL(histRow.media6Meses)}
+                  </p>
+                  <p className="text-[11px] text-slate-500">
+                    {histRow.mediaBaseMesesCount > 0
+                      ? `Base: ${pluralize(histRow.mediaBaseMesesCount, 'mês fechado', 'meses fechados')}`
+                      : 'Sem pagamentos fechados na janela'}
+                  </p>
+                </div>
+              </div>
+
+              {historyDateBasis === 'competencia' && histRow.unmappedCompetenciaCount > 0 && (
+                <div className="bg-white border border-slate-200 rounded-lg px-4 py-2.5 text-xs text-slate-600">
+                  {pluralize(histRow.unmappedCompetenciaCount, 'pagamento', 'pagamentos')} (
+                  {formatBRL(histRow.unmappedCompetenciaValue)}) sem competência informada não
+                  entram na coluna por competência.
+                </div>
+              )}
+
+              {(histRow.semDataCount || 0) > 0 && (
+                <div className="bg-white border border-amber-300 rounded-lg px-4 py-2.5 flex items-center gap-2 text-xs text-slate-700">
+                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                  <span>
+                    Sem data: {pluralize(histRow.semDataCount || 0, 'pagamento confirmado', 'pagamentos confirmados')} (
+                    <strong className="font-semibold tabular-nums">{formatBRL(histRow.semDataTotal || 0)}</strong>) sem data no relatório de OB — exibidos fora das colunas mensais.
+                  </span>
+                </div>
+              )}
+
+              {/* Tabela dos últimos 6 meses */}
+              <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+                <div className="overflow-x-auto">
+                  <table className="w-full border-collapse">
+                    <thead className="bg-slate-50 border-b border-slate-200">
+                      <tr>
+                        <th className="py-2.5 px-4 text-left text-xs font-semibold text-slate-700">
+                          Mês
+                        </th>
+                        <th className="py-2.5 px-4 text-right text-xs font-semibold text-slate-700">
+                          {historyPaymentBasis === 'pago_confirmado'
+                            ? 'OBs confirmadas'
+                            : 'Todas emitidas'}
+                        </th>
+                        <th className="py-2.5 px-4 text-right text-xs font-semibold text-slate-700">
+                          Meta mensal
+                        </th>
+                        <th className="py-2.5 px-4 text-right text-xs font-semibold text-slate-700">
+                          Falta
+                        </th>
+                        <th className="py-2.5 px-4 text-left text-xs font-semibold text-slate-700">
+                          Situação
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {sixMonthHistory.months.map((m) => {
+                        const val = histRow.valoresPorMes[m.key] ?? 0;
+                        const prop = computeProportionalMetaStatus({
+                          metaMensal: histRow.metaMensal,
+                          valorPagoMes: val,
+                          monthKey: m.key,
+                        });
+                        return (
+                          <tr
+                            key={m.key}
+                            className="bg-white hover:bg-slate-50 border-b border-slate-100"
+                          >
+                            <td className="py-2.5 px-4 text-xs font-medium text-slate-800 whitespace-nowrap">
+                              {m.fullLabel}
+                              {m.isCurrentMonth && (
+                                <span className="ml-2 text-[11px] font-normal text-slate-500">
+                                  (mês atual)
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-2.5 px-4 text-xs text-right font-medium text-slate-900 tabular-nums whitespace-nowrap">
+                              {formatBRL(val)}
+                            </td>
+                            <td className="py-2.5 px-4 text-xs text-right text-slate-600 tabular-nums whitespace-nowrap">
+                              {histRow.metaMensal !== null
+                                ? formatBRL(histRow.metaMensal)
+                                : 'Sem meta'}
+                            </td>
+                            <td className="py-2.5 px-4 text-xs text-right text-slate-700 tabular-nums whitespace-nowrap">
+                              {prop.faltaMeta !== null ? formatBRL(prop.faltaMeta) : '—'}
+                            </td>
+                            <td className="py-2.5 px-4 text-xs text-slate-700 whitespace-nowrap">
+                              <span className="inline-flex items-center gap-2">
+                                <span
+                                  className={`w-2 h-2 rounded-full ${getMetaStatusDotClass(prop.status)}`}
+                                />
+                                <span>{prop.statusLabel}</span>
+                              </span>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
             </div>
           )}
         </div>
-
-        {/* Modal Footer */}
-        <div className="bg-slate-50 px-6 py-4 border-t border-slate-200 flex items-center justify-between gap-3 shrink-0">
-          <span className="text-[11px] text-slate-500 font-medium">
-            {activeModalTab === 'extrato' && (
-              <>
-                Recorte ativo: <strong className="text-slate-700">{activePeriodSelection.label}</strong>
-              </>
-            )}
-            {activeModalTab === 'historico' && sixMonthHistory && (
-              <>
-                Janela: <strong className="text-slate-700">{sixMonthHistory.months[0]?.shortLabel} a {sixMonthHistory.months[5]?.shortLabel}</strong>
-              </>
-            )}
-            {activeModalTab === 'ficha' && dossier && (
-              <>
-                Dossiê unificado: <strong className="text-slate-700">{dossier.totalRegistros} despesa(s) • {dossier.processosDistintosCount} processo(s) SEI</strong>
-              </>
-            )}
-          </span>
-          <button
-            type="button"
-            onClick={onClose}
-            className="w-full sm:w-auto px-6 py-2.5 bg-slate-800 hover:bg-slate-700 text-white font-bold text-xs rounded-xl transition cursor-pointer active:scale-95 shadow-xs"
-          >
-            Fechar Extrato
-          </button>
-        </div>
       </div>
 
-      {/* Modal Secundário: Ver Dados Brutos de uma Despesa */}
+      {/* Modal secundário: Ver dados brutos */}
       {rawInspectionItem && (
         <div
-          className="fixed inset-0 z-[60] bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-4"
+          className="fixed inset-0 z-60 bg-slate-900/50 flex items-center justify-center p-4"
           onClick={() => setRawInspectionItem(null)}
         >
           <div
-            className="bg-white rounded-2xl max-w-3xl w-full max-h-[85vh] shadow-2xl border border-slate-200 overflow-hidden flex flex-col"
+            className="bg-white w-full max-w-3xl max-h-[85vh] rounded-xl border border-slate-200 shadow-2xl flex flex-col overflow-hidden"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="p-4 bg-slate-900 text-white flex items-center justify-between gap-3">
-              <div className="min-w-0">
-                <div className="text-[10px] font-bold uppercase text-emerald-400">
-                  Dados Brutos das Planilhas de Origem
-                </div>
-                <h4 className="text-sm font-black truncate">
-                  {rawInspectionItem.documentoPrincipal} — {formatBRL(rawInspectionItem.valor)}
-                </h4>
+            <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900">
+                  Dados brutos do documento
+                </h3>
+                <p className="text-xs text-slate-500 font-mono">
+                  {rawInspectionItem.documentoPrincipal} · {formatBRL(rawInspectionItem.valor)}
+                </p>
               </div>
               <button
                 type="button"
                 onClick={() => setRawInspectionItem(null)}
-                className="p-1.5 text-slate-400 hover:text-white rounded-lg cursor-pointer"
+                className="p-1.5 rounded-lg border border-slate-200 hover:bg-slate-100 text-slate-600 cursor-pointer"
+                aria-label="Fechar dados brutos"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
-
-            <div className="p-5 overflow-y-auto space-y-4 text-xs">
-              {rawInspectionItem.rawSources.map((src, sIdx) => (
-                <div key={sIdx} className="border border-slate-200 rounded-xl overflow-hidden">
-                  <div className="bg-slate-100 px-3.5 py-2 border-b border-slate-200 flex items-center justify-between gap-2">
-                    <span className="font-black text-slate-800">{src.origem}</span>
-                    <span className="text-[11px] font-mono text-slate-500 truncate">
-                      {src.fileName}
-                    </span>
+            <div className="flex-1 overflow-y-auto p-5 space-y-4">
+              {rawInspectionItem.rawSources.length === 0 ? (
+                <p className="text-xs text-slate-500">
+                  Nenhuma linha bruta associada a este registro.
+                </p>
+              ) : (
+                rawInspectionItem.rawSources.map((src, idx) => (
+                  <div
+                    key={`${src.fileName}-${idx}`}
+                    className="border border-slate-200 rounded-lg overflow-hidden"
+                  >
+                    <div className="px-3.5 py-2 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-xs">
+                      <span className="font-medium text-slate-800">{src.origem}</span>
+                      <span className="text-slate-500 truncate max-w-[60%]" title={src.fileName}>
+                        {src.fileName}
+                      </span>
+                    </div>
+                    <pre className="p-3.5 text-xs font-mono text-slate-700 bg-white overflow-x-auto whitespace-pre-wrap break-all">
+                      {JSON.stringify(src.rawData, null, 2)}
+                    </pre>
                   </div>
-                  <div className="divide-y divide-slate-100">
-                    {Object.entries(src.rawData || {}).map(([col, val]) => {
-                      const strVal =
-                        val === null || val === undefined
-                          ? ''
-                          : typeof val === 'object'
-                          ? JSON.stringify(val)
-                          : String(val);
-                      if (!strVal.trim()) return null;
-                      return (
-                        <div key={col} className="grid grid-cols-1 sm:grid-cols-3 gap-2 px-3.5 py-2">
-                          <div className="font-bold text-slate-600 break-words">{col}</div>
-                          <div className="sm:col-span-2 font-mono text-slate-900 break-words">
-                            {strVal}
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              ))}
-            </div>
-
-            <div className="p-3.5 bg-slate-50 border-t border-slate-200 flex justify-end">
-              <button
-                type="button"
-                onClick={() => setRawInspectionItem(null)}
-                className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-white font-bold text-xs rounded-xl cursor-pointer"
-              >
-                Fechar Dados Brutos
-              </button>
+                ))
+              )}
             </div>
           </div>
         </div>

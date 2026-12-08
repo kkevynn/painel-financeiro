@@ -1,78 +1,51 @@
 /**
- * Serviço de Metas Mensais por Fornecedor (Faturamento Médio Mensal / Grupo Gerencial)
+ * Serviço de Metas Mensais por Fornecedor
  *
- * Regras de negócio:
- * - Importa planilhas (.xlsx / .xls / .csv) do relatório SESAP/RN "Empresas por grupo gerencial - Faturamento médio mensal".
- * - Normaliza CNPJ para 14 dígitos. Quando o CNPJ vier ausente ("-"), vincula por nome normalizado e marca `vinculoPorNome: true`.
- * - NUNCA soma duplicidades de mesmo CNPJ: preserva todos os candidatos em `duplicidades` e seleciona por padrão
- *   o candidato com maior prioridade de Origem do Valor:
- *     1. Contrato mensal
- *     2. Faturamento informado
- *     3. Média gerencial (atualizada / editada)
- *     4. Média mensal de pagamento
- *     5. Média histórica do sistema
- * - Valores "Não informado" / "Sem referência mensal" ficam como `metaMensal: null` ("Sem meta") e são excluídos dos totais.
- * - Persiste em localStorage (+ backup) e sincroniza via cloudSyncService (localPreferences.metasMensais).
+ * Modelo de metas no próprio app:
+ * - Chave por fornecedor: CNPJ (14 dígitos), CPF (11 dígitos, correspondência exata) ou nome normalizado.
+ * - Origem da meta: "Definida" (salva pelo administrador ou importada via planilha) ou "Sugerida" (calculada pela média dos últimos 6 meses fechados).
+ * - Importação secundária de planilha (.xlsx / .xls / .csv) aceita colunas livres: Empresa, CNPJ (ou CPF/CNPJ), Meta mensal e Categoria (opcional).
+ * - Nunca soma duplicidades de mesmo CNPJ: preserva os candidatos em `duplicidades` para o administrador escolher qual vale.
+ * - Sincronização (`mergeMetasFromCloud`) faz merge por fornecedor comparando `updatedAt` de cada registro.
+ * - Mantém leitura retrocompatível de campos antigos (ex.: `grupoGerencial`) sem erro e sem perder metas editadas.
  */
 
-import * as XLSX from 'xlsx';
+import { loadXlsx } from './lazyLibs';
 import { parseCurrencyValue } from './excelParser';
 import {
-  normalizeCnpj14,
-  formatCnpj14,
+  normalizeCpfCnpj,
+  formatCpfCnpj,
   normalizeSupplierNameForMatching,
 } from './documentNormalization';
-
-export const GRUPOS_GERENCIAIS: readonly string[] = [
-  'Alimentação e nutrição',
-  'Assistência e serviços clínicos',
-  'Diagnóstico e laboratório',
-  'Hemodiálise e nefrologia',
-  'Logística e utilidades',
-  'Materiais médico-hospitalares',
-  'Medicamentos e insumos',
-  'Outros fornecedores',
-  'Prioritários / estratégicos',
-  'Serviços terceirizados e apoio operacional',
-] as const;
-
-export const ORIGENS_VALOR_OPCOES: readonly string[] = [
-  'Contrato mensal',
-  'Faturamento informado',
-  'Média gerencial (editada)',
-  'Média mensal de pagamento',
-  'Média histórica do sistema',
-  'Sem referência mensal',
-] as const;
 
 export interface MetaCandidate {
   id: string;
   empresa: string;
   cnpjRaw: string;
-  cnpj14: string; // '' quando ausente
+  cnpj14: string; // 14 dígitos (CNPJ) ou 11 dígitos (CPF) ou '' quando ausente
   categoria: string;
-  metaMensal: number | null; // null = Sem meta ("Não informado" / "Sem referência mensal")
+  metaMensal: number | null; // null = Sem meta
   valorRaw: string;
   origemValor: string;
-  grupoGerencial: string;
-  prioridadeOrigem: number;
   sheetName?: string;
   rowIndex: number;
 }
 
 export interface MetaEntry {
-  key: string; // cnpj14 ou `NAME:${normalizedName}`
+  key: string; // 14 dígitos CNPJ, 11 dígitos CPF ou `NAME:${normalizedName}`
   empresa: string;
   cnpj14: string;
   cnpjFormatted: string;
   categoria: string;
   metaMensal: number | null;
   origemValor: string;
-  grupoGerencial: string;
+  /** Campo legado mantido apenas para leitura retrocompatível de backups anteriores */
+  grupoGerencial?: string;
   vinculoPorNome: boolean;
   selectedCandidateId: string;
   hasDuplicate: boolean;
   duplicateCount: number;
+  updatedAt?: number;
 }
 
 export interface MetaDuplicateGroup {
@@ -80,15 +53,17 @@ export interface MetaDuplicateGroup {
   cnpjFormatted: string;
   selectedCandidateId: string;
   candidates: MetaCandidate[];
+  updatedAt?: number;
 }
 
 export interface ManualMetaOverride {
-  key: string; // cnpj14 ou `NAME:${normalizedName}`
+  key: string; // 14 dígitos CNPJ, 11 dígitos CPF ou `NAME:${normalizedName}`
   empresa: string;
   cnpj14: string;
   metaMensal: number | null;
   origemValor: string;
-  grupoGerencial: string;
+  /** Campo legado mantido apenas para leitura retrocompatível de backups anteriores */
+  grupoGerencial?: string;
   categoria: string;
   updatedAt: number;
 }
@@ -112,17 +87,17 @@ export interface MetaImportPreview {
   semMetaCount: number;
   semCnpjCount: number;
   duplicidadesCount: number;
-  gruposDetectados: string[];
+  categoriasDetectadas: string[];
   previewRows: MetaCandidate[];
 }
 
 export interface ResolvedSupplierMeta {
   metaMensal: number | null;
   origemValor: string;
-  grupoGerencial: string;
   categoria: string;
   vinculoPorNome: boolean;
   isManualOverride: boolean;
+  isDefined: boolean;
   hasDuplicate: boolean;
   duplicateCount: number;
   sourceEmpresa: string;
@@ -134,7 +109,7 @@ const STORAGE_BACKUP_KEY = 'painel_fes_metas_mensais_backup_v1';
 
 function createEmptyStore(): MetasMensaisStore {
   return {
-    version: 1,
+    version: 2,
     updatedAt: 0,
     entries: [],
     duplicidades: [],
@@ -151,57 +126,33 @@ function normText(raw: any): string {
     .trim();
 }
 
-/**
- * Normaliza o nome do grupo gerencial para um dos 10 grupos oficiais quando houver correspondência.
- */
-export function normalizeGrupoGerencial(raw: any): string {
-  const s = String(raw ?? '').trim();
-  if (!s || s === '-' || s === '—') return 'Outros fornecedores';
-  const n = normText(s);
-  for (const g of GRUPOS_GERENCIAIS) {
-    const ng = normText(g);
-    if (n === ng || n.includes(ng) || ng.includes(n)) {
-      return g;
-    }
+export function buildSupplierMetaKey(empresa: string, cpfCnpj?: string): {
+  key: string;
+  docDigits: string;
+  docType: 'cnpj' | 'cpf' | '';
+  docFormatted: string;
+} {
+  const doc = normalizeCpfCnpj(cpfCnpj || '');
+  if (doc.digits) {
+    return {
+      key: doc.digits,
+      docDigits: doc.digits,
+      docType: doc.type,
+      docFormatted: doc.formatted,
+    };
   }
-  if (n.includes('alimenta') || n.includes('nutric')) return 'Alimentação e nutrição';
-  if (n.includes('assistenc') || n.includes('clinic')) return 'Assistência e serviços clínicos';
-  if (n.includes('diagnost') || n.includes('laborat')) return 'Diagnóstico e laboratório';
-  if (n.includes('hemodial') || n.includes('nefrol')) return 'Hemodiálise e nefrologia';
-  if (n.includes('logist') || n.includes('utilid')) return 'Logística e utilidades';
-  if (n.includes('materiais') || n.includes('hospitalar')) return 'Materiais médico-hospitalares';
-  if (n.includes('medicament') || n.includes('insum')) return 'Medicamentos e insumos';
-  if (n.includes('priorit') || n.includes('estrateg')) return 'Prioritários / estratégicos';
-  if (n.includes('terceiriz') || n.includes('apoio operacional')) {
-    return 'Serviços terceirizados e apoio operacional';
-  }
-  return s;
+  const normName = normalizeSupplierNameForMatching(empresa);
+  return {
+    key: normName ? `NAME:${normName}` : '',
+    docDigits: '',
+    docType: '',
+    docFormatted: '',
+  };
 }
 
-/**
- * Prioridade oficial da "Origem do valor" (menor número = maior prioridade):
- * 1. Contrato mensal
- * 2. Faturamento informado
- * 3. Média gerencial (atualizada / editada)
- * 4. Média mensal de pagamento
- * 5. Média histórica do sistema
- */
-export function getOrigemPrioridade(origemRaw: string): number {
-  const n = normText(origemRaw);
-  if (!n || n === '-' || n.includes('sem referencia') || n.includes('nao informado')) return 99;
-  if (n.includes('edicao manual') || n.includes('manual')) return 0;
-  if (n.includes('contrato mensal') || n.includes('contrato')) return 1;
-  if (n.includes('faturamento informado') || n.includes('faturamento')) return 2;
-  if (n.includes('media gerencial') || n.includes('gerencial')) return 3;
-  if (n.includes('media mensal de pagamento') || n.includes('mensal de pagamento')) return 4;
-  if (n.includes('media historica') || n.includes('historica do sistema') || n.includes('historico')) return 5;
-  return 6;
-}
-
-function isSemMetaValue(valorRaw: any, origemRaw: any): boolean {
+function isSemMetaValue(valorRaw: any): boolean {
   const nv = normText(valorRaw);
-  const no = normText(origemRaw);
-  if (
+  return (
     nv === '' ||
     nv === '-' ||
     nv === '—' ||
@@ -209,30 +160,14 @@ function isSemMetaValue(valorRaw: any, origemRaw: any): boolean {
     nv.includes('nao informado') ||
     nv.includes('sem referencia') ||
     nv.includes('sem meta')
-  ) {
-    return true;
-  }
-  if (no.includes('sem referencia mensal') || no.includes('nao informado')) {
-    const num = parseCurrencyValue(valorRaw);
-    if (!num || num <= 0) return true;
-  }
-  return false;
+  );
 }
 
-function pickBestCandidate(candidates: MetaCandidate[]): MetaCandidate {
+function pickDefaultCandidate(candidates: MetaCandidate[]): MetaCandidate {
   const sorted = [...candidates].sort((a, b) => {
     const aHasVal = a.metaMensal !== null && a.metaMensal > 0 ? 0 : 1;
     const bHasVal = b.metaMensal !== null && b.metaMensal > 0 ? 0 : 1;
     if (aHasVal !== bHasVal) return aHasVal - bHasVal;
-
-    if (a.prioridadeOrigem !== b.prioridadeOrigem) {
-      return a.prioridadeOrigem - b.prioridadeOrigem;
-    }
-
-    const aVal = a.metaMensal ?? -1;
-    const bVal = b.metaMensal ?? -1;
-    if (aVal !== bVal) return bVal - aVal;
-
     return a.rowIndex - b.rowIndex;
   });
   return sorted[0];
@@ -241,31 +176,32 @@ function pickBestCandidate(candidates: MetaCandidate[]): MetaCandidate {
 function candidateToEntry(
   candidate: MetaCandidate,
   hasDuplicate: boolean,
-  duplicateCount: number
+  duplicateCount: number,
+  timestamp: number
 ): MetaEntry {
-  const hasCnpj = Boolean(candidate.cnpj14);
-  const key = hasCnpj
+  const hasDoc = Boolean(candidate.cnpj14);
+  const key = hasDoc
     ? candidate.cnpj14
     : `NAME:${normalizeSupplierNameForMatching(candidate.empresa)}`;
   return {
     key,
     empresa: candidate.empresa,
     cnpj14: candidate.cnpj14,
-    cnpjFormatted: hasCnpj ? formatCnpj14(candidate.cnpj14) : '',
+    cnpjFormatted: hasDoc ? formatCpfCnpj(candidate.cnpj14) : '',
     categoria: candidate.categoria,
     metaMensal: candidate.metaMensal,
-    origemValor: candidate.origemValor || (candidate.metaMensal === null ? 'Sem referência mensal' : 'Informado'),
-    grupoGerencial: candidate.grupoGerencial || 'Outros fornecedores',
-    vinculoPorNome: !hasCnpj,
+    origemValor: candidate.metaMensal !== null && candidate.metaMensal > 0 ? 'Definida' : 'Sem meta',
+    vinculoPorNome: !hasDoc,
     selectedCandidateId: candidate.id,
     hasDuplicate,
     duplicateCount,
+    updatedAt: timestamp,
   };
 }
 
 /**
  * Converte matrizes de abas de planilha em prévia estruturada de metas mensais.
- * Exportado para uso no browser e em testes automatizados.
+ * Aceita colunas livres: Empresa, CNPJ (ou CPF/CNPJ), Meta mensal e Categoria (opcional).
  */
 export function parseMetasMatrices(
   sheets: Array<{ sheetName: string; matrix: any[][] }>,
@@ -273,26 +209,17 @@ export function parseMetasMatrices(
 ): MetaImportPreview {
   const allCandidates: MetaCandidate[] = [];
   let globalRowCounter = 0;
+  const now = Date.now();
 
   for (const sheet of sheets) {
     const matrix = sheet.matrix || [];
     if (matrix.length === 0) continue;
 
-    // Detectar se o nome da aba já corresponde a um dos grupos gerenciais
-    const sheetNorm = normText(sheet.sheetName);
-    const sheetGroupMatch = GRUPOS_GERENCIAIS.find((g) => {
-      const ng = normText(g);
-      return sheetNorm === ng || sheetNorm.includes(ng) || ng.includes(sheetNorm);
-    });
-
-    // Localizar linha de cabeçalho (procura até as primeiras 20 linhas)
     let headerRowIdx = -1;
     let empresaIdx = -1;
     let cnpjIdx = -1;
     let categoriaIdx = -1;
     let valorIdx = -1;
-    let origemIdx = -1;
-    let grupoIdx = -1;
 
     for (let r = 0; r < Math.min(20, matrix.length); r++) {
       const row = matrix[r] || [];
@@ -300,8 +227,6 @@ export function parseMetasMatrices(
       let foundCnpj = -1;
       let foundCat = -1;
       let foundVal = -1;
-      let foundOrig = -1;
-      let foundGrp = -1;
 
       row.forEach((cell, cIdx) => {
         const n = normText(cell);
@@ -313,27 +238,30 @@ export function parseMetasMatrices(
             n === 'favorecido' ||
             n === 'credor' ||
             n.includes('razao social') ||
-            n.includes('nome da empresa'))
+            n.includes('nome da empresa') ||
+            n.includes('nome do fornecedor'))
         ) {
           foundEmp = cIdx;
-        } else if (foundCnpj === -1 && (n === 'cnpj' || n.includes('cnpj') || n === 'cpf cnpj')) {
+        } else if (
+          foundCnpj === -1 &&
+          (n === 'cnpj' || n === 'cpf' || n.includes('cnpj') || n.includes('cpf'))
+        ) {
           foundCnpj = cIdx;
-        } else if (foundCat === -1 && (n === 'categoria' || n.includes('categor'))) {
+        } else if (
+          foundCat === -1 &&
+          (n === 'categoria' || n.includes('categor'))
+        ) {
           foundCat = cIdx;
         } else if (
           foundVal === -1 &&
-          (n.includes('faturamento medio') ||
-            n.includes('meta mensal') ||
+          (n.includes('meta mensal') ||
             n === 'meta' ||
-            n.includes('faturamento') ||
             n.includes('valor mensal') ||
+            n.includes('faturamento medio') ||
+            n.includes('faturamento') ||
             n === 'valor')
         ) {
           foundVal = cIdx;
-        } else if (foundOrig === -1 && (n.includes('origem do valor') || n.includes('origem') || n.includes('fonte do valor'))) {
-          foundOrig = cIdx;
-        } else if (foundGrp === -1 && (n.includes('grupo gerencial') || n === 'grupo')) {
-          foundGrp = cIdx;
         }
       });
 
@@ -341,8 +269,7 @@ export function parseMetasMatrices(
         (foundEmp >= 0 ? 2 : 0) +
         (foundVal >= 0 ? 2 : 0) +
         (foundCnpj >= 0 ? 1 : 0) +
-        (foundOrig >= 0 ? 1 : 0) +
-        (foundGrp >= 0 ? 1 : 0);
+        (foundCat >= 0 ? 1 : 0);
 
       if (score >= 4) {
         headerRowIdx = r;
@@ -350,15 +277,11 @@ export function parseMetasMatrices(
         cnpjIdx = foundCnpj;
         categoriaIdx = foundCat;
         valorIdx = foundVal;
-        origemIdx = foundOrig;
-        grupoIdx = foundGrp;
         break;
       }
     }
 
     if (headerRowIdx === -1 || empresaIdx === -1) continue;
-
-    let currentSectionGroup = sheetGroupMatch || '';
 
     for (let r = headerRowIdx + 1; r < matrix.length; r++) {
       const row = matrix[r] || [];
@@ -369,10 +292,7 @@ export function parseMetasMatrices(
       const rawCategoria = categoriaIdx >= 0 ? String(row[categoriaIdx] ?? '').trim() : '';
       const rawValorCell = valorIdx >= 0 ? row[valorIdx] : '';
       const rawValorStr = String(rawValorCell ?? '').trim();
-      const rawOrigem = origemIdx >= 0 ? String(row[origemIdx] ?? '').trim() : '';
-      const rawGrupo = grupoIdx >= 0 ? String(row[grupoIdx] ?? '').trim() : '';
 
-      // Ignorar cabeçalhos repetidos no meio da planilha ou linhas de totalizador
       const empNorm = normText(rawEmpresa);
       if (
         !rawEmpresa ||
@@ -383,76 +303,47 @@ export function parseMetasMatrices(
         empNorm.includes('total geral') ||
         empNorm.includes('resumo geral')
       ) {
-        // Verifica se é linha separadora de grupo gerencial (ex.: apenas o nome do grupo na 1ª coluna)
-        if (rawEmpresa && !rawCnpj && !rawValorStr) {
-          const matchedGrp = GRUPOS_GERENCIAIS.find((g) => {
-            const ng = normText(g);
-            return empNorm === ng || empNorm.includes(ng);
-          });
-          if (matchedGrp) {
-            currentSectionGroup = matchedGrp;
-          }
-        }
         continue;
       }
 
-      // Se toda a linha só tem o título de um grupo gerencial sem valor/origem/CNPJ, atualiza o grupo atual
-      if (!rawCnpj && !rawValorStr && !rawOrigem && !rawGrupo) {
-        const matchedGrp = GRUPOS_GERENCIAIS.find((g) => {
-          const ng = normText(g);
-          return empNorm === ng || empNorm.includes(ng);
-        });
-        if (matchedGrp) {
-          currentSectionGroup = matchedGrp;
-          continue;
-        }
+      if (!rawCnpj && !rawValorStr) {
+        continue;
       }
 
-      const cnpj14 = normalizeCnpj14(rawCnpj);
+      const doc = normalizeCpfCnpj(rawCnpj);
       let metaMensal: number | null = null;
-      if (!isSemMetaValue(rawValorCell, rawOrigem)) {
+      if (!isSemMetaValue(rawValorCell)) {
         const parsed = parseCurrencyValue(rawValorCell);
         if (Number.isFinite(parsed) && parsed > 0) {
           metaMensal = Math.round(parsed * 100) / 100;
         }
       }
 
-      const effectiveGrupo = normalizeGrupoGerencial(rawGrupo || currentSectionGroup || sheetGroupMatch || 'Outros fornecedores');
-      const effectiveOrigem =
-        rawOrigem && rawOrigem !== '-'
-          ? rawOrigem
-          : metaMensal === null
-          ? 'Sem referência mensal'
-          : 'Faturamento informado';
-
       globalRowCounter++;
       allCandidates.push({
-        id: `cand_${globalRowCounter}_${cnpj14 || 'nocnpj'}`,
+        id: `cand_${globalRowCounter}_${doc.digits || 'nodoc'}`,
         empresa: rawEmpresa,
         cnpjRaw: rawCnpj,
-        cnpj14,
-        categoria: rawCategoria && rawCategoria !== '-' ? rawCategoria : '',
+        cnpj14: doc.digits,
+        categoria: rawCategoria && rawCategoria !== '-' && rawCategoria !== '—' ? rawCategoria : '',
         metaMensal,
         valorRaw: rawValorStr,
-        origemValor: effectiveOrigem,
-        grupoGerencial: effectiveGrupo,
-        prioridadeOrigem: getOrigemPrioridade(effectiveOrigem),
+        origemValor: metaMensal !== null ? 'Definida' : 'Sem meta',
         sheetName: sheet.sheetName,
         rowIndex: r + 1,
       });
     }
   }
 
-  // Agrupar por CNPJ (14 dígitos) para detectar duplicidades SEM SOMAR.
-  // Linhas sem CNPJ agrupam-se por nome normalizado.
-  const byCnpj = new Map<string, MetaCandidate[]>();
+  // Agrupar por documento (CNPJ 14 ou CPF 11) para detectar duplicidades SEM SOMAR.
+  const byDoc = new Map<string, MetaCandidate[]>();
   const byNameOnly = new Map<string, MetaCandidate[]>();
 
   for (const cand of allCandidates) {
     if (cand.cnpj14) {
-      const list = byCnpj.get(cand.cnpj14) || [];
+      const list = byDoc.get(cand.cnpj14) || [];
       list.push(cand);
-      byCnpj.set(cand.cnpj14, list);
+      byDoc.set(cand.cnpj14, list);
     } else {
       const nameKey = normalizeSupplierNameForMatching(cand.empresa);
       if (!nameKey) continue;
@@ -465,35 +356,35 @@ export function parseMetasMatrices(
   const entries: MetaEntry[] = [];
   const duplicidades: MetaDuplicateGroup[] = [];
 
-  for (const [cnpj14, cands] of byCnpj.entries()) {
-    // Deduplicar linhas 100% idênticas (mesma empresa, mesmo valor, mesma origem e mesmo grupo)
+  for (const [docDigits, cands] of byDoc.entries()) {
     const distinctCands: MetaCandidate[] = [];
     const sigSet = new Set<string>();
     for (const c of cands) {
-      const sig = `${normText(c.empresa)}|${c.metaMensal ?? 'NULL'}|${normText(c.origemValor)}|${normText(c.grupoGerencial)}`;
+      const sig = `${normText(c.empresa)}|${c.metaMensal ?? 'NULL'}|${normText(c.categoria)}`;
       if (!sigSet.has(sig)) {
         sigSet.add(sig);
         distinctCands.push(c);
       }
     }
 
-    const best = pickBestCandidate(distinctCands);
+    const best = pickDefaultCandidate(distinctCands);
     const hasDup = distinctCands.length > 1;
-    entries.push(candidateToEntry(best, hasDup, distinctCands.length));
+    entries.push(candidateToEntry(best, hasDup, distinctCands.length, now));
 
     if (hasDup) {
       duplicidades.push({
-        cnpj14,
-        cnpjFormatted: formatCnpj14(cnpj14),
+        cnpj14: docDigits,
+        cnpjFormatted: formatCpfCnpj(docDigits),
         selectedCandidateId: best.id,
         candidates: distinctCands,
+        updatedAt: now,
       });
     }
   }
 
   for (const [, cands] of byNameOnly.entries()) {
-    const best = pickBestCandidate(cands);
-    entries.push(candidateToEntry(best, false, cands.length));
+    const best = pickDefaultCandidate(cands);
+    entries.push(candidateToEntry(best, false, cands.length, now));
   }
 
   entries.sort((a, b) => a.empresa.localeCompare(b.empresa, 'pt-BR'));
@@ -501,12 +392,12 @@ export function parseMetasMatrices(
     (a.candidates[0]?.empresa || '').localeCompare(b.candidates[0]?.empresa || '', 'pt-BR')
   );
 
-  const gruposSet = new Set<string>();
+  const categoriasSet = new Set<string>();
   let withMetaCount = 0;
   let semMetaCount = 0;
   let semCnpjCount = 0;
   for (const e of entries) {
-    gruposSet.add(e.grupoGerencial);
+    if (e.categoria) categoriasSet.add(e.categoria);
     if (e.metaMensal !== null && e.metaMensal > 0) withMetaCount++;
     else semMetaCount++;
     if (!e.cnpj14) semCnpjCount++;
@@ -521,15 +412,16 @@ export function parseMetasMatrices(
     semMetaCount,
     semCnpjCount,
     duplicidadesCount: duplicidades.length,
-    gruposDetectados: Array.from(gruposSet).sort((a, b) => a.localeCompare(b, 'pt-BR')),
+    categoriasDetectadas: Array.from(categoriasSet).sort((a, b) => a.localeCompare(b, 'pt-BR')),
     previewRows: allCandidates,
   };
 }
 
 /**
- * Lê um arquivo .xlsx / .xls / .csv no navegador e gera o preview de importação de metas.
+ * Lê um arquivo .xlsx / .xls / .csv no navegador e gera a prévia de importação de metas.
  */
 export async function parseMetasSpreadsheetFile(file: File): Promise<MetaImportPreview> {
+  const XLSX = await loadXlsx();
   const buffer = await file.arrayBuffer();
   const isCsv = /\.(csv|txt|tsv)$/i.test(file.name);
   const workbook = XLSX.read(buffer, {
@@ -555,7 +447,7 @@ export async function parseMetasSpreadsheetFile(file: File): Promise<MetaImportP
   const preview = parseMetasMatrices(sheets, file.name);
   if (preview.entries.length === 0) {
     throw new Error(
-      'Nenhuma linha de meta válida foi encontrada. Verifique se a planilha contém as colunas Empresa, CNPJ, Faturamento médio mensal (ou Meta), Origem do valor e Grupo gerencial.'
+      'Nenhuma linha de meta válida foi encontrada. Verifique se a planilha contém as colunas Empresa, CNPJ (ou CPF/CNPJ) e Meta mensal.'
     );
   }
   return preview;
@@ -576,7 +468,7 @@ export function getMetasStore(): MetasMensaisStore {
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object') return createEmptyStore();
     return {
-      version: Number(parsed.version || 1),
+      version: Number(parsed.version || 2),
       updatedAt: Number(parsed.updatedAt || 0),
       importedFileName: parsed.importedFileName || undefined,
       importedAt: parsed.importedAt || undefined,
@@ -607,21 +499,29 @@ export function saveMetasStore(store: MetasMensaisStore, silent = false): void {
 }
 
 /**
- * Confirma uma importação de metas mensais, substituindo as metas importadas anteriormente
- * (mantendo eventuais edições manuais do Admin separadas, ou limpando se indicado).
+ * Confirma uma importação de metas de planilha, aplicando as metas como "Definida"
+ * e preservando edições manuais mais recentes quando desejado.
  */
 export function applyImportedMetasPreview(
   preview: MetaImportPreview,
   options?: { clearManualOverrides?: boolean }
 ): MetasMensaisStore {
   const current = getMetasStore();
+  const now = Date.now();
+  const entriesWithTs = preview.entries.map((e) => ({
+    ...e,
+    origemValor: e.metaMensal !== null && e.metaMensal > 0 ? 'Definida' : 'Sem meta',
+    updatedAt: now,
+  }));
+  const dupsWithTs = preview.duplicidades.map((d) => ({ ...d, updatedAt: now }));
+
   const next: MetasMensaisStore = {
-    version: 1,
-    updatedAt: Date.now(),
+    version: 2,
+    updatedAt: now,
     importedFileName: preview.fileName,
-    importedAt: new Date().toISOString(),
-    entries: preview.entries,
-    duplicidades: preview.duplicidades,
+    importedAt: new Date(now).toISOString(),
+    entries: entriesWithTs,
+    duplicidades: dupsWithTs,
     manualOverrides: options?.clearManualOverrides ? {} : current.manualOverrides || {},
   };
   saveMetasStore(next);
@@ -629,7 +529,7 @@ export function applyImportedMetasPreview(
 }
 
 /**
- * Permite ao Administrador escolher qual registro prevalece para um CNPJ duplicado.
+ * Permite ao Administrador escolher qual registro prevalece para um CNPJ duplicado na planilha importada.
  */
 export function selectDuplicateMetaCandidate(
   cnpj14: string,
@@ -643,17 +543,16 @@ export function selectDuplicateMetaCandidate(
   const chosen = group.candidates.find((c) => c.id === candidateId);
   if (!chosen) return store;
 
+  const now = Date.now();
   const updatedDuplicidades = store.duplicidades.map((d, idx) =>
-    idx === dupIdx ? { ...d, selectedCandidateId: chosen.id } : d
+    idx === dupIdx ? { ...d, selectedCandidateId: chosen.id, updatedAt: now } : d
   );
 
-  const nextEntry = candidateToEntry(chosen, true, group.candidates.length);
+  const nextEntry = candidateToEntry(chosen, true, group.candidates.length, now);
   const updatedEntries = store.entries.map((e) =>
     e.cnpj14 === cnpj14 ? nextEntry : e
   );
 
-  // Se havia override manual antigo para o mesmo CNPJ, mantém intacto apenas se o usuário não quiser sobrescrever;
-  // aqui escolher explicitamente o candidato da duplicidade passa a valer imediatamente.
   const nextManual = { ...(store.manualOverrides || {}) };
   if (nextManual[cnpj14]) {
     delete nextManual[cnpj14];
@@ -661,7 +560,7 @@ export function selectDuplicateMetaCandidate(
 
   const next: MetasMensaisStore = {
     ...store,
-    updatedAt: Date.now(),
+    updatedAt: now,
     entries: updatedEntries,
     duplicidades: updatedDuplicidades,
     manualOverrides: nextManual,
@@ -671,45 +570,88 @@ export function selectDuplicateMetaCandidate(
 }
 
 /**
- * Edição manual (Admin) da meta mensal e grupo gerencial de um fornecedor.
+ * Define ou remove ("Sem meta") a meta mensal de um fornecedor (somente Admin).
  */
 export function upsertManualMetaForSupplier(params: {
   empresa: string;
   cnpj?: string;
   metaMensal: number | null;
-  grupoGerencial: string;
-  origemValor?: string;
   categoria?: string;
+  updatedAt?: number;
 }): MetasMensaisStore {
   const store = getMetasStore();
-  const cnpj14 = normalizeCnpj14(params.cnpj || '');
-  const key = cnpj14
-    ? cnpj14
-    : `NAME:${normalizeSupplierNameForMatching(params.empresa)}`;
+  const { key, docDigits } = buildSupplierMetaKey(params.empresa, params.cnpj);
+  if (!key) return store;
+
+  const now = typeof params.updatedAt === 'number' ? params.updatedAt : Date.now();
+  const cleanMeta =
+    params.metaMensal !== null && Number.isFinite(params.metaMensal) && params.metaMensal > 0
+      ? Math.round(params.metaMensal * 100) / 100
+      : null;
 
   const override: ManualMetaOverride = {
     key,
     empresa: params.empresa.trim(),
-    cnpj14,
-    metaMensal:
-      params.metaMensal !== null && Number.isFinite(params.metaMensal) && params.metaMensal > 0
-        ? Math.round(params.metaMensal * 100) / 100
-        : null,
-    origemValor:
-      (params.origemValor || '').trim() ||
-      (params.metaMensal && params.metaMensal > 0 ? 'Média gerencial (editada)' : 'Sem referência mensal'),
-    grupoGerencial: normalizeGrupoGerencial(params.grupoGerencial),
+    cnpj14: docDigits,
+    metaMensal: cleanMeta,
+    origemValor: cleanMeta !== null ? 'Definida' : 'Sem meta',
     categoria: (params.categoria || '').trim(),
-    updatedAt: Date.now(),
+    updatedAt: now,
   };
 
   const next: MetasMensaisStore = {
     ...store,
-    updatedAt: Date.now(),
+    updatedAt: Math.max(store.updatedAt || 0, now),
     manualOverrides: {
       ...(store.manualOverrides || {}),
       [key]: override,
     },
+  };
+  saveMetasStore(next);
+  return next;
+}
+
+/**
+ * Aplica metas definidas em lote (ex.: "Aplicar sugestão aos fornecedores sem meta").
+ */
+export function batchUpsertManualMetas(
+  items: Array<{
+    empresa: string;
+    cnpj?: string;
+    metaMensal: number | null;
+    categoria?: string;
+  }>
+): MetasMensaisStore {
+  const store = getMetasStore();
+  if (!items || items.length === 0) return store;
+
+  const now = Date.now();
+  const nextManual: Record<string, ManualMetaOverride> = {
+    ...(store.manualOverrides || {}),
+  };
+
+  for (const item of items) {
+    const { key, docDigits } = buildSupplierMetaKey(item.empresa, item.cnpj);
+    if (!key) continue;
+    const cleanMeta =
+      item.metaMensal !== null && Number.isFinite(item.metaMensal) && item.metaMensal > 0
+        ? Math.round(item.metaMensal * 100) / 100
+        : null;
+    nextManual[key] = {
+      key,
+      empresa: item.empresa.trim(),
+      cnpj14: docDigits,
+      metaMensal: cleanMeta,
+      origemValor: cleanMeta !== null ? 'Definida' : 'Sem meta',
+      categoria: (item.categoria || '').trim(),
+      updatedAt: now,
+    };
+  }
+
+  const next: MetasMensaisStore = {
+    ...store,
+    updatedAt: Math.max(store.updatedAt || 0, now),
+    manualOverrides: nextManual,
   };
   saveMetasStore(next);
   return next;
@@ -729,14 +671,145 @@ export function clearManualMetaOverride(key: string): MetasMensaisStore {
 }
 
 /**
- * Mescla metas vindas da nuvem com as metas locais (mantendo a versão mais recente).
+ * Mescla puramente dois stores de metas por fornecedor comparando o `updatedAt` de cada chave
+ * (o registro mais recente vence por fornecedor, preservando alterações concorrentes em fornecedores distintos).
+ */
+export function mergeMetasStores(
+  local: MetasMensaisStore,
+  remote: MetasMensaisStore
+): { store: MetasMensaisStore; localHadNewer: boolean } {
+  const localStoreTs = Number(local.updatedAt || 0);
+  const remoteStoreTs = Number(remote.updatedAt || 0);
+  let localHadNewer = false;
+
+  // 1. Merge manualOverrides por chave de fornecedor
+  const localOverrides = local.manualOverrides || {};
+  const remoteOverrides = remote.manualOverrides || {};
+  const mergedOverrides: Record<string, ManualMetaOverride> = {};
+  const allOverrideKeys = new Set([
+    ...Object.keys(localOverrides),
+    ...Object.keys(remoteOverrides),
+  ]);
+
+  for (const key of allOverrideKeys) {
+    const lOv = localOverrides[key];
+    const rOv = remoteOverrides[key];
+    if (lOv && !rOv) {
+      mergedOverrides[key] = lOv;
+      localHadNewer = true;
+    } else if (!lOv && rOv) {
+      mergedOverrides[key] = rOv;
+    } else if (lOv && rOv) {
+      const lTs = Number(lOv.updatedAt || localStoreTs || 0);
+      const rTs = Number(rOv.updatedAt || remoteStoreTs || 0);
+      if (lTs > rTs) {
+        mergedOverrides[key] = lOv;
+        localHadNewer = true;
+      } else {
+        mergedOverrides[key] = rOv;
+      }
+    }
+  }
+
+  // 2. Merge entries importadas por chave de fornecedor
+  const localEntryMap = new Map<string, MetaEntry>();
+  for (const e of local.entries || []) {
+    if (e && e.key) localEntryMap.set(e.key, e);
+  }
+  const remoteEntryMap = new Map<string, MetaEntry>();
+  for (const e of remote.entries || []) {
+    if (e && e.key) remoteEntryMap.set(e.key, e);
+  }
+
+  const mergedEntries: MetaEntry[] = [];
+  const allEntryKeys = new Set([...localEntryMap.keys(), ...remoteEntryMap.keys()]);
+
+  for (const key of allEntryKeys) {
+    const lEnt = localEntryMap.get(key);
+    const rEnt = remoteEntryMap.get(key);
+    if (lEnt && !rEnt) {
+      mergedEntries.push(lEnt);
+      localHadNewer = true;
+    } else if (!lEnt && rEnt) {
+      mergedEntries.push(rEnt);
+    } else if (lEnt && rEnt) {
+      const lTs = Number(lEnt.updatedAt || localStoreTs || 0);
+      const rTs = Number(rEnt.updatedAt || remoteStoreTs || 0);
+      if (lTs > rTs) {
+        mergedEntries.push(lEnt);
+        localHadNewer = true;
+      } else {
+        mergedEntries.push(rEnt);
+      }
+    }
+  }
+  mergedEntries.sort((a, b) => a.empresa.localeCompare(b.empresa, 'pt-BR'));
+
+  // 3. Merge duplicidades por documento
+  const localDupMap = new Map<string, MetaDuplicateGroup>();
+  for (const d of local.duplicidades || []) {
+    if (d && d.cnpj14) localDupMap.set(d.cnpj14, d);
+  }
+  const remoteDupMap = new Map<string, MetaDuplicateGroup>();
+  for (const d of remote.duplicidades || []) {
+    if (d && d.cnpj14) remoteDupMap.set(d.cnpj14, d);
+  }
+  const mergedDups: MetaDuplicateGroup[] = [];
+  const allDupKeys = new Set([...localDupMap.keys(), ...remoteDupMap.keys()]);
+  for (const k of allDupKeys) {
+    const lDup = localDupMap.get(k);
+    const rDup = remoteDupMap.get(k);
+    if (lDup && !rDup) {
+      mergedDups.push(lDup);
+    } else if (!lDup && rDup) {
+      mergedDups.push(rDup);
+    } else if (lDup && rDup) {
+      const lTs = Number(lDup.updatedAt || localStoreTs || 0);
+      const rTs = Number(rDup.updatedAt || remoteStoreTs || 0);
+      mergedDups.push(lTs > rTs ? lDup : rDup);
+    }
+  }
+
+  const newestImport =
+    localStoreTs > remoteStoreTs && local.importedFileName
+      ? { importedFileName: local.importedFileName, importedAt: local.importedAt }
+      : {
+          importedFileName: remote.importedFileName || local.importedFileName,
+          importedAt: remote.importedAt || local.importedAt,
+        };
+
+  const maxTs = Math.max(
+    localStoreTs,
+    remoteStoreTs,
+    ...Object.values(mergedOverrides).map((o) => Number(o.updatedAt || 0)),
+    ...mergedEntries.map((e) => Number(e.updatedAt || 0))
+  );
+
+  return {
+    store: {
+      version: 2,
+      updatedAt: maxTs,
+      importedFileName: newestImport.importedFileName,
+      importedAt: newestImport.importedAt,
+      entries: mergedEntries,
+      duplicidades: mergedDups,
+      manualOverrides: mergedOverrides,
+    },
+    localHadNewer,
+  };
+}
+
+/**
+ * Mescla metas vindas da nuvem com as metas locais por fornecedor (usando `updatedAt` de cada registro).
  */
 export function mergeMetasFromCloud(
   cloudRaw: string | MetasMensaisStore | null | undefined
 ): { store: MetasMensaisStore; localHadNewer: boolean } {
   const local = getMetasStore();
   if (!cloudRaw) {
-    return { store: local, localHadNewer: local.updatedAt > 0 };
+    const hasLocalData =
+      local.entries.length > 0 || Object.keys(local.manualOverrides || {}).length > 0;
+    return { store: local, localHadNewer: hasLocalData && local.updatedAt > 0 };
   }
 
   let remote: MetasMensaisStore | null = null;
@@ -750,16 +823,9 @@ export function mergeMetasFromCloud(
     return { store: local, localHadNewer: local.updatedAt > 0 };
   }
 
-  const remoteUpdated = Number(remote.updatedAt || 0);
-  const localUpdated = Number(local.updatedAt || 0);
-
-  if (localUpdated > remoteUpdated && (local.entries.length > 0 || Object.keys(local.manualOverrides).length > 0)) {
-    return { store: local, localHadNewer: true };
-  }
-
-  const merged: MetasMensaisStore = {
-    version: 1,
-    updatedAt: Math.max(remoteUpdated, localUpdated),
+  const normalizedRemote: MetasMensaisStore = {
+    version: Number(remote.version || 1),
+    updatedAt: Number(remote.updatedAt || 0),
     importedFileName: remote.importedFileName,
     importedAt: remote.importedAt,
     entries: Array.isArray(remote.entries) ? remote.entries : [],
@@ -770,12 +836,16 @@ export function mergeMetasFromCloud(
         : {},
   };
 
-  saveMetasStore(merged, true);
-  return { store: merged, localHadNewer: false };
+  const result = mergeMetasStores(local, normalizedRemote);
+  saveMetasStore(result.store, true);
+  return result;
 }
 
 /**
- * Busca a meta mensal aplicável para um fornecedor (por CNPJ 14 dígitos, raiz 8 dígitos ou nome normalizado).
+ * Busca a meta mensal definida para um fornecedor:
+ * - CNPJ (14 dígitos): correspondência exata ou raiz de 8 dígitos (quando única).
+ * - CPF (11 dígitos): SOMENTE correspondência exata (nunca raiz de 8 dígitos).
+ * - Nome normalizado: fallback para fornecedores sem CNPJ/CPF.
  */
 export function findMetaForSupplier(
   supplierName: string,
@@ -783,24 +853,23 @@ export function findMetaForSupplier(
   providedStore?: MetasMensaisStore
 ): ResolvedSupplierMeta | null {
   const store = providedStore || getMetasStore();
-  const cnpj14 = normalizeCnpj14(supplierCnpj || '');
-  const cnpjRoot = cnpj14 ? cnpj14.slice(0, 8) : '';
+  const doc = normalizeCpfCnpj(supplierCnpj || '');
   const normName = normalizeSupplierNameForMatching(supplierName);
   const nameKey = normName ? `NAME:${normName}` : '';
 
   const overrides = store.manualOverrides || {};
 
-  // 1. Verificar overrides manuais (por CNPJ exato ou por nome normalizado)
-  if (cnpj14 && overrides[cnpj14]) {
-    const ov = overrides[cnpj14];
-    const baseEntry = store.entries.find((e) => e.cnpj14 === cnpj14);
+  // 1. Verificar overrides manuais (por documento exato ou por nome normalizado)
+  if (doc.digits && overrides[doc.digits]) {
+    const ov = overrides[doc.digits];
+    const baseEntry = store.entries.find((e) => e.cnpj14 === doc.digits);
     return {
       metaMensal: ov.metaMensal,
-      origemValor: ov.origemValor,
-      grupoGerencial: ov.grupoGerencial,
+      origemValor: ov.metaMensal !== null && ov.metaMensal > 0 ? 'Definida' : 'Sem meta',
       categoria: ov.categoria || baseEntry?.categoria || '',
       vinculoPorNome: false,
       isManualOverride: true,
+      isDefined: true,
       hasDuplicate: Boolean(baseEntry?.hasDuplicate),
       duplicateCount: baseEntry?.duplicateCount || 1,
       sourceEmpresa: ov.empresa || supplierName,
@@ -811,11 +880,11 @@ export function findMetaForSupplier(
     const ov = overrides[nameKey];
     return {
       metaMensal: ov.metaMensal,
-      origemValor: ov.origemValor,
-      grupoGerencial: ov.grupoGerencial,
+      origemValor: ov.metaMensal !== null && ov.metaMensal > 0 ? 'Definida' : 'Sem meta',
       categoria: ov.categoria || '',
-      vinculoPorNome: !cnpj14,
+      vinculoPorNome: !doc.digits,
       isManualOverride: true,
+      isDefined: true,
       hasDuplicate: false,
       duplicateCount: 1,
       sourceEmpresa: ov.empresa || supplierName,
@@ -823,17 +892,17 @@ export function findMetaForSupplier(
     };
   }
 
-  // 2. Correspondência exata por CNPJ 14 dígitos nas metas importadas
-  if (cnpj14) {
-    const exact = store.entries.find((e) => e.cnpj14 === cnpj14);
+  // 2. Correspondência nas entradas importadas por documento
+  if (doc.digits) {
+    const exact = store.entries.find((e) => e.cnpj14 === doc.digits);
     if (exact) {
       return {
         metaMensal: exact.metaMensal,
-        origemValor: exact.origemValor,
-        grupoGerencial: exact.grupoGerencial,
-        categoria: exact.categoria,
+        origemValor: exact.metaMensal !== null && exact.metaMensal > 0 ? 'Definida' : 'Sem meta',
+        categoria: exact.categoria || '',
         vinculoPorNome: false,
         isManualOverride: false,
+        isDefined: exact.metaMensal !== null && exact.metaMensal > 0,
         hasDuplicate: exact.hasDuplicate,
         duplicateCount: exact.duplicateCount,
         sourceEmpresa: exact.empresa,
@@ -841,20 +910,20 @@ export function findMetaForSupplier(
       };
     }
 
-    // 2b. Correspondência por raiz de 8 dígitos (somente se única)
-    if (cnpjRoot) {
+    // 2b. Correspondência por raiz de 8 dígitos SOMENTE para CNPJ (nunca CPF) e se única
+    if (doc.type === 'cnpj' && doc.root8) {
       const rootMatches = store.entries.filter(
-        (e) => e.cnpj14 && e.cnpj14.slice(0, 8) === cnpjRoot
+        (e) => e.cnpj14 && e.cnpj14.length === 14 && e.cnpj14.slice(0, 8) === doc.root8
       );
       if (rootMatches.length === 1) {
         const m = rootMatches[0];
         return {
           metaMensal: m.metaMensal,
-          origemValor: m.origemValor,
-          grupoGerencial: m.grupoGerencial,
-          categoria: m.categoria,
+          origemValor: m.metaMensal !== null && m.metaMensal > 0 ? 'Definida' : 'Sem meta',
+          categoria: m.categoria || '',
           vinculoPorNome: false,
           isManualOverride: false,
+          isDefined: m.metaMensal !== null && m.metaMensal > 0,
           hasDuplicate: m.hasDuplicate,
           duplicateCount: m.duplicateCount,
           sourceEmpresa: m.empresa,
@@ -864,7 +933,7 @@ export function findMetaForSupplier(
     }
   }
 
-  // 3. Correspondência por nome normalizado (para metas importadas sem CNPJ ou fornecedor sem CNPJ)
+  // 3. Correspondência por nome normalizado
   if (normName.length >= 4) {
     const exactName = store.entries.find(
       (e) => normalizeSupplierNameForMatching(e.empresa) === normName
@@ -872,11 +941,12 @@ export function findMetaForSupplier(
     if (exactName) {
       return {
         metaMensal: exactName.metaMensal,
-        origemValor: exactName.origemValor,
-        grupoGerencial: exactName.grupoGerencial,
-        categoria: exactName.categoria,
+        origemValor:
+          exactName.metaMensal !== null && exactName.metaMensal > 0 ? 'Definida' : 'Sem meta',
+        categoria: exactName.categoria || '',
         vinculoPorNome: true,
         isManualOverride: false,
+        isDefined: exactName.metaMensal !== null && exactName.metaMensal > 0,
         hasDuplicate: exactName.hasDuplicate,
         duplicateCount: exactName.duplicateCount,
         sourceEmpresa: exactName.empresa,
@@ -884,18 +954,17 @@ export function findMetaForSupplier(
       };
     }
 
-    // Fallback: entrada SEM CNPJ cujo nome esteja contido no nome completo do fornecedor (ex.: nome curto no relatório)
     const nameOnlyEntries = store.entries.filter((e) => !e.cnpj14);
     for (const e of nameOnlyEntries) {
       const en = normalizeSupplierNameForMatching(e.empresa);
       if (en.length >= 6 && (normName.includes(en) || en.includes(normName))) {
         return {
           metaMensal: e.metaMensal,
-          origemValor: e.origemValor,
-          grupoGerencial: e.grupoGerencial,
-          categoria: e.categoria,
+          origemValor: e.metaMensal !== null && e.metaMensal > 0 ? 'Definida' : 'Sem meta',
+          categoria: e.categoria || '',
           vinculoPorNome: true,
           isManualOverride: false,
+          isDefined: e.metaMensal !== null && e.metaMensal > 0,
           hasDuplicate: e.hasDuplicate,
           duplicateCount: e.duplicateCount,
           sourceEmpresa: e.empresa,

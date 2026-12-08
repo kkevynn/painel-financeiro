@@ -8,7 +8,8 @@
  */
 
 // Production Client ID configured in Google Cloud Console
-import * as XLSX from 'xlsx';
+import { loadXlsx } from './lazyLibs';
+import { isManualPpsXlsx } from './sourceDateUtils';
 import {
   scheduleBackgroundInterval,
   scheduleBackgroundTimeout,
@@ -983,6 +984,7 @@ class GoogleDriveService {
 
     const sigefFile = files.find((f) => {
       if (addedIds.has(f.id)) return false;
+      if (isManualPpsXlsx(f.name)) return false;
       const norm = normalize(f.name);
       if (obsPrincipalFile && isSecondaryObFile(norm)) return false;
       return (
@@ -1086,6 +1088,7 @@ class GoogleDriveService {
       }
 
       // Empacota EXCLUSIVAMENTE a aba "Página3" em um workbook .xlsx leve em memória
+      const XLSX = await loadXlsx();
       const wb = XLSX.utils.book_new();
       const ws = XLSX.utils.aoa_to_sheet(rows);
       XLSX.utils.book_append_sheet(wb, ws, targetTitle);
