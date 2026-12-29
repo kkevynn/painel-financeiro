@@ -5,7 +5,7 @@
  * 3. Exportação para Excel (.xlsx)
  */
 
-import { ConsolidatedSupplier, DashboardMetrics, FileData } from '../types';
+import { CategoryDefinition, ConsolidatedSupplier, DashboardMetrics, FileData } from '../types';
 import {
   parseCurrencyValue,
   parseFavorecidoField,
@@ -60,6 +60,12 @@ import {
   formatSpreadsheetDate,
 } from './documentNormalization';
 import {
+  buildObDetalheLookup,
+  getObDetalheStore,
+  lookupObDetalheForDocument,
+} from './obDetalheSigefService';
+import { buildObNlCrossRefIndex, findObForNl } from './obNlCrossRefService';
+import {
   MetasMensaisStore,
   ResolvedSupplierMeta,
   getMetasStore,
@@ -74,6 +80,7 @@ import {
   getCategories,
   getSupplierOverrides,
   categorizeSupplier,
+  isInstitutionalCategory,
 } from './categoryService';
 
 // ============================================================================
@@ -95,11 +102,13 @@ export interface MonthColumnMeta {
 export interface SupplierSixMonthRow {
   supplierName: string;
   cnpj: string;
-  cnpj14: string; // 14 dígitos CNPJ ou 11 dígitos CPF ou ''
-  docType: 'cnpj' | 'cpf' | '';
+  cnpj14: string; // 14 dígitos CNPJ, 11 dígitos CPF, código UG ou ''
+  docType: 'cnpj' | 'cpf' | 'ug' | '';
   categoryId: string;
   categoryName: string;
   categoryColor: string;
+  isInstitutional?: boolean;
+  hasManualMeta?: boolean;
   metaMensal: number | null;
   metaOrigin: MetaOriginType;
   origemValor: string;
@@ -134,6 +143,9 @@ export interface CategoryGoalSummary {
   categoryName: string;
   categoryColor: string;
   fornecedoresCount: number;
+  pjCount: number;
+  pfCount: number;
+  semDocumentoCount: number;
   fornecedoresComMetaCount: number;
   somaMetas: number;
   somaEnviadoMesAtual: number;
@@ -149,6 +161,9 @@ export interface SixMonthOverviewResult {
   dateBasis: DateBasis;
   countZeroMonths: boolean;
   rows: SupplierSixMonthRow[];
+  institutionalRows: SupplierSixMonthRow[];
+  institutionalTotalMesAtual: number;
+  institutionalTotal6Meses: number;
   categoryTotals: CategoryGoalSummary[];
   grandTotalMetas: number;
   grandTotalEnviadoMesAtual: number;
@@ -212,6 +227,18 @@ export interface SupplierDossierItem {
   origens: string[];
   semNl: boolean;
   vinculoPorNome: boolean;
+  contrato?: string;
+  arp?: string;
+  vigenciaAte?: string;
+  descricaoOb?: string;
+  recursosFederais?: 'Sim' | 'Não' | '';
+  situacaoObSigla?: string;
+  situacaoObTexto?: string;
+  dataLancamentoOb?: string;
+  dataSituacaoOb?: string;
+  motivoCancelamentoOb?: string;
+  qtdPpsOb?: number;
+  unidadeGestoraOb?: string;
   rawSources: DossierRawSource[];
 }
 
@@ -639,7 +666,7 @@ function buildCompetenciaBridgeIndexes(files: FileData[]): {
   const nlToComp = new Map<string, string>();
   const ppOrObToNl = new Map<string, string>();
 
-  // 1. Vínculos manuais/salvos de conciliação NL <-> PP
+  // 1. Vínculos previamente salvos de conciliação NL <-> PP
   try {
     const vinculos = conciliacaoNlPpService.getVinculosExatosNl() || {};
     for (const [nlRaw, ppOrObj] of Object.entries(vinculos)) {
@@ -652,6 +679,21 @@ function buildCompetenciaBridgeIndexes(files: FileData[]): {
         const anyObj = ppOrObj as any;
         if (anyObj.ppNumero) ppOrObToNl.set(cleanDocCode(anyObj.ppNumero), nlNorm);
         if (anyObj.obNumero) ppOrObToNl.set(cleanDocCode(anyObj.obNumero), nlNorm);
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  // 1.5. Ponte silenciosa PP/OB -> NL a partir do Detalhamento de OBs/PPs do SIGEF
+  try {
+    const obDetalheStore = getObDetalheStore();
+    if (obDetalheStore && obDetalheStore.pps.length > 0) {
+      const crossRef = buildObNlCrossRefIndex(obDetalheStore);
+      for (const [ppOrObCode, nlCode] of crossRef.ppOrObToNl.entries()) {
+        if (ppOrObCode && nlCode && !ppOrObToNl.has(ppOrObCode)) {
+          ppOrObToNl.set(ppOrObCode, nlCode);
+        }
       }
     }
   } catch {
@@ -698,7 +740,7 @@ interface NormalizedPaymentEvent {
   ppKey: string;
   nlKey: string;
   cnpj14: string; // 14 dígitos CNPJ ou 11 dígitos CPF ou ''
-  docType: 'cnpj' | 'cpf' | '';
+  docType: 'cnpj' | 'cpf' | 'ug' | '';
   normName: string;
   valor: number;
   situacao: string;
@@ -1475,6 +1517,14 @@ export function buildSupplierSixMonthHistory(params: {
     categories,
     categoryOverrides
   );
+  const isInst = isInstitutionalCategory(matchedCat);
+  const hasManualMeta = Boolean(
+    resolvedMeta &&
+      (resolvedMeta.isManualOverride || resolvedMeta.isDefined) &&
+      resolvedMeta.metaMensal !== null &&
+      resolvedMeta.metaMensal > 0
+  );
+  const suppressMetaForInstitutional = isInst && !hasManualMeta;
 
   const matchedFiliais =
     matchedCnpj14Set.size > 1
@@ -1491,12 +1541,16 @@ export function buildSupplierSixMonthHistory(params: {
     categoryId: matchedCat.id,
     categoryName: matchedCat.name,
     categoryColor: matchedCat.color,
-    metaMensal: goalInfo.metaMensal,
-    metaOrigin: goalInfo.metaOrigin,
-    origemValor: goalInfo.origemValor,
-    suggestedMeta: goalInfo.suggestedMeta,
-    suggestedBaseMonthsCount: goalInfo.suggestedBaseMonthsCount,
-    isAutoCalculatedMeta: goalInfo.isAutoCalculatedMeta,
+    isInstitutional: isInst,
+    hasManualMeta,
+    metaMensal: suppressMetaForInstitutional ? null : goalInfo.metaMensal,
+    metaOrigin: suppressMetaForInstitutional ? 'sem_meta' : goalInfo.metaOrigin,
+    origemValor: suppressMetaForInstitutional
+      ? 'Sem meta (repasse institucional)'
+      : goalInfo.origemValor,
+    suggestedMeta: suppressMetaForInstitutional ? null : goalInfo.suggestedMeta,
+    suggestedBaseMonthsCount: suppressMetaForInstitutional ? 0 : goalInfo.suggestedBaseMonthsCount,
+    isAutoCalculatedMeta: suppressMetaForInstitutional ? false : goalInfo.isAutoCalculatedMeta,
     mediaBaseMesesCount: goalInfo.mediaBaseMesesCount,
     vinculoPorNome: Boolean(resolvedMeta?.vinculoPorNome),
     isManualOverride: Boolean(resolvedMeta?.isManualOverride),
@@ -1506,11 +1560,13 @@ export function buildSupplierSixMonthHistory(params: {
     media6Meses: goalInfo.media6Meses,
     total6Meses,
     valorMesAtual,
-    esperadoAteHoje: propStatus.esperadoAteHoje,
-    faltaMeta: propStatus.faltaMeta,
-    percentualAtingido: propStatus.percentualAtingido,
-    statusMeta: propStatus.status,
-    statusMetaLabel: propStatus.statusLabel,
+    esperadoAteHoje: suppressMetaForInstitutional ? null : propStatus.esperadoAteHoje,
+    faltaMeta: suppressMetaForInstitutional ? null : propStatus.faltaMeta,
+    percentualAtingido: suppressMetaForInstitutional ? null : propStatus.percentualAtingido,
+    statusMeta: suppressMetaForInstitutional ? 'sem_meta' : propStatus.status,
+    statusMetaLabel: suppressMetaForInstitutional
+      ? 'Sem meta (repasse institucional)'
+      : propStatus.statusLabel,
     isCurrentMonthRef: propStatus.isCurrentMonth,
     matchedFiliais,
     unmappedCompetenciaValue: Math.round(unmappedCompetenciaValue * 100) / 100,
@@ -1536,13 +1592,15 @@ export function buildAllSuppliersSixMonthOverview(params: {
   referenceMonthKey?: string;
   countZeroMonths?: boolean;
   referenceDate?: Date;
+  categories?: CategoryDefinition[];
+  categoryOverrides?: Record<string, string>;
 }): SixMonthOverviewResult {
   const paymentBasis = params.paymentBasis || 'pago_confirmado';
   const dateBasis = params.dateBasis || 'pagamento';
   const countZeroMonths = params.countZeroMonths ?? true;
   const metasStore = params.metasStore || getMetasStore();
-  const categories = getCategories();
-  const categoryOverrides = getSupplierOverrides();
+  const categories = params.categories ?? getCategories();
+  const categoryOverrides = params.categoryOverrides ?? getSupplierOverrides();
 
   const { nlToComp, ppOrObToNl } = buildCompetenciaBridgeIndexes(params.files || []);
   const events = collectDeduplicatedPaymentEvents(
@@ -1655,6 +1713,7 @@ export function buildAllSuppliersSixMonthOverview(params: {
   }
 
   const rows: SupplierSixMonthRow[] = [];
+  const institutionalRows: SupplierSixMonthRow[] = [];
 
   for (const item of supplierMap.values()) {
     const { doc } = item;
@@ -1753,6 +1812,14 @@ export function buildAllSuppliersSixMonthOverview(params: {
 
     const displayDoc = doc.formatted || item.cnpjRaw || 'Sem CNPJ';
     const matchedCat = categorizeSupplier(item.name, displayDoc, categories, categoryOverrides);
+    const isInst = isInstitutionalCategory(matchedCat);
+    const hasManualMeta = Boolean(
+      resolvedMeta &&
+        (resolvedMeta.isManualOverride || resolvedMeta.isDefined) &&
+        resolvedMeta.metaMensal !== null &&
+        resolvedMeta.metaMensal > 0
+    );
+    const suppressMetaForInstitutional = isInst && !hasManualMeta;
     const matchedFiliais =
       matchedCnpj14Set.size > 1
         ? Array.from(matchedCnpj14Set)
@@ -1760,7 +1827,7 @@ export function buildAllSuppliersSixMonthOverview(params: {
             .map((d) => formatCpfCnpj(d))
         : [];
 
-    rows.push({
+    const builtRow: SupplierSixMonthRow = {
       supplierName: item.name,
       cnpj: displayDoc,
       cnpj14: doc.digits,
@@ -1768,12 +1835,16 @@ export function buildAllSuppliersSixMonthOverview(params: {
       categoryId: matchedCat.id,
       categoryName: matchedCat.name,
       categoryColor: matchedCat.color,
-      metaMensal: goalInfo.metaMensal,
-      metaOrigin: goalInfo.metaOrigin,
-      origemValor: goalInfo.origemValor,
-      suggestedMeta: goalInfo.suggestedMeta,
-      suggestedBaseMonthsCount: goalInfo.suggestedBaseMonthsCount,
-      isAutoCalculatedMeta: goalInfo.isAutoCalculatedMeta,
+      isInstitutional: isInst,
+      hasManualMeta,
+      metaMensal: suppressMetaForInstitutional ? null : goalInfo.metaMensal,
+      metaOrigin: suppressMetaForInstitutional ? 'sem_meta' : goalInfo.metaOrigin,
+      origemValor: suppressMetaForInstitutional
+        ? 'Sem meta (repasse institucional)'
+        : goalInfo.origemValor,
+      suggestedMeta: suppressMetaForInstitutional ? null : goalInfo.suggestedMeta,
+      suggestedBaseMonthsCount: suppressMetaForInstitutional ? 0 : goalInfo.suggestedBaseMonthsCount,
+      isAutoCalculatedMeta: suppressMetaForInstitutional ? false : goalInfo.isAutoCalculatedMeta,
       mediaBaseMesesCount: goalInfo.mediaBaseMesesCount,
       vinculoPorNome: Boolean(resolvedMeta?.vinculoPorNome),
       isManualOverride: Boolean(resolvedMeta?.isManualOverride),
@@ -1783,11 +1854,13 @@ export function buildAllSuppliersSixMonthOverview(params: {
       media6Meses: goalInfo.media6Meses,
       total6Meses,
       valorMesAtual,
-      esperadoAteHoje: propStatus.esperadoAteHoje,
-      faltaMeta: propStatus.faltaMeta,
-      percentualAtingido: propStatus.percentualAtingido,
-      statusMeta: propStatus.status,
-      statusMetaLabel: propStatus.statusLabel,
+      esperadoAteHoje: suppressMetaForInstitutional ? null : propStatus.esperadoAteHoje,
+      faltaMeta: suppressMetaForInstitutional ? null : propStatus.faltaMeta,
+      percentualAtingido: suppressMetaForInstitutional ? null : propStatus.percentualAtingido,
+      statusMeta: suppressMetaForInstitutional ? 'sem_meta' : propStatus.status,
+      statusMetaLabel: suppressMetaForInstitutional
+        ? 'Sem meta (repasse institucional)'
+        : propStatus.statusLabel,
       isCurrentMonthRef: propStatus.isCurrentMonth,
       matchedFiliais,
       unmappedCompetenciaValue: Math.round(unmappedCompetenciaValue * 100) / 100,
@@ -1795,7 +1868,13 @@ export function buildAllSuppliersSixMonthOverview(params: {
       semDataCount,
       semDataTotal: Math.round(semDataTotal * 100) / 100,
       supplierRef: item.supplierRef,
-    });
+    };
+
+    if (suppressMetaForInstitutional) {
+      institutionalRows.push(builtRow);
+    } else {
+      rows.push(builtRow);
+    }
   }
 
   rows.sort((a, b) => {
@@ -1808,6 +1887,11 @@ export function buildAllSuppliersSixMonthOverview(params: {
     return b.media6Meses - a.media6Meses;
   });
 
+  institutionalRows.sort((a, b) => {
+    if (b.total6Meses !== a.total6Meses) return b.total6Meses - a.total6Meses;
+    return b.valorMesAtual - a.valorMesAtual;
+  });
+
   // Totais por Categoria do app (substituindo Grupo Gerencial)
   const catMap = new Map<string, CategoryGoalSummary>();
   for (const cat of categories) {
@@ -1816,6 +1900,9 @@ export function buildAllSuppliersSixMonthOverview(params: {
       categoryName: cat.name,
       categoryColor: cat.color,
       fornecedoresCount: 0,
+      pjCount: 0,
+      pfCount: 0,
+      semDocumentoCount: 0,
       fornecedoresComMetaCount: 0,
       somaMetas: 0,
       somaEnviadoMesAtual: 0,
@@ -1838,6 +1925,9 @@ export function buildAllSuppliersSixMonthOverview(params: {
         categoryName: r.categoryName,
         categoryColor: r.categoryColor,
         fornecedoresCount: 0,
+        pjCount: 0,
+        pfCount: 0,
+        semDocumentoCount: 0,
         fornecedoresComMetaCount: 0,
         somaMetas: 0,
         somaEnviadoMesAtual: 0,
@@ -1848,6 +1938,19 @@ export function buildAllSuppliersSixMonthOverview(params: {
     }
 
     grp.fornecedoresCount++;
+    const doc = normalizeCpfCnpj(
+      r.cnpj && r.cnpj !== 'N/I' && r.cnpj !== 'Sem CNPJ' && r.cnpj !== 'Sem documento'
+        ? r.cnpj
+        : ''
+    );
+    if (doc.type === 'cnpj' && doc.digits.length === 14) {
+      grp.pjCount++;
+    } else if (doc.type === 'cpf' && doc.digits.length === 11) {
+      grp.pfCount++;
+    } else {
+      grp.semDocumentoCount++;
+    }
+
     grp.somaEnviadoMesAtual += r.valorMesAtual;
     grandTotalEnviadoMesAtual += r.valorMesAtual;
 
@@ -1884,6 +1987,11 @@ export function buildAllSuppliersSixMonthOverview(params: {
     }
   }
 
+  const institutionalTotalMesAtual =
+    Math.round(institutionalRows.reduce((acc, r) => acc + r.valorMesAtual, 0) * 100) / 100;
+  const institutionalTotal6Meses =
+    Math.round(institutionalRows.reduce((acc, r) => acc + r.total6Meses, 0) * 100) / 100;
+
   return {
     months,
     availableReferenceMonths,
@@ -1892,6 +2000,9 @@ export function buildAllSuppliersSixMonthOverview(params: {
     dateBasis,
     countZeroMonths,
     rows,
+    institutionalRows,
+    institutionalTotalMesAtual,
+    institutionalTotal6Meses,
     categoryTotals,
     grandTotalMetas: Math.round(grandTotalMetas * 100) / 100,
     grandTotalEnviadoMesAtual: Math.round(grandTotalEnviadoMesAtual * 100) / 100,
@@ -2759,6 +2870,96 @@ export function buildSupplierCompleteDossier(params: {
 
   const processosSet = new Set<string>();
   const competenciasSet = new Set<string>();
+  // Enriquecimento com Detalhamento de OBs/PPs do SIGEF (nunca altera valor nem situação oficial da Base de PPs)
+  const obDetalheStore = getObDetalheStore();
+  if (obDetalheStore.obs.length > 0 || obDetalheStore.pps.length > 0) {
+    const obDetalheLookup = buildObDetalheLookup(obDetalheStore);
+    const obNlCrossRef = buildObNlCrossRefIndex(obDetalheStore);
+    for (const it of items) {
+      if (!it.obNumero && !it.ppNumero) {
+        const nlMatch = findObForNl(obNlCrossRef, {
+          nl: it.nlNumero,
+          processoSei: it.processoSei,
+          nfs: it.nfs,
+          cnpj: targetDoc.digits || params.supplierCnpj || '',
+        });
+        if (nlMatch) {
+          if (nlMatch.ob) it.obNumero = nlMatch.ob;
+          if (nlMatch.pp) it.ppNumero = nlMatch.pp;
+        }
+      }
+      if (!it.obNumero && !it.ppNumero) continue;
+      const match = lookupObDetalheForDocument(obDetalheLookup, {
+        ob: it.obNumero,
+        pp: it.ppNumero,
+      });
+      if (!match) continue;
+
+      if (!it.processoSei && match.processoSei) {
+        it.processoSei = normalizeProcessoSei(match.processoSei) || match.processoSei;
+      }
+      if (it.nfs.length === 0 && match.nfs) {
+        it.nfs = parseNfList(match.nfs);
+      }
+      if (!it.notaEmpenho && match.ne) {
+        it.notaEmpenho = match.ne;
+      }
+      if (!it.fonteRecurso && match.fonteRecurso) {
+        it.fonteRecurso = match.fonteRecurso;
+      }
+      if (!it.nlNumero && match.nl) {
+        it.nlNumero = match.nl;
+        it.semNl = false;
+      }
+      if (!it.dataPagamento && match.dataSituacao) {
+        it.dataPagamento = match.dataSituacao;
+      }
+
+      if (match.contrato) it.contrato = match.contrato;
+      if (match.arp) it.arp = match.arp;
+      if (match.vigenciaAte) it.vigenciaAte = match.vigenciaAte;
+      if (match.descricao) it.descricaoOb = match.descricao;
+      if (match.recursosFederais) it.recursosFederais = match.recursosFederais;
+      if (match.situacaoOb) it.situacaoObSigla = match.situacaoOb;
+      if (match.situacaoObTexto) it.situacaoObTexto = match.situacaoObTexto;
+      if (match.dataLancamento) it.dataLancamentoOb = match.dataLancamento;
+      if (match.dataSituacao) it.dataSituacaoOb = match.dataSituacao;
+      if (match.motivoCancelamento) it.motivoCancelamentoOb = match.motivoCancelamento;
+      if (match.qtdPps > 0) it.qtdPpsOb = match.qtdPps;
+      if (match.unidadeGestora) it.unidadeGestoraOb = match.unidadeGestora;
+
+      if (!it.origens.includes('Detalhe OB SIGEF')) {
+        it.origens.push('Detalhe OB SIGEF');
+      }
+      if (match.obDetail) {
+        it.rawSources.push({
+          origem: 'Detalhe OB SIGEF',
+          fileName: match.obDetail.emissaoRelatorio
+            ? `SIGEF (${match.obDetail.emissaoRelatorio})`
+            : 'Detalhe OBs SIGEF',
+          stage: 'ob_detalhe_sigef',
+          rawData: {
+            OB: match.obDetail.ob,
+            'Data Referência': match.obDetail.dataReferencia,
+            'Data Lançamento': match.obDetail.dataLancamento,
+            Situação: `${match.obDetail.situacao} — ${match.obDetail.situacaoTexto}`,
+            'Data da Situação': match.obDetail.dataSituacao,
+            'Valor Total OB': match.obDetail.valorTotal,
+            'Recursos Federais': match.obDetail.recursosFederais,
+            'Processo SEI': match.obDetail.processoSei,
+            NFs: match.obDetail.nfs,
+            Contrato: match.obDetail.contrato,
+            ARP: match.obDetail.arp,
+            'Vigência até': match.obDetail.vigenciaAte,
+            Descrição: match.obDetail.descricao,
+            'Motivo do cancelamento': match.obDetail.motivoCancelamento,
+            'Unidade Gestora': match.obDetail.unidadeGestora,
+          },
+        });
+      }
+    }
+  }
+
   let valorTotal = 0;
   let comCeCount = 0;
   let semCeCount = 0;
@@ -2967,6 +3168,15 @@ export async function exportDossierToExcel(
     'Data aceite': it.dataAceite,
     'Data vencimento': it.dataVencimento,
     'Data pagamento': it.dataPagamento,
+    Contrato: it.contrato || '',
+    ARP: it.arp || '',
+    'Vigência até': it.vigenciaAte || '',
+    'Recursos Federais': it.recursosFederais || '',
+    'Situação OB (SIGEF)': it.situacaoObSigla
+      ? `${it.situacaoObSigla} — ${it.situacaoObTexto || ''}`.trim()
+      : '',
+    'Motivo cancelamento OB': it.motivoCancelamentoOb || '',
+    'Descrição / Objeto': it.descricaoOb || '',
     Origem: it.origens.join(' | '),
     'Identificado pelo nome': it.vinculoPorNome ? 'Sim' : 'Não',
   }));

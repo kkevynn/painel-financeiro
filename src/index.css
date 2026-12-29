@@ -1,31 +1,34 @@
 @import "tailwindcss";
 
 @theme {
-  --font-sans: Arial, Helvetica, sans-serif;
-  --font-heading: 'Trebuchet MS', 'Arial Narrow', Arial, sans-serif;
-  --font-mono: 'Consolas', 'Lucida Console', monospace;
+  --font-sans: 'Plus Jakarta Sans', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-heading: 'Plus Jakarta Sans', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 
 @layer base {
   html {
     scrollbar-gutter: stable;
     text-rendering: optimizeLegibility;
+    font-size: 16px;
   }
 
   html, body {
-    font-family: Arial, Helvetica, sans-serif;
+    font-family: var(--font-sans);
+    background-color: #f8fafc;
+    color: #0f172a;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     min-height: 100dvh;
   }
 
   h1, h2, h3 {
-    font-family: 'Trebuchet MS', 'Arial Narrow', Arial, sans-serif;
+    font-family: var(--font-heading);
     letter-spacing: -0.015em;
   }
 
   button, input, select, textarea, nav, menu, table {
-    font-family: Arial, Helvetica, sans-serif;
+    font-family: var(--font-sans);
   }
 
   @media print {
@@ -36,12 +39,11 @@
 
   /* Alinhamento tabular consistente para valores monetários, contadores e tabelas */
   table, .tabular-nums, [data-tabular="true"] {
-    font-family: Arial, Helvetica, sans-serif;
     font-variant-numeric: tabular-nums;
   }
 
   .font-mono {
-    font-family: 'Consolas', 'Lucida Console', monospace;
+    font-family: var(--font-mono);
     font-variant-numeric: tabular-nums;
   }
 }
@@ -74,4 +76,3 @@
     transform: translateX(260%);
   }
 }
-

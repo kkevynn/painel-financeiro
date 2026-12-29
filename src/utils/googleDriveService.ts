@@ -10,6 +10,8 @@
 // Production Client ID configured in Google Cloud Console
 import { loadXlsx } from './lazyLibs';
 import { isManualPpsXlsx } from './sourceDateUtils';
+import { isImportIgnored } from './ignoredImportsService';
+import { decodeDriveStateResponse } from './stateCompression';
 import {
   scheduleBackgroundInterval,
   scheduleBackgroundTimeout,
@@ -799,7 +801,8 @@ class GoogleDriveService {
       const mediaRes = await this.authorizedFetch(`https://www.googleapis.com/drive/v3/files/${targetFile.id}?alt=media`);
       if (!mediaRes.ok) return null;
 
-      return await mediaRes.json();
+      const rawBuf = await mediaRes.arrayBuffer();
+      return await decodeDriveStateResponse(rawBuf);
     } catch (err) {
       console.warn('[GoogleDriveService] loadStateFromDriveFolder falhou:', err);
       return null;
@@ -897,9 +900,9 @@ class GoogleDriveService {
         filesById.set(f.id, f);
       }
     }
-    const files: DriveFileMetadata[] = Array.from(filesById.values());
+    const rawFiles: DriveFileMetadata[] = Array.from(filesById.values());
 
-    if (files.length === 0) {
+    if (rawFiles.length === 0) {
       // Secondary fallback query: any spreadsheet in drive
       const fallbackUrl = new URL('https://www.googleapis.com/drive/v3/files');
       fallbackUrl.searchParams.set('q', "trashed = false and (mimeType = 'application/vnd.google-apps.spreadsheet' or mimeType = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' or mimeType = 'application/vnd.ms-excel')");
@@ -910,10 +913,19 @@ class GoogleDriveService {
       const fallbackRes = await this.authorizedFetch(fallbackUrl.toString());
       if (fallbackRes.ok) {
         const fallbackData = await fallbackRes.json();
-        if (fallbackData.files && fallbackData.files.length > 0) {
-          return [fallbackData.files[0]];
+        const eligibleFallback = (fallbackData.files || []).filter(
+          (f: DriveFileMetadata) => !isImportIgnored(f.name)
+        );
+        if (eligibleFallback.length > 0) {
+          return [eligibleFallback[0]];
         }
       }
+      return [];
+    }
+
+    // Ignora definitivamente quaisquer planilhas que o usuário removeu no painel
+    const files: DriveFileMetadata[] = rawFiles.filter((f) => !isImportIgnored(f.name));
+    if (files.length === 0) {
       return [];
     }
 
@@ -1233,6 +1245,7 @@ class GoogleDriveService {
         const failedNames: string[] = [];
 
         for (const meta of relevantFiles) {
+          if (isImportIgnored(meta.name)) continue;
           const prevModIso = this.fileModifiedMap[meta.id];
           const prevModMs = prevModIso ? new Date(prevModIso).getTime() : 0;
           const currentModMs = new Date(meta.modifiedTime).getTime();
@@ -1322,6 +1335,7 @@ class GoogleDriveService {
         const updatedNames: string[] = [];
 
         for (const meta of relevantFiles) {
+          if (isImportIgnored(meta.name)) continue;
           const prevModIso = this.fileModifiedMap[meta.id];
           const prevModMs = prevModIso ? new Date(prevModIso).getTime() : 0;
           const currentMod = new Date(meta.modifiedTime).getTime();

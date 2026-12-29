@@ -9,7 +9,7 @@ interface ToastAlertContainerProps {
 }
 
 export const ToastAlertContainer: React.FC<ToastAlertContainerProps> = ({ onSelectToast }) => {
-  const [toasts, setToasts] = useState<ToastAlert[]>([]);
+  const [toasts, setToasts] = useState<ToastAlert[]>(() => toastAlertService.getActiveToasts());
 
   useEffect(() => {
     const unsubscribe = toastAlertService.subscribe((list) => {

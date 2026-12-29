@@ -1,5 +1,19 @@
 import React, { useEffect } from 'react';
-import { ShieldCheck, X } from 'lucide-react';
+import {
+  CalendarCheck,
+  FileText,
+  Landmark,
+  LayoutDashboard,
+  Repeat,
+  Search,
+  Send,
+  ShieldCheck,
+  Tags,
+  TrendingUp,
+  Upload,
+  User,
+  X,
+} from 'lucide-react';
 import { UserRole } from '../utils/authService';
 
 interface SidebarProps {
@@ -8,6 +22,7 @@ interface SidebarProps {
   activeTab: string;
   setActiveTab: (tab: string) => void;
   userRole?: UserRole;
+  userName?: string;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -16,8 +31,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   activeTab,
   setActiveTab,
   userRole,
+  userName,
 }) => {
-  // Close on Escape key press
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && isOpen) {
@@ -29,98 +44,127 @@ export const Sidebar: React.FC<SidebarProps> = ({
   }, [isOpen, onClose]);
 
   const menuItems = [
-    { id: 'painel', label: 'Painel' },
-    { id: 'historico_metas', label: 'Histórico 6 Meses & Metas' },
-    { id: 'pagamentos_fonte', label: 'Pagamentos por Fonte' },
-    { id: 'publicacao', label: 'Publicação' },
-    { id: 'para_publicar', label: 'Para publicar' },
-    { id: 'fornecedores_mes', label: 'Fornecedores Atendidos' },
-    { id: 'recorrencia', label: 'Fornecedores Recorrentes' },
-    { id: 'categorias', label: 'Categorias' },
-    ...(userRole === 'viewer' ? [] : [{ id: 'importacoes', label: 'Importações' }]),
+    { id: 'painel', label: 'Painel Geral', Icon: LayoutDashboard },
+    { id: 'historico_metas', label: 'Histórico 6 Meses & Metas', Icon: TrendingUp },
+    { id: 'pagamentos_fonte', label: 'Pagamentos por Fonte', Icon: Landmark },
+    { id: 'consulta_obs', label: 'Consulta de OBs', Icon: Search },
+    { id: 'publicacao', label: 'Publicação', Icon: FileText },
+    { id: 'para_publicar', label: 'Para Publicar', Icon: Send },
+    { id: 'fornecedores_mes', label: 'Fornecedores do Mês', Icon: CalendarCheck },
+    { id: 'recorrencia', label: 'Recorrência', Icon: Repeat },
+    { id: 'categorias', label: 'Categorias & Classificação', Icon: Tags },
+    ...(userRole === 'viewer' ? [] : [{ id: 'importacoes', label: 'Importações', Icon: Upload }]),
   ];
+
+  const displayUser = userName || (userRole === 'admin' ? 'Administrador' : 'Modo Consulta');
+  const displayRole = userRole === 'admin' ? 'Administrador' : 'Consulta';
 
   return (
     <>
       {/* Backdrop overlay */}
       <div
         onClick={onClose}
-        className={`fixed inset-0 bg-black/60 backdrop-blur-xs z-40 transition-opacity duration-300 ${
+        className={`fixed inset-0 bg-slate-900/35 backdrop-blur-[2px] z-40 transition-opacity duration-200 ${
           isOpen ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none'
         }`}
         aria-hidden="true"
       />
 
-      {/* Retractable Off-Canvas Sidebar Drawer */}
+      {/* Off-Canvas Sidebar Drawer */}
       <aside
-        className={`fixed top-0 left-0 bottom-0 w-72 max-w-[85vw] bg-[#061d15] text-emerald-100 flex flex-col justify-between h-screen overflow-y-auto border-r border-emerald-900/80 shadow-2xl z-50 transform transition-transform duration-300 ease-in-out ${
+        aria-label="Navegação principal"
+        className={`fixed top-0 left-0 bottom-0 w-72 max-w-[85vw] bg-white text-slate-800 flex flex-col justify-between h-screen overflow-y-auto border-r border-slate-200 shadow-xl z-50 transform transition-transform duration-200 ease-out ${
           isOpen ? 'translate-x-0' : '-translate-x-full'
         }`}
       >
         <div>
-          {/* Brand Header & Close Button */}
-          <div className="p-5 border-b border-emerald-900/80 flex items-center justify-between bg-[#04140e]">
-            <div className="flex items-center space-x-3">
-              <div className="w-9 h-9 rounded-xl bg-gradient-to-tr from-emerald-500 to-teal-400 p-0.5 shadow-lg shadow-emerald-500/20 flex items-center justify-center">
-                <div className="w-full h-full bg-[#061d15] rounded-[10px] flex items-center justify-center">
-                  <ShieldCheck className="w-5 h-5 text-emerald-400" />
-                </div>
+          {/* Brand Header */}
+          <div className="px-5 h-16 border-b border-slate-200 flex items-center justify-between">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-9 h-9 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-700 flex items-center justify-center shrink-0">
+                <ShieldCheck className="w-5 h-5" />
               </div>
-              <div>
-                <h1 className="text-sm font-extrabold text-white tracking-wide font-sans">
+              <div className="min-w-0">
+                <p className="text-sm font-semibold text-slate-900 truncate">
                   Painel Financeiro
-                </h1>
-                <span className="text-[11px] font-semibold text-emerald-400 block -mt-0.5">
+                </p>
+                <p className="text-xs text-emerald-700 font-medium truncate">
                   FES / SESAP
-                </span>
+                </p>
               </div>
             </div>
 
-            {/* Close Button */}
             <button
               type="button"
               onClick={onClose}
-              className="p-1.5 text-emerald-400/80 hover:text-white hover:bg-emerald-900/60 rounded-xl transition cursor-pointer active:scale-95"
-              title="Fechar Menu"
-              aria-label="Fechar Menu"
+              className="p-1.5 text-slate-500 hover:text-slate-800 hover:bg-slate-100 rounded-lg transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600/40"
+              title="Fechar menu"
+              aria-label="Fechar menu"
             >
               <X className="w-5 h-5" />
             </button>
           </div>
 
-          {/* Navigation Section (Clean Text Only - No Icons) */}
-          <div className="p-4 space-y-1.5">
-            <nav className="space-y-1.5">
-              {menuItems.map((item) => {
-                const isActive = activeTab === item.id;
-
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => {
-                      setActiveTab(item.id);
-                      onClose();
-                    }}
-                    className={`w-full text-left px-4 py-3 rounded-xl text-sm font-semibold transition-all duration-150 cursor-pointer active:scale-98 ${
-                      isActive
-                        ? 'bg-emerald-600 text-white shadow-md shadow-emerald-600/30 font-bold'
-                        : 'text-emerald-200/80 hover:text-white hover:bg-emerald-900/50'
+          {/* Navigation */}
+          <nav className="p-3 space-y-1">
+            {menuItems.map(({ id, label, Icon }) => {
+              const isActive = activeTab === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => {
+                    setActiveTab(id);
+                    onClose();
+                  }}
+                  aria-current={isActive ? 'page' : undefined}
+                  className={`relative w-full text-left px-3.5 py-2.5 rounded-lg text-sm flex items-center gap-3 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600/40 ${
+                    isActive
+                      ? 'bg-emerald-50 text-emerald-800 font-semibold'
+                      : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50 font-medium'
+                  }`}
+                >
+                  {isActive && (
+                    <span
+                      aria-hidden="true"
+                      className="absolute left-0 top-1.5 bottom-1.5 w-[3px] rounded-r bg-emerald-600"
+                    />
+                  )}
+                  <Icon
+                    className={`w-4 h-4 shrink-0 ${
+                      isActive ? 'text-emerald-700' : 'text-slate-400'
                     }`}
-                  >
-                    <span>{item.label}</span>
-                  </button>
-                );
-              })}
-            </nav>
-          </div>
+                  />
+                  <span className="truncate">{label}</span>
+                </button>
+              );
+            })}
+          </nav>
         </div>
 
-        {/* Footer Info */}
-        <div className="p-4 border-t border-emerald-900/80 bg-[#04140e]">
-          <div className="flex items-center justify-between text-[11px] text-emerald-400/90 font-medium">
-            <span>FES / SESAP</span>
-            <span>Governo do RN</span>
+        {/* Footer: usuário e versão */}
+        <div className="p-4 border-t border-slate-200 bg-slate-50/80 space-y-3">
+          {userRole && (
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div
+                className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
+                  userRole === 'admin'
+                    ? 'bg-emerald-100 text-emerald-700'
+                    : 'bg-sky-100 text-sky-700'
+                }`}
+              >
+                <User className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-slate-800 truncate">{displayUser}</p>
+                <p className="text-xs text-slate-500 truncate">{displayRole}</p>
+              </div>
+            </div>
+          )}
+
+          <div className="flex items-center justify-between text-xs text-slate-500 pt-2 border-t border-slate-200/80">
+            <span>FES / SESAP · RN</span>
+            <span className="tabular-nums">v2.4</span>
           </div>
         </div>
       </aside>

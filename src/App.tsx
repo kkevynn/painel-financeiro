@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback, startTransition, Suspense } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo, startTransition, Suspense } from 'react';
 import { FileSpreadsheet, ArrowRight } from 'lucide-react';
 import { FileData, DashboardMetrics, StageKey, ColumnMappingConfig, ConsolidatedSupplier } from './types';
 import { autoCategorizeSuppliersFromFiles } from './utils/categoryService';
@@ -17,48 +17,64 @@ import { Sidebar } from './components/Sidebar';
 import { Header } from './components/Header';
 import { KpiCards } from './components/KpiCards';
 import { DetailedConsolidationTable } from './components/DetailedConsolidationTable';
+import { NlAgingCollapsibleCard } from './components/NlAgingCollapsibleCard';
 import { ColumnMappingModal } from './components/ColumnMappingModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { ToastAlertContainer } from './components/ToastAlertContainer';
+import { EmptyState, PageSkeleton, UiButton } from './components/common/ui';
+import type { ExtratoObsFilterParam } from './components/ModalHistoricoNotificacoes';
+import { lazyWithRetry } from './utils/lazyWithRetry';
 
-const ImportacoesView = React.lazy(() =>
-  import('./components/views/ImportacoesView').then((m) => ({ default: m.ImportacoesView }))
+const ImportacoesView = lazyWithRetry(
+  () => import('./components/views/ImportacoesView').then((m) => ({ default: m.ImportacoesView })),
+  'ImportacoesView'
 );
-const CategoriasView = React.lazy(() =>
-  import('./components/views/CategoriasView').then((m) => ({ default: m.CategoriasView }))
+const CategoriasView = lazyWithRetry(
+  () => import('./components/views/CategoriasView').then((m) => ({ default: m.CategoriasView })),
+  'CategoriasView'
 );
-const RecorrenciaView = React.lazy(() =>
-  import('./components/views/RecorrenciaView').then((m) => ({ default: m.RecorrenciaView }))
+const RecorrenciaView = lazyWithRetry(
+  () => import('./components/views/RecorrenciaView').then((m) => ({ default: m.RecorrenciaView })),
+  'RecorrenciaView'
 );
-const FornecedoresMesView = React.lazy(() =>
-  import('./components/views/FornecedoresMesView').then((m) => ({ default: m.FornecedoresMesView }))
+const FornecedoresMesView = lazyWithRetry(
+  () => import('./components/views/FornecedoresMesView').then((m) => ({ default: m.FornecedoresMesView })),
+  'FornecedoresMesView'
 );
-const PagamentosPorFonteView = React.lazy(() =>
-  import('./components/views/PagamentosPorFonteView').then((m) => ({ default: m.PagamentosPorFonteView }))
+const PagamentosPorFonteView = lazyWithRetry(
+  () => import('./components/views/PagamentosPorFonteView').then((m) => ({ default: m.PagamentosPorFonteView })),
+  'PagamentosPorFonteView'
 );
-const PublicacaoView = React.lazy(() =>
-  import('./components/views/PublicacaoView').then((m) => ({ default: m.PublicacaoView }))
+const ConsultaObsView = lazyWithRetry(
+  () => import('./components/views/ConsultaObsView').then((m) => ({ default: m.ConsultaObsView })),
+  'ConsultaObsView'
 );
-const ParaPublicarView = React.lazy(() =>
-  import('./components/views/ParaPublicarView').then((m) => ({ default: m.ParaPublicarView }))
+import type { ConsultaObsInitialFilter } from './components/views/ConsultaObsView';
+const PublicacaoView = lazyWithRetry(
+  () => import('./components/views/PublicacaoView').then((m) => ({ default: m.PublicacaoView })),
+  'PublicacaoView'
 );
-const HistoricoMetasView = React.lazy(() =>
-  import('./components/views/HistoricoMetasView').then((m) => ({ default: m.HistoricoMetasView }))
+const ParaPublicarView = lazyWithRetry(
+  () => import('./components/views/ParaPublicarView').then((m) => ({ default: m.ParaPublicarView })),
+  'ParaPublicarView'
 );
-const ExtratoAuditoriaEmpresaModal = React.lazy(() =>
-  import('./components/ExtratoAuditoriaEmpresaModal').then((m) => ({ default: m.ExtratoAuditoriaEmpresaModal }))
+const HistoricoMetasView = lazyWithRetry(
+  () => import('./components/views/HistoricoMetasView').then((m) => ({ default: m.HistoricoMetasView })),
+  'HistoricoMetasView'
 );
-const ModalConciliacaoNlPp = React.lazy(() =>
-  import('./components/ModalConciliacaoNlPp').then((m) => ({ default: m.ModalConciliacaoNlPp }))
+const ExtratoAuditoriaEmpresaModal = lazyWithRetry(
+  () => import('./components/ExtratoAuditoriaEmpresaModal').then((m) => ({ default: m.ExtratoAuditoriaEmpresaModal })),
+  'ExtratoAuditoriaEmpresaModal'
 );
-const ModalVerificacaoNotificacao = React.lazy(() =>
-  import('./components/ModalVerificacaoNotificacao').then((m) => ({ default: m.ModalVerificacaoNotificacao }))
+const ModalVerificacaoNotificacao = lazyWithRetry(
+  () => import('./components/ModalVerificacaoNotificacao').then((m) => ({ default: m.ModalVerificacaoNotificacao })),
+  'ModalVerificacaoNotificacao'
 );
-const ModalHistoricoNotificacoes = React.lazy(() =>
-  import('./components/ModalHistoricoNotificacoes').then((m) => ({ default: m.ModalHistoricoNotificacoes }))
+const ModalHistoricoNotificacoes = lazyWithRetry(
+  () => import('./components/ModalHistoricoNotificacoes').then((m) => ({ default: m.ModalHistoricoNotificacoes })),
+  'ModalHistoricoNotificacoes'
 );
 import { toastAlertService } from './utils/toastAlertService';
-import { conciliacaoNlPpService } from './utils/conciliacaoNlPpService';
 import { ToastAlert } from './types';
 import {
   OrdemBancariaItem,
@@ -85,6 +101,12 @@ import {
 import { indexAppKnowledge } from './utils/appKnowledgeDirectory';
 import { paraPublicarService } from './utils/paraPublicarService';
 import {
+  filterOutIgnoredFiles,
+  ignoreImport,
+  IGNORED_IMPORTS_CHANGED_EVENT,
+  isImportIgnored,
+} from './utils/ignoredImportsService';
+import {
   authService,
   getCurrentSession,
   AuthSession,
@@ -98,6 +120,24 @@ import {
   scheduleBackgroundInterval,
   withActiveProcessingLock,
 } from './utils/backgroundScheduler';
+import {
+  computePendencias,
+  PENDENCIAS_STATE_CHANGED_EVENT,
+  summarizeHeaderAlertBadge,
+} from './utils/pendenciasService';
+import { subscribeToCategories } from './utils/categoryService';
+import {
+  buildAutoBestNameDictionary,
+  setRuntimeAutoBestNameDict,
+} from './utils/supplierAliasService';
+import { getMetasStore } from './utils/metasMensaisService';
+import {
+  clearObDetalheStore,
+  detectDetalheObSigefFile,
+  formatMonthKeyShort,
+  importObDetalheFile,
+  loadObDetalheStoreAsync,
+} from './utils/obDetalheSigefService';
 
 const initialMetrics: DashboardMetrics = {
   grandTotalValue: 0,
@@ -227,6 +267,18 @@ export function App() {
     });
   }, [session?.role]);
 
+  // Filtro de navegação para "Consulta de OBs" (passado via estado React sem alterar a URL)
+  const [consultaObsFilter, setConsultaObsFilter] = useState<ConsultaObsInitialFilter | null>(null);
+
+  const handleOpenConsultaObs = useCallback(
+    (filter: ConsultaObsInitialFilter) => {
+      setConsultaObsFilter(filter);
+      setAuditedSupplier(null);
+      handleTabChange('consulta_obs');
+    },
+    [handleTabChange]
+  );
+
   // Array of loaded files
   const [files, setFiles] = useState<FileData[]>([]);
 
@@ -349,38 +401,52 @@ export function App() {
     name: string;
     cnpj: string;
     initialSituacaoFiltro?: PagamentosPorFonteSituacaoFiltro;
+    initialObsFilter?: ExtratoObsFilterParam;
+    initialDocSearch?: string;
   } | null>(null);
-
-  // State for NL/PP Reconciliation & Retention Audit Modal
-  const [isModalConciliacaoOpen, setIsModalConciliacaoOpen] = useState(false);
-  const [pendingConciliacoesCount, setPendingConciliacoesCount] = useState(0);
 
   // State for Toast Notification Verification / Alteration Modal
   const [selectedToastForVerification, setSelectedToastForVerification] = useState<ToastAlert | null>(null);
   const [isModalNotificacoesOpen, setIsModalNotificacoesOpen] = useState(false);
-  const [alertsCount, setAlertsCount] = useState(0);
+  const [pendenciasRevision, setPendenciasRevision] = useState(0);
+
+  // Mantém o dicionário automático de melhores nomes por CNPJ sincronizado para todas as telas
+  useEffect(() => {
+    const dict = buildAutoBestNameDictionary({
+      files,
+      ordensBancariasList,
+      metasStore: getMetasStore(),
+    });
+    setRuntimeAutoBestNameDict(dict);
+  }, [files, ordensBancariasList]);
+
+  // Pendências determinísticas calculadas uma única vez (reaproveitadas no selo do cabeçalho e na Central de Alertas)
+  const computedPendencias = useMemo(() => {
+    void pendenciasRevision;
+    if (files.length === 0 && (!ordensBancariasList || ordensBancariasList.length === 0)) {
+      return [];
+    }
+    return computePendencias(files, ordensBancariasList, {
+      ordensBancariasFileName,
+    });
+  }, [files, ordensBancariasList, ordensBancariasFileName, pendenciasRevision]);
+
+  // Contador do cabeçalho mostra grupos de pendências abertas de gravidade alta/média (com tooltip detalhando itens por tipo)
+  const alertBadgeSummary = useMemo(
+    () => summarizeHeaderAlertBadge(computedPendencias),
+    [computedPendencias]
+  );
 
   useEffect(() => {
-    const updateAlerts = () => {
-      // Unread alerts count from alerts history
-      const history = toastAlertService.getAlertsHistory();
-      const unresolved = history.filter((a) => !a.resolvido).length;
-      setAlertsCount((prev) => (prev !== unresolved ? unresolved : prev));
+    const handlePendenciasChanged = () => {
+      setPendenciasRevision((r) => r + 1);
     };
-
-    updateAlerts();
-    const unsubAlerts = toastAlertService.subscribe(updateAlerts);
-
-    const updateConciliacao = () => {
-      const count = conciliacaoNlPpService.getPendingConciliacoesCount();
-      setPendingConciliacoesCount((prev) => (prev !== count ? count : prev));
-    };
-    updateConciliacao();
-    const unsubConciliacao = conciliacaoNlPpService.subscribe(updateConciliacao);
+    window.addEventListener(PENDENCIAS_STATE_CHANGED_EVENT, handlePendenciasChanged);
+    const unsubCategories = subscribeToCategories(handlePendenciasChanged);
 
     return () => {
-      unsubAlerts();
-      unsubConciliacao();
+      window.removeEventListener(PENDENCIAS_STATE_CHANGED_EVENT, handlePendenciasChanged);
+      unsubCategories();
     };
   }, []);
 
@@ -500,6 +566,12 @@ export function App() {
           console.warn('Falha ao ler loadOrdensBancariasAsync:', e);
         }
 
+        try {
+          await loadObDetalheStoreAsync();
+        } catch (e) {
+          console.warn('Falha ao ler loadObDetalheStoreAsync:', e);
+        }
+
         const storedHasValidFonte = Boolean(
           obStored?.items &&
             obStored.items.length > 0 &&
@@ -516,6 +588,7 @@ export function App() {
         const rawRealFiles = (stored?.files || []).filter(
           (f: any) => {
             if (!f || f.id === 'sample_file_1' || f.fileName?.includes('Relatorio_Credores_Valor_Total.xlsx')) return false;
+            if (isImportIgnored(f.fileName)) return false;
             // Purge extraneous auxiliary tabs from "Processamento de dados": only keep 'obedece' and 'nao_obedece'
             const lower = (f.fileName || '').toLowerCase();
             if (lower.includes('processamento') && lower.includes('dados')) {
@@ -640,16 +713,9 @@ export function App() {
           } catch (tErr) {
             console.warn('Erro ao atualizar baseline no boot:', tErr);
           }
-
-          try {
-            conciliacaoNlPpService.processarConciliacao(realFiles, obStored?.items || null);
-          } catch (concErr) {
-            console.warn('Erro ao processar conciliação NL/PP no boot:', concErr);
-          }
         } else if (obStored?.items && obStored.items.length > 0) {
           try {
             toastAlertService.forceUpdateBaseline([], obStored.items);
-            conciliacaoNlPpService.processarConciliacao([], obStored.items);
           } catch (_) {}
           try {
             const cachedRaw = localStorage.getItem('painel_fes_metrics_cache_v1');
@@ -783,7 +849,6 @@ export function App() {
       alertAnalysisTimeoutRef.current = null;
       const targetOBs = currentOBs !== undefined ? currentOBs : ordensBancariasListRef.current;
       toastAlertService.analyzeFileTransitions(currentFiles, targetOBs);
-      conciliacaoNlPpService.processarConciliacao(currentFiles, targetOBs);
     }, 250);
   };
 
@@ -834,7 +899,6 @@ export function App() {
       alertAnalysisTimeoutRef.current = null;
     }
     toastAlertService.analyzeFileTransitions(finalFiles, finalOBs);
-    conciliacaoNlPpService.processarConciliacao(finalFiles, finalOBs);
     saveAppState(finalFiles, now);
     if (syncToCloud && sessionRef.current?.role === 'admin') {
       try {
@@ -883,9 +947,79 @@ export function App() {
         setProcessingProgress(20);
         setProcessingMessage(`Lendo e processando "${file.name}"...`);
 
+        let handledAsObDetalhe = false;
+        let skippedIgnored = false;
         try {
           await backgroundDelay(30);
-          const parsedFiles = await parseWorkbookIntoFileDatas(file, stage);
+
+          if (isImportIgnored(file.name)) {
+            skippedIgnored = true;
+            if (!isBatchDriveSyncRef.current) {
+              toastAlertService.addToast({
+                tipo: 'info',
+                titulo: 'Importação ignorada',
+                mensagem: `"${file.name}" foi removida anteriormente e está na lista de ignoradas. Para usá-la novamente, remova-a da lista de importações ignoradas.`,
+              });
+            }
+            return;
+          }
+
+          // Auto-detecção das extrações mensais detalhadas de OBs/PPs do SIGEF (abas "OBs" e "PPs" ou CSV)
+          if (!stage || stage === 'ordem_bancaria') {
+            const isDetalheOb = await detectDetalheObSigefFile(file);
+            if (isDetalheOb) {
+              setProcessingProgress(55);
+              setProcessingMessage(`Importando detalhamento de OBs/PPs "${file.name}"...`);
+              const res = await importObDetalheFile(file);
+              handledAsObDetalhe = true;
+              const monthsTxt =
+                res.batch.months.length > 0
+                  ? ` (${res.batch.months.map(formatMonthKeyShort).join(', ')})`
+                  : '';
+              const ppTxt =
+                res.batch.ppCount > 0
+                  ? ` · ${res.batch.ppCount.toLocaleString('pt-BR')} PPs`
+                  : '';
+              toastAlertService.addToast({
+                tipo: 'sucesso',
+                titulo: 'Detalhamento de OBs/PPs Importado',
+                mensagem: `${res.addedObs.toLocaleString('pt-BR')} OBs novas, ${res.updatedObs.toLocaleString('pt-BR')} atualizadas e ${res.finalizadasMantidas.toLocaleString('pt-BR')} finalizadas mantidas${monthsTxt}${ppTxt}.`,
+              });
+              if (sessionRef.current?.role === 'admin' && !isBatchDriveSyncRef.current) {
+                cloudSyncService
+                  .pushToCloud(
+                    filesRef.current,
+                    ordensBancariasListRef.current,
+                    ordensBancariasFileNameRef.current
+                  )
+                  .catch((e) => console.warn('Auto-save na nuvem Detalhe OBs:', e));
+              }
+              return;
+            }
+          }
+
+          const rawParsedFiles = await parseWorkbookIntoFileDatas(file, stage);
+          const { kept: parsedFiles, ignored: skippedTabs } = filterOutIgnoredFiles(rawParsedFiles);
+          if (parsedFiles.length === 0) {
+            skippedIgnored = true;
+            if (!isBatchDriveSyncRef.current) {
+              toastAlertService.addToast({
+                tipo: 'info',
+                titulo: 'Importação ignorada',
+                mensagem: `Todas as abas de "${file.name}" estão marcadas como ignoradas.`,
+              });
+            }
+            return;
+          }
+          if (skippedTabs.length > 0 && !isBatchDriveSyncRef.current) {
+            toastAlertService.addToast({
+              tipo: 'info',
+              titulo: 'Abas removidas ignoradas',
+              mensagem: `${skippedTabs.length} ${
+                skippedTabs.length === 1 ? 'aba removida anteriormente foi ignorada' : 'abas removidas anteriormente foram ignoradas'
+              }.`,
+            });
+          }
           setProcessingProgress(60);
 
         hasUserChangesRef.current = true;
@@ -962,10 +1096,12 @@ export function App() {
       } finally {
         queuedUploadsCountRef.current = Math.max(0, queuedUploadsCountRef.current - 1);
         if (queuedUploadsCountRef.current === 0 && !isBatchDriveSyncRef.current) {
-          setProcessingMessage('Consolidando e publicando dados na nuvem...');
-          setProcessingProgress(85);
-          await backgroundDelay(30);
-          await finalizeDataConsolidation(true);
+          if (!handledAsObDetalhe && !skippedIgnored) {
+            setProcessingMessage('Consolidando e publicando dados na nuvem...');
+            setProcessingProgress(85);
+            await backgroundDelay(30);
+            await finalizeDataConsolidation(true);
+          }
           setProcessingProgress(100);
           scheduleBackgroundTimeout(() => {
             setIsProcessing(false);
@@ -1017,8 +1153,9 @@ export function App() {
       }
 
       invalidateObPpStatusCache();
-      if (reloadedFiles && reloadedFiles.length > 0) {
-        const hydratedReloaded = hydrateDetectedColumnsOnFiles(reloadedFiles);
+      const filteredReloaded = filterOutIgnoredFiles(reloadedFiles || []).kept;
+      if (filteredReloaded.length > 0) {
+        const hydratedReloaded = hydrateDetectedColumnsOnFiles(filteredReloaded);
         filesRef.current = hydratedReloaded;
         setFiles(hydratedReloaded);
 
@@ -1136,8 +1273,9 @@ export function App() {
       'finance_atendimento_mensal_changed',
       'finance_metas_mensais_changed',
       'sigecon_categories_changed',
-      'sigecon_category_sync_event',
       'finance_recurring_changed',
+      IGNORED_IMPORTS_CHANGED_EVENT,
+      PENDENCIAS_STATE_CHANGED_EVENT,
     ];
     prefEvents.forEach((ev) => window.addEventListener(ev, scheduleAdminPreferencesPush));
 
@@ -1310,6 +1448,10 @@ export function App() {
 
     hasUserChangesRef.current = true;
     const removed = filesRef.current.find((f) => f.id === fileId);
+    if (removed?.fileName) {
+      ignoreImport(removed.fileName, removed.stage);
+    }
+
     const updated = filesRef.current.filter((f) => f.id !== fileId);
     filesRef.current = updated;
     setFiles(updated);
@@ -1317,11 +1459,11 @@ export function App() {
     // Delete directly from Cloud Firestore to keep all devices in sync
     cloudSyncService.deleteFileFromCloud(fileId);
 
-    let targetOBs = ordensBancariasList;
+    let targetOBs = ordensBancariasListRef.current;
     if (
       removed &&
       (removed.stage === 'ordem_bancaria' ||
-        removed.fileName === ordensBancariasFileName ||
+        removed.fileName === ordensBancariasFileNameRef.current ||
         isObFileName(removed.fileName))
     ) {
       const remainingOb = updated.find((f) => f.stage === 'ordem_bancaria' || isObFileName(f.fileName));
@@ -1335,12 +1477,29 @@ export function App() {
       }
     }
 
+    if (removed?.fileName) {
+      toastAlertService.addToast({
+        tipo: 'info',
+        titulo: 'Importação removida e ignorada',
+        mensagem: `"${removed.fileName}" foi removida e será ignorada nas próximas sincronizações.`,
+      });
+    }
+
     invalidateObPpStatusCache();
     // Use non-blocking schedule for consolidation so UI never stutters or freezes (unthrottled in background)
     scheduleBackgroundTimeout(() => {
       const newMetrics = processUploadedFiles(updated, targetOBs);
       const enriched = applyEnrichment(newMetrics, targetOBs, updated);
       setMetrics(enriched);
+      if (updated.length === 0) {
+        try {
+          localStorage.removeItem('painel_fes_metrics_cache_v1');
+        } catch (_) {}
+      }
+      try {
+        indexAppKnowledge(updated, targetOBs);
+        toastAlertService.forceUpdateBaseline(updated, targetOBs);
+      } catch (_) {}
       saveAppState(updated, lastProcessedAt);
       if (sessionRef.current?.role === 'admin') {
         cloudSyncService.pushToCloud(updated, targetOBs, ordensBancariasFileNameRef.current, enriched).catch((e) => {
@@ -1377,7 +1536,6 @@ export function App() {
           });
         }
         toastAlertService.analyzeFileTransitions(currentFiles, currentOBs);
-        conciliacaoNlPpService.processarConciliacao(currentFiles, currentOBs);
       } catch (err: any) {
         toastAlertService.addToast({
           tipo: 'critico',
@@ -1419,9 +1577,8 @@ export function App() {
         // 1. Salva no armazenamento local primeiro (garantia imediata)
         await saveAppState(currentFiles, now);
 
-        // 2. Analisa transições de alertas e conciliação NL/PP
+        // 2. Analisa transições de alertas
         toastAlertService.analyzeFileTransitions(currentFiles, currentOBs);
-        conciliacaoNlPpService.processarConciliacao(currentFiles, currentOBs);
 
         // 3. Aguarda sincronização completa no Google Drive antes de notificar sucesso
         const ok = await cloudSyncService.pushToCloud(
@@ -1479,6 +1636,7 @@ export function App() {
         setMetrics(initialMetrics);
         setLastProcessedAt(null);
         await clearAppState();
+        await clearObDetalheStore();
         try {
           localStorage.removeItem('painel_fes_metrics_cache_v1');
         } catch (_) {}
@@ -1607,18 +1765,13 @@ export function App() {
   }
 
   return (
-    <div className="min-h-screen bg-[#f3f4f6] text-slate-800 font-sans flex flex-col overflow-x-clip antialiased">
-      
+    <div className="min-h-screen bg-slate-50 text-slate-900 font-sans flex flex-col overflow-x-clip antialiased">
       {/* Global Processing Animated Indicator */}
       {isProcessing && (
         <div className="fixed top-4 left-1/2 -translate-x-1/2 z-[99999] pointer-events-none animate-in fade-in slide-in-from-top-3 duration-200">
-          <div className="flex items-center gap-3 px-5 py-2.5 bg-slate-900/95 text-white rounded-2xl shadow-2xl border border-emerald-500/40 backdrop-blur-md text-xs font-bold">
-            <div className="w-4 h-4 border-2 border-emerald-400/30 border-t-emerald-400 rounded-full animate-spin shrink-0" />
-            <span className="text-slate-100">{processingMessage || 'Processando dados...'}</span>
-            <span className="flex h-2 w-2 relative">
-              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
-              <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
-            </span>
+          <div className="flex items-center gap-2.5 px-4 py-2 bg-white text-slate-800 rounded-xl shadow-lg border border-emerald-200 text-xs font-medium">
+            <div className="w-3.5 h-3.5 border-2 border-emerald-200 border-t-emerald-600 rounded-full animate-spin shrink-0" />
+            <span>{processingMessage || 'Processando dados...'}</span>
           </div>
         </div>
       )}
@@ -1630,6 +1783,7 @@ export function App() {
         activeTab={activeTab}
         setActiveTab={handleTabChange}
         userRole={session?.role}
+        userName={session?.displayName}
       />
 
       {/* 2. Main Content Area (100% Width) */}
@@ -1642,10 +1796,9 @@ export function App() {
           onExportStandaloneHtml={downloadStandaloneHtmlFile}
           onClearData={handleClearData}
           onSaveData={handleSaveData}
-          onOpenConciliacaoNlPp={() => setIsModalConciliacaoOpen(true)}
-          pendingConciliacoesCount={pendingConciliacoesCount}
           onOpenNotifications={() => setIsModalNotificacoesOpen(true)}
-          unreadAlertsCount={alertsCount}
+          unreadAlertsCount={alertBadgeSummary.highMediumGroupCount}
+          alertsTooltip={alertBadgeSummary.tooltipText}
           isProcessed={metrics.isProcessed}
           lastProcessedAt={lastProcessedAt}
           driveState={driveState}
@@ -1662,42 +1815,49 @@ export function App() {
           onLogout={handleLogout}
         />
 
-        {/* Dynamic Workspace (Expanded Layout to 98% Screen Width) */}
-        <main className="p-4 sm:p-6 md:p-8 space-y-8 w-full max-w-[98%] mx-auto flex-1 cls-stable">
-          <ErrorBoundary fallbackTitle="Falha ao carregar o módulo selecionado">
-            <div className="space-y-8 cls-stable">
+        {/* Dynamic Workspace */}
+        <main className="p-4 sm:p-6 md:p-8 space-y-6 w-full max-w-[1600px] mx-auto flex-1 cls-stable">
+          <ErrorBoundary key={activeTab} fallbackTitle="Falha ao carregar o módulo selecionado">
+            <div className="space-y-6 cls-stable">
               {activeTab === 'painel' && (
-                <div className="space-y-8 animate-in fade-in-50 duration-150">
+                <div className="space-y-6 animate-in fade-in-50 duration-150">
                   {!metrics.isProcessed ? (
-                    <div className="bg-[#061d15] border border-emerald-900/80 text-white rounded-3xl p-8 md:p-12 shadow-xl text-center space-y-6 max-w-3xl mx-auto my-8">
-                      <div className="w-16 h-16 bg-emerald-600/20 text-emerald-400 rounded-2xl flex items-center justify-center mx-auto border border-emerald-500/30">
-                        <FileSpreadsheet className="w-8 h-8" />
-                      </div>
-                      <div className="space-y-2">
-                        <h2 className="text-2xl font-black tracking-tight text-white">
-                          Nenhuma Planilha Importada
-                        </h2>
-                      </div>
-                      <div className="flex flex-col sm:flex-row items-center justify-center gap-3 pt-2">
-                        {session?.role === 'admin' ? (
-                          <button
+                    <EmptyState
+                      className="max-w-2xl mx-auto my-8"
+                      icon={<FileSpreadsheet className="w-6 h-6 text-emerald-700" />}
+                      title="Nenhuma planilha importada"
+                      description="Importe a Base de PPs, as filas de liquidação (Obedece e Não obedece) e o relatório de Ordens Bancárias para visualizar o consolidado."
+                      action={
+                        session?.role === 'admin' ? (
+                          <UiButton
+                            variant="primary"
                             onClick={() => handleTabChange('importacoes')}
-                            className="w-full sm:w-auto px-6 py-3 bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-sm rounded-xl transition flex items-center justify-center gap-2 shadow-lg shadow-emerald-600/20 cursor-pointer active:scale-98"
                           >
-                            <span>Ir para Importação de Planilhas</span>
+                            <span>Ir para Importações</span>
                             <ArrowRight className="w-4 h-4" />
-                          </button>
+                          </UiButton>
                         ) : (
-                          <span className="text-xs text-emerald-300/80 font-medium">
-                            Aguardando publicação de dados pelo Administrador.
+                          <span className="text-xs text-slate-500">
+                            Aguardando publicação de dados pelo administrador.
                           </span>
-                        )}
-                      </div>
-                    </div>
+                        )
+                      }
+                    />
                   ) : (
                     <>
                       {/* KPI Cards */}
-                      <KpiCards metrics={metrics} files={files} />
+                      <KpiCards
+                        metrics={metrics}
+                        files={files}
+                        ordensBancariasList={ordensBancariasList}
+                        ordensBancariasFileName={ordensBancariasFileName}
+                      />
+
+                      {/* Idade das liquidações na fila (colapsável) */}
+                      <NlAgingCollapsibleCard
+                        files={files}
+                        onOpenCompanyAudit={(s) => setAuditedSupplier(s)}
+                      />
 
                       {/* Clean Main Creditors Table */}
                       <DetailedConsolidationTable
@@ -1711,13 +1871,7 @@ export function App() {
                 </div>
               )}
 
-              <Suspense
-                fallback={
-                  <div className="bg-white rounded-2xl border border-slate-200 p-10 text-center text-xs font-semibold text-slate-500">
-                    Carregando seção...
-                  </div>
-                }
-              >
+              <Suspense fallback={<PageSkeleton />}>
                 {activeTab === 'historico_metas' && (
                   <div className="space-y-8 animate-in fade-in-50 duration-150">
                     <HistoricoMetasView
@@ -1738,9 +1892,21 @@ export function App() {
                       ordensBancariasFileName={ordensBancariasFileName}
                       onUpdateOrdensBancariasList={handleUpdateOrdensBancariasList}
                       onOpenCompanyAudit={(s) => setAuditedSupplier(s)}
+                      onOpenConsultaObs={handleOpenConsultaObs}
                       onNavigateToImportacoes={() => handleTabChange('importacoes')}
                       onOpenColumnMapModal={(fileId) => setActiveMappingFileId(fileId)}
                       onFileUpload={handleFileUpload}
+                    />
+                  </div>
+                )}
+
+                {activeTab === 'consulta_obs' && (
+                  <div className="space-y-8 animate-in fade-in-50 duration-150">
+                    <ConsultaObsView
+                      isAdmin={session?.role === 'admin'}
+                      initialFilter={consultaObsFilter}
+                      onClearInitialFilter={() => setConsultaObsFilter(null)}
+                      onNavigateToImportacoes={() => handleTabChange('importacoes')}
                     />
                   </div>
                 )}
@@ -1782,7 +1948,11 @@ export function App() {
 
                 {activeTab === 'categorias' && (
                   <div className="space-y-8 animate-in fade-in-50 duration-150">
-                    <CategoriasView metrics={metrics} files={files} />
+                    <CategoriasView
+                      metrics={metrics}
+                      files={files}
+                      ordensBancariasList={ordensBancariasList}
+                    />
                   </div>
                 )}
 
@@ -1802,6 +1972,17 @@ export function App() {
                       ordensBancariasList={ordensBancariasList}
                       ordensBancariasFileName={ordensBancariasFileName}
                       onUpdateOrdensBancariasList={handleUpdateOrdensBancariasList}
+                      onObDetalheChanged={() => {
+                        if (sessionRef.current?.role === 'admin') {
+                          cloudSyncService
+                            .pushToCloud(
+                              filesRef.current,
+                              ordensBancariasListRef.current,
+                              ordensBancariasFileNameRef.current
+                            )
+                            .catch((e) => console.warn('Sync nuvem Detalhe OBs:', e));
+                        }
+                      }}
                     />
                   </div>
                 )}
@@ -1834,7 +2015,10 @@ export function App() {
           <ExtratoAuditoriaEmpresaModal
             supplier={auditedSupplier}
             initialSituacaoFiltro={auditedSupplier.initialSituacaoFiltro}
+            initialObsFilter={auditedSupplier.initialObsFilter}
+            initialDocSearch={auditedSupplier.initialDocSearch}
             onClose={() => setAuditedSupplier(null)}
+            onOpenConsultaObs={handleOpenConsultaObs}
             files={files}
             ordensBancariasList={ordensBancariasList}
           />
@@ -1865,20 +2049,18 @@ export function App() {
             isOpen={isModalNotificacoesOpen}
             onClose={() => setIsModalNotificacoesOpen(false)}
             onSelectToast={(t) => setSelectedToastForVerification(t)}
+            onOpenCompanyAudit={(supplier, initialObsFilter, initialDocSearch) => {
+              setIsModalNotificacoesOpen(false);
+              setAuditedSupplier({
+                ...supplier,
+                initialObsFilter,
+                initialDocSearch,
+              });
+            }}
             files={files}
             ordensBancariasList={ordensBancariasList}
-          />
-        </Suspense>
-      )}
-
-      {/* Conciliação NL/PP e Retenções Modal */}
-      {isModalConciliacaoOpen && (
-        <Suspense fallback={null}>
-          <ModalConciliacaoNlPp
-            isOpen={isModalConciliacaoOpen}
-            onClose={() => setIsModalConciliacaoOpen(false)}
-            files={files}
-            ordensBancariasList={ordensBancariasList}
+            ordensBancariasFileName={ordensBancariasFileName}
+            pendencias={computedPendencias}
           />
         </Suspense>
       )}

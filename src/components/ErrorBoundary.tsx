@@ -2,6 +2,7 @@ import React, { Component, ErrorInfo, ReactNode } from 'react';
 import { AlertTriangle, RefreshCw, Trash2 } from 'lucide-react';
 import { clearAppState } from '../utils/storageService';
 import { clearStoredOrdensBancarias } from '../utils/ordemBancariaParser';
+import { isDynamicImportError } from '../utils/lazyWithRetry';
 
 interface Props {
   children: ReactNode;
@@ -31,6 +32,10 @@ export class ErrorBoundary extends Component<Props, State> {
   }
 
   private handleReset = () => {
+    if (isDynamicImportError(this.state.error)) {
+      window.location.reload();
+      return;
+    }
     this.setState({ hasError: false, error: null, errorInfo: null });
   };
 
@@ -54,6 +59,7 @@ export class ErrorBoundary extends Component<Props, State> {
   public render() {
     if (this.state.hasError) {
       const isSubmodule = !!this.props.fallbackTitle;
+      const isChunkError = isDynamicImportError(this.state.error);
 
       if (isSubmodule) {
         return (
@@ -68,7 +74,9 @@ export class ErrorBoundary extends Component<Props, State> {
                     {this.props.fallbackTitle}
                   </h2>
                   <p className="text-[11px] text-slate-400">
-                    Ocorreu uma instabilidade neste módulo.
+                    {isChunkError
+                      ? 'Uma atualização ou oscilação impediu o carregamento deste módulo. Recarregue para sincronizar.'
+                      : 'Ocorreu uma instabilidade neste módulo.'}
                   </p>
                 </div>
               </div>

@@ -24,6 +24,7 @@ import {
   extractFileExtractionTimestamp,
   selectAuthoritativeBasePps,
 } from './sourceDateUtils';
+import { parseExcelSerialToUtcMs } from './documentNormalization';
 
 export type GrupoSituacaoPpVinculo = SituacaoSigefGrupo | 'sem_vinculo';
 
@@ -112,23 +113,41 @@ export function normalizePpLookupKey(raw: unknown): string {
 }
 
 /**
- * Converte data da OB (ISO YYYY-MM-DD ou BR DD/MM/YYYY) em timestamp UTC (meia-noite).
+ * Converte data (ISO YYYY-MM-DD, BR DD/MM/YYYY ou número serial do Excel) em timestamp UTC (meia-noite).
  */
-export function parseObDateToUtcMs(dateRef?: string, dataIso?: string): number | null {
-  if (dataIso && /^\d{4}-\d{2}-\d{2}/.test(dataIso.trim())) {
-    const [y, m, d] = dataIso.trim().slice(0, 10).split('-').map(Number);
-    if (y >= 2000 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
-      return Date.UTC(y, m - 1, d);
+export function parseObDateToUtcMs(
+  dateRef?: string | number | Date | null,
+  dataIso?: string | number | null
+): number | null {
+  if (dataIso !== undefined && dataIso !== null && dataIso !== '') {
+    const isoSerial = parseExcelSerialToUtcMs(dataIso);
+    if (isoSerial !== null) return isoSerial;
+    const isoStr = String(dataIso).trim();
+    if (/^\d{4}-\d{2}-\d{2}/.test(isoStr)) {
+      const [y, m, d] = isoStr.slice(0, 10).split('-').map(Number);
+      if (y >= 1950 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+        return Date.UTC(y, m - 1, d);
+      }
     }
   }
-  if (dateRef) {
+  if (dateRef !== undefined && dateRef !== null && dateRef !== '') {
+    if (dateRef instanceof Date && !isNaN(dateRef.getTime())) {
+      const y = dateRef.getUTCFullYear();
+      if (y >= 1950 && y <= 2120) {
+        return Date.UTC(y, dateRef.getUTCMonth(), dateRef.getUTCDate());
+      }
+    }
+    const serialUtcMs = parseExcelSerialToUtcMs(dateRef);
+    if (serialUtcMs !== null) {
+      return serialUtcMs;
+    }
     const s = String(dateRef).trim();
-    const br = s.match(/^(\d{2})\/(\d{2})\/(\d{4})/);
+    const br = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/);
     if (br) {
       const d = Number(br[1]);
       const m = Number(br[2]);
       const y = Number(br[3]);
-      if (y >= 2000 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      if (y >= 1950 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
         return Date.UTC(y, m - 1, d);
       }
     }
@@ -137,7 +156,7 @@ export function parseObDateToUtcMs(dateRef?: string, dataIso?: string): number |
       const y = Number(iso[1]);
       const m = Number(iso[2]);
       const d = Number(iso[3]);
-      if (y >= 2000 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      if (y >= 1950 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
         return Date.UTC(y, m - 1, d);
       }
     }
@@ -146,11 +165,11 @@ export function parseObDateToUtcMs(dateRef?: string, dataIso?: string): number |
 }
 
 /**
- * Calcula a idade em dias inteiros entre a data da OB e a data de referência (padrão = hoje).
+ * Calcula a idade em dias inteiros entre a data informada e a data de referência (padrão = hoje).
  */
 export function computeObAgeDays(
-  dateRef?: string,
-  dataIso?: string,
+  dateRef?: string | number | Date | null,
+  dataIso?: string | number | null,
   referenceDate: Date = new Date()
 ): number | null {
   const obMs = parseObDateToUtcMs(dateRef, dataIso);

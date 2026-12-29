@@ -435,12 +435,18 @@ export function selectAuthoritativeBasePps(files: FileData[]): AuthoritativeBase
 }
 
 export interface SourceFreshnessEntry {
-  stage: 'base_pps' | 'obedece' | 'nao_obedece';
+  stage: 'base_pps' | 'obedece' | 'nao_obedece' | 'ordem_bancaria';
   label: string;
   fileName: string;
   displayShort: string;
   timestampMs: number;
   isStale: boolean;
+}
+
+export interface SourcesFreshnessOptions {
+  ordensBancariasList?: Array<{ dataReferencia?: string; dataIso?: string }> | null;
+  ordensBancariasFileName?: string | null;
+  staleThresholdHours?: number;
 }
 
 export interface SourcesFreshnessSummary {
@@ -451,18 +457,69 @@ export interface SourcesFreshnessSummary {
   ignoredManualFileNames: string[];
 }
 
+function parseSimpleDateToLocalMs(raw?: string | null): {
+  timestampMs: number;
+  displayShort: string;
+} | null {
+  if (!raw) return null;
+  const s = String(raw).trim();
+  if (!s) return null;
+  const pad = (n: number) => String(n).padStart(2, '0');
+
+  const iso = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (iso) {
+    const y = Number(iso[1]);
+    const m = Number(iso[2]);
+    const d = Number(iso[3]);
+    if (y >= 2015 && y <= 2050 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      return {
+        timestampMs: new Date(y, m - 1, d, 23, 59, 59).getTime(),
+        displayShort: `${pad(d)}/${pad(m)}/${y}`,
+      };
+    }
+  }
+
+  const br = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](20\d{2})/);
+  if (br) {
+    const d = Number(br[1]);
+    const m = Number(br[2]);
+    const y = Number(br[3]);
+    if (y >= 2015 && y <= 2050 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      return {
+        timestampMs: new Date(y, m - 1, d, 23, 59, 59).getTime(),
+        displayShort: `${pad(d)}/${pad(m)}/${y}`,
+      };
+    }
+  }
+
+  const serial = parseExcelSerialDateTime(s);
+  if (serial) {
+    return {
+      timestampMs: serial.timestampMs,
+      displayShort: serial.displayShort,
+    };
+  }
+
+  return null;
+}
+
 /**
- * Monta o resumo compacto de atualização das 3 fontes principais para exibir
- * no topo do painel principal e no cabeçalho do extrato.
+ * Monta o resumo compacto de atualização das fontes principais (Base de PPs, Obedece, Não obedece e OBs)
+ * para exibir no topo do painel principal, no cabeçalho do extrato e nas pendências de frescor.
  */
 export function buildSourcesFreshnessSummary(
   files: FileData[],
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  options?: SourcesFreshnessOptions
 ): SourcesFreshnessSummary {
   const safeFiles = Array.isArray(files) ? files : [];
   const baseSel = selectAuthoritativeBasePps(safeFiles);
+  const thresholdMs =
+    typeof options?.staleThresholdHours === 'number' && options.staleThresholdHours > 0
+      ? options.staleThresholdHours * 60 * 60 * 1000
+      : STALE_THRESHOLD_MS;
 
-  const pickLatestByStage = (stage: 'obedece' | 'nao_obedece'): FileData | null => {
+  const pickLatestByStage = (stage: 'obedece' | 'nao_obedece' | 'ordem_bancaria'): FileData | null => {
     const list = safeFiles.filter(
       (f) => f && f.stage === stage && Array.isArray(f.rows) && f.rows.length > 0
     );
@@ -484,7 +541,7 @@ export function buildSourcesFreshnessSummary(
   for (const c of candidates) {
     if (!c.file) continue;
     const info = extractFileExtractionTimestamp(c.file);
-    const isStale = info.timestampMs > 0 && nowMs - info.timestampMs > STALE_THRESHOLD_MS;
+    const isStale = info.timestampMs > 0 && nowMs - info.timestampMs > thresholdMs;
     if (isStale) staleLabels.push(c.label);
     entries.push({
       stage: c.stage,
@@ -492,6 +549,82 @@ export function buildSourcesFreshnessSummary(
       fileName: c.file.fileName,
       displayShort: info.displayShort || 'sem data',
       timestampMs: info.timestampMs,
+      isStale,
+    });
+  }
+
+  // Fonte de Ordens Bancárias (OBs): usa data do nome do arquivo quando disponível ou a maior Data Referência
+  const obFile = pickLatestByStage('ordem_bancaria');
+  const obList = Array.isArray(options?.ordensBancariasList) ? options!.ordensBancariasList : [];
+  const obFileName = options?.ordensBancariasFileName || obFile?.fileName || '';
+  if (obFile || obList.length > 0) {
+    let resolvedTs = 0;
+    let resolvedDisplay = '';
+
+    const fnTs = parseSigefFileNameTimestamp(obFileName);
+    if (fnTs) {
+      resolvedTs = fnTs.timestampMs;
+      resolvedDisplay = fnTs.displayShort;
+    }
+
+    if (!resolvedTs && obFile) {
+      const obFileInfo = extractFileExtractionTimestamp(obFile);
+      if (obFileInfo.origin === 'filename' || obFileInfo.origin === 'header_cell') {
+        resolvedTs = obFileInfo.timestampMs;
+        resolvedDisplay = obFileInfo.displayShort;
+      }
+    }
+
+    if (!resolvedTs && obList.length > 0) {
+      let maxTs = 0;
+      let maxDisplay = '';
+      for (const item of obList) {
+        const parsed = parseSimpleDateToLocalMs(item?.dataIso || item?.dataReferencia);
+        if (parsed && parsed.timestampMs > maxTs) {
+          maxTs = parsed.timestampMs;
+          maxDisplay = parsed.displayShort;
+        }
+      }
+      if (maxTs > 0) {
+        resolvedTs = maxTs;
+        resolvedDisplay = maxDisplay;
+      }
+    }
+
+    if (!resolvedTs && obFile) {
+      // Fallback: maior data de referência nas linhas do arquivo de OB ou data de importação
+      let maxTs = 0;
+      let maxDisplay = '';
+      const dateCol =
+        obFile.detectedDataCol ||
+        obFile.headers?.find((h) => /data|refer/i.test(h));
+      if (dateCol) {
+        for (const r of obFile.rows) {
+          const parsed = parseSimpleDateToLocalMs(r[dateCol] != null ? String(r[dateCol]) : '');
+          if (parsed && parsed.timestampMs > maxTs) {
+            maxTs = parsed.timestampMs;
+            maxDisplay = parsed.displayShort;
+          }
+        }
+      }
+      if (maxTs > 0) {
+        resolvedTs = maxTs;
+        resolvedDisplay = maxDisplay;
+      } else {
+        const fallbackInfo = extractFileExtractionTimestamp(obFile);
+        resolvedTs = fallbackInfo.timestampMs;
+        resolvedDisplay = fallbackInfo.displayShort;
+      }
+    }
+
+    const isStale = resolvedTs > 0 && nowMs - resolvedTs > thresholdMs;
+    if (isStale) staleLabels.push('OBs');
+    entries.push({
+      stage: 'ordem_bancaria',
+      label: 'OBs',
+      fileName: obFileName || 'Relatório de Ordens Bancárias',
+      displayShort: resolvedDisplay || 'sem data',
+      timestampMs: resolvedTs,
       isStale,
     });
   }

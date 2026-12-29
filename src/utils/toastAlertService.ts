@@ -18,6 +18,11 @@ import { conciliacaoNlPpService } from './conciliacaoNlPpService';
 import { saveKVToDB, loadKVFromDB, deleteKVFromDB } from './storageService';
 import { classifySituacaoSigef, contaComoPago } from './situacoesSigef';
 import { selectAuthoritativeBasePps, isManualPpsXlsx } from './sourceDateUtils';
+import {
+  isNoiseSystemAlert,
+  migrateLegacyAlerts,
+  pruneEventsToRetentionWindow,
+} from './pendenciasService';
 
 const TOAST_STORAGE_KEY = 'painel_pp_status_history';
 const ALERTS_HISTORY_KEY = 'painel_all_alerts_history';
@@ -255,11 +260,14 @@ class ToastAlertManager {
   }
 
   private normalizeLoadedAlerts(parsed: any[]): ToastAlert[] {
+    const migrated = migrateLegacyAlerts(parsed);
     const seen = new Set<string>();
     const unique: ToastAlert[] = [];
 
-    for (const item of parsed) {
+    for (const item of migrated) {
       if (!item || typeof item !== 'object') continue;
+      if (isNoiseSystemAlert(item)) continue;
+
       // Filter out legacy "Virou OB" alerts from previous versions
       if (
         item.situacaoNova === 'Virou OB' ||
@@ -318,12 +326,13 @@ class ToastAlertManager {
             .replace(/\s*\(\s*R\$\s*0,[56]0?\s*\)/gi, '');
         }
 
-        // Alertas carregados de sessões passadas iniciam como já lidos (resolvido: true)
+        // Preserva resolvido, observacao e read exatamente como salvos (nunca força resolvido: true)
         unique.push({
           ...item,
           valor: itemVal,
           mensagem: itemMsg,
-          resolvido: true,
+          read: Boolean(item.read),
+          resolvido: Boolean(item.resolvido),
           dataHora: !isNaN(d.getTime()) ? d : new Date(),
         });
       }
@@ -426,18 +435,34 @@ class ToastAlertManager {
       id?: string;
       dataHora?: Date;
       resolvido?: boolean;
+      read?: boolean;
       showPopup?: boolean;
     }
   ) {
-    const uniqueKey = getAlertUniqueKey(toast);
-    const existingIndex = this.alertsHistory.findIndex((t) => getAlertUniqueKey(t) === uniqueKey);
-
     const fullToast: ToastAlert = {
       ...toast,
       id: toast.id || `toast_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`,
       dataHora: toast.dataHora || new Date(),
-      resolvido: toast.resolvido || false,
+      read: toast.read ?? false,
+      resolvido: toast.resolvido ?? false,
     };
+
+    // Mensagens transitórias de sistema (ex.: "Sincronização Concluída") podem exibir popup,
+    // mas não poluem o histórico persistente de eventos.
+    if (isNoiseSystemAlert(fullToast)) {
+      const showPopup = toast.showPopup ?? true;
+      if (showPopup) {
+        this.activeToasts = [fullToast, ...this.activeToasts.slice(0, ACTIVE_TOASTS_MAX - 1)];
+        setTimeout(() => {
+          this.dismissToast(fullToast.id);
+        }, 5000);
+        this.notify();
+      }
+      return;
+    }
+
+    const uniqueKey = getAlertUniqueKey(toast);
+    const existingIndex = this.alertsHistory.findIndex((t) => getAlertUniqueKey(t) === uniqueKey);
 
     if (existingIndex !== -1) {
       const existing = this.alertsHistory[existingIndex];
@@ -493,6 +518,7 @@ class ToastAlertManager {
     const newItems: ToastAlert[] = [];
 
     for (const toast of toasts) {
+      if (isNoiseSystemAlert(toast)) continue;
       const uniqueKey = getAlertUniqueKey(toast);
       if (!existingKeys.has(uniqueKey)) {
         existingKeys.add(uniqueKey);
@@ -500,6 +526,7 @@ class ToastAlertManager {
           ...toast,
           id: toast.id || `toast_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`,
           dataHora: toast.dataHora || new Date(),
+          read: toast.read ?? false,
           resolvido: toast.resolvido || false,
         };
         newItems.push(fullToast);
@@ -535,7 +562,11 @@ class ToastAlertManager {
     this.alertsHistory = [];
     this.activeToasts = [];
     void deleteKVFromDB(ALERTS_HISTORY_IDB_KEY);
-    this.saveAlertsHistory();
+    try {
+      localStorage.setItem(ALERTS_HISTORY_KEY, '[]');
+    } catch {
+      // ignore storage errors
+    }
     this.notify();
   }
 
@@ -552,14 +583,74 @@ class ToastAlertManager {
     return [...this.alertsHistory];
   }
 
+  /**
+   * Retorna somente os eventos dentro da janela de retenção (90 dias) para persistência no Drive.
+   */
+  public getEventsForDriveSync(nowMs: number = Date.now()): ToastAlert[] {
+    return pruneEventsToRetentionWindow(this.alertsHistory, undefined, nowMs);
+  }
+
+  /**
+   * Marca eventos como vistos (`read = true`) sem alterar o estado de resolução (`resolvido`).
+   */
   public markAllAsRead() {
     let changed = false;
     this.alertsHistory = this.alertsHistory.map((a) => {
-      if (!a.resolvido) {
+      if (!a.read) {
         changed = true;
-        return { ...a, resolvido: true };
+        return { ...a, read: true };
       }
       return a;
+    });
+    if (changed) {
+      this.saveAlertsHistory();
+      this.notify();
+    }
+  }
+
+  public markAlertAsRead(id: string) {
+    let changed = false;
+    this.alertsHistory = this.alertsHistory.map((a) => {
+      if (a.id === id && !a.read) {
+        changed = true;
+        return { ...a, read: true };
+      }
+      return a;
+    });
+    if (changed) {
+      this.saveAlertsHistory();
+      this.notify();
+    }
+  }
+
+  public markAlertsAsRead(ids: string[]) {
+    if (!ids || ids.length === 0) return;
+    const set = new Set(ids);
+    let changed = false;
+    this.alertsHistory = this.alertsHistory.map((a) => {
+      if (set.has(a.id) && !a.read) {
+        changed = true;
+        return { ...a, read: true };
+      }
+      return a;
+    });
+    if (changed) {
+      this.saveAlertsHistory();
+      this.notify();
+    }
+  }
+
+  public markAlertResolved(id: string, resolvido: boolean, observacao?: string) {
+    let changed = false;
+    this.alertsHistory = this.alertsHistory.map((a) => {
+      if (a.id !== id) return a;
+      changed = true;
+      return {
+        ...a,
+        resolvido,
+        read: true,
+        ...(observacao !== undefined ? { observacao } : {}),
+      };
     });
     if (changed) {
       this.saveAlertsHistory();
@@ -571,24 +662,47 @@ class ToastAlertManager {
     if (!Array.isArray(alerts) || alerts.length === 0) return;
     const sanitizedAlerts = this.normalizeLoadedAlerts(alerts);
     if (sanitizedAlerts.length === 0) return;
-    const existingKeys = new Set(this.alertsHistory.map((t) => getAlertUniqueKey(t)));
+
+    const existingByKey = new Map<string, number>();
+    this.alertsHistory.forEach((t, idx) => existingByKey.set(getAlertUniqueKey(t), idx));
+
     const newItems: ToastAlert[] = [];
+    let updatedExisting = false;
 
     for (const a of sanitizedAlerts) {
       if (!a || typeof a !== 'object') continue;
-
       const key = getAlertUniqueKey(a);
-      if (!existingKeys.has(key)) {
-        existingKeys.add(key);
+      const existingIdx = existingByKey.get(key);
+      if (existingIdx !== undefined) {
+        const cur = this.alertsHistory[existingIdx];
+        const mergedResolvido = Boolean(cur.resolvido || a.resolvido);
+        const mergedRead = Boolean(cur.read || a.read);
+        const mergedObs = cur.observacao || a.observacao;
+        if (
+          mergedResolvido !== Boolean(cur.resolvido) ||
+          mergedRead !== Boolean(cur.read) ||
+          mergedObs !== cur.observacao
+        ) {
+          this.alertsHistory[existingIdx] = {
+            ...cur,
+            resolvido: mergedResolvido,
+            read: mergedRead,
+            ...(mergedObs ? { observacao: mergedObs } : {}),
+          };
+          updatedExisting = true;
+        }
+      } else {
+        existingByKey.set(key, -1);
         newItems.push({
           ...a,
-          resolvido: true, // Alertas vindos da nuvem/sessões anteriores iniciam como lidos
+          read: Boolean(a.read),
+          resolvido: Boolean(a.resolvido),
           dataHora: a.dataHora ? new Date(a.dataHora) : new Date(),
         });
       }
     }
 
-    if (newItems.length === 0) return;
+    if (newItems.length === 0 && !updatedExisting) return;
 
     this.alertsHistory = [...this.alertsHistory, ...newItems].sort(
       (a, b) => new Date(b.dataHora).getTime() - new Date(a.dataHora).getTime()
@@ -756,6 +870,48 @@ class ToastAlertManager {
       }
     } catch (e) {
       // safe catch
+    }
+  }
+
+  /**
+   * Exporta o baseline compacto para persistência no estado compartilhado do Drive,
+   * garantindo comparações idênticas entre aparelhos diferentes.
+   */
+  public exportBaselineSnapshot(): Record<string, { s: string; ob?: string; c: boolean; r: boolean }> | null {
+    const snap = this.loadBaselineSnapshot();
+    if (!snap || Object.keys(snap).length === 0) return null;
+    const compact: Record<string, { s: string; ob?: string; c: boolean; r: boolean }> = {};
+    for (const [k, v] of Object.entries(snap)) {
+      if (!v || typeof v !== 'object') continue;
+      compact[k] = {
+        s: v.situacao || v.s || '',
+        ...(v.ob ? { ob: v.ob } : {}),
+        c: Boolean(v.isConclusivo ?? v.c),
+        r: Boolean(v.isRejected ?? v.r),
+      };
+    }
+    return compact;
+  }
+
+  /**
+   * Restaura o baseline vindo do Drive para alinhar a referência de transições neste navegador.
+   */
+  public restoreBaselineSnapshot(raw: Record<string, any> | null | undefined) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
+    const entries = Object.entries(raw);
+    if (entries.length === 0) return;
+    const parsed: Record<string, { situacao: string; ob: string; isConclusivo: boolean; isRejected: boolean }> = {};
+    for (const [k, v] of entries) {
+      if (!v || typeof v !== 'object') continue;
+      parsed[k] = {
+        situacao: v.s || v.situacao || '',
+        ob: v.ob || '',
+        isConclusivo: v.c !== undefined ? Boolean(v.c) : Boolean(v.isConclusivo),
+        isRejected: v.r !== undefined ? Boolean(v.r) : Boolean(v.isRejected),
+      };
+    }
+    if (Object.keys(parsed).length > 0) {
+      this.saveBaselineSnapshot(parsed);
     }
   }
 

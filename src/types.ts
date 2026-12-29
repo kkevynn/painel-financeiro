@@ -214,6 +214,8 @@ export interface ConsolidatedSupplier {
   pagoAguardandoPpCount?: number;
   aPagarSemObValue?: number; // Situação AP (A pagar, sem OB)
   aPagarSemObCount?: number;
+  outrasObsEmTransitoValue?: number; // Grupo em_andamento exceto AO (OB, LD, LI, II, EI, EN, SD, SI, OP, OS)
+  outrasObsEmTransitoCount?: number;
   problemaBancoValue?: number; // Situação RJ (OB rejeitada pelo banco)
   problemaBancoCount?: number;
   pagamentosDetalhePorFonte?: Record<string, number>; // Agrupamento { [fonteRecurso]: valorTotal }
@@ -235,6 +237,7 @@ export interface CategoryDefinition {
   keywords: string[];
   description?: string;
   isDefault?: boolean;
+  isInstitutional?: boolean;
 }
 
 export interface CategoryMetrics {
@@ -255,6 +258,9 @@ export interface DashboardDataObservations {
   ppncSemDataValue: number;
   aPagarSemObCount: number;
   aPagarSemObValue: number;
+  outrasObsEmTransitoCount?: number;
+  outrasObsEmTransitoValue?: number;
+  basePpsSemSituacao?: boolean;
   onlyInOlderBasePpsCount: number;
   onlyInOlderBasePpsValue: number;
   staleQueueNlCount: number;
@@ -269,6 +275,8 @@ export interface DashboardMetrics {
   grandTotalCount: number;
   totalBasePps?: number;
   totalPpProntas: number;
+  totalOutrasObsEmTransito?: number;
+  countOutrasObsEmTransito?: number;
   totalAPagarSemOb?: number;
   countAPagarSemOb?: number;
   totalProblemaBanco?: number;
@@ -534,6 +542,9 @@ export interface CompanyAuditSummary {
   ppncSemDataValue?: number;
   aPagarSemObValue?: number;
   aPagarSemObCount?: number;
+  outrasObsEmTransitoValue?: number;
+  outrasObsEmTransitoCount?: number;
+  basePpsSemSituacao?: boolean;
   problemaBancoValue?: number;
   problemaBancoCount?: number;
   encerradasCount?: number;

@@ -8,6 +8,25 @@ import {
   normalizeCpfCnpj,
   normalizeSupplierNameForMatching,
 } from './documentNormalization';
+import {
+  resolveOfficialSupplierDisplayName,
+} from './supplierAliasService';
+import {
+  findInstitutionalCategory,
+  hasActiveInstitutionalCategory,
+  INSTITUTIONAL_CATEGORY_DEFAULT,
+  INSTITUTIONAL_CATEGORY_ID,
+  isInstitutionalCategory,
+  matchSeededInstitutionalAgency,
+} from './institutionalTransfersService';
+
+export {
+  findInstitutionalCategory,
+  hasActiveInstitutionalCategory,
+  INSTITUTIONAL_CATEGORY_DEFAULT,
+  INSTITUTIONAL_CATEGORY_ID,
+  isInstitutionalCategory,
+};
 
 export const COLOR_OPTIONS = [
   { id: 'emerald', name: 'Verde Esmeralda', bg: 'bg-emerald-500' },
@@ -118,26 +137,38 @@ export const COLOR_MAP: Record<
 
 export const CATEGORY_SYNC_EVENT = 'sigecon_category_sync_event';
 
+let isDispatchingCategorySync = false;
+
 export function subscribeToCategories(callback: () => void): () => void {
   if (typeof window === 'undefined') return () => {};
-  const handler = () => {
+  const invoke = () => {
     cachedCategories = null;
     cachedOverrides = null;
     cachedAutoCategories = null;
     callback();
   };
-  window.addEventListener(CATEGORY_SYNC_EVENT, handler);
-  window.addEventListener('sigecon_categories_changed', handler);
+  const onSyncEvent = () => invoke();
+  const onLegacyEvent = () => {
+    if (isDispatchingCategorySync) return;
+    invoke();
+  };
+  window.addEventListener(CATEGORY_SYNC_EVENT, onSyncEvent);
+  window.addEventListener('sigecon_categories_changed', onLegacyEvent);
   return () => {
-    window.removeEventListener(CATEGORY_SYNC_EVENT, handler);
-    window.removeEventListener('sigecon_categories_changed', handler);
+    window.removeEventListener(CATEGORY_SYNC_EVENT, onSyncEvent);
+    window.removeEventListener('sigecon_categories_changed', onLegacyEvent);
   };
 }
 
 export function notifyCategoriesChanged() {
   if (typeof window !== 'undefined') {
-    window.dispatchEvent(new CustomEvent(CATEGORY_SYNC_EVENT));
-    window.dispatchEvent(new Event('sigecon_categories_changed'));
+    isDispatchingCategorySync = true;
+    try {
+      window.dispatchEvent(new CustomEvent(CATEGORY_SYNC_EVENT));
+      window.dispatchEvent(new Event('sigecon_categories_changed'));
+    } finally {
+      isDispatchingCategorySync = false;
+    }
   }
 }
 
@@ -214,6 +245,7 @@ export const DEFAULT_CATEGORIES: CategoryDefinition[] = [
     isDefault: true,
     keywords: [],
   },
+  INSTITUTIONAL_CATEGORY_DEFAULT,
   {
     id: 'cat_outros',
     name: 'Não Classificados',
@@ -226,8 +258,9 @@ export const DEFAULT_CATEGORIES: CategoryDefinition[] = [
 
 const CATEGORIES_STORAGE_KEY = 'sigecon_categories_config';
 const CATEGORIES_SCHEMA_KEY = 'sigecon_categories_schema_v';
-const CURRENT_CATEGORIES_SCHEMA_VERSION = '2';
+export const CURRENT_CATEGORIES_SCHEMA_VERSION = '3';
 const OVERRIDES_STORAGE_KEY = 'sigecon_supplier_category_overrides';
+export const OVERRIDES_META_STORAGE_KEY = 'sigecon_supplier_category_overrides_meta';
 const AUTO_CATEGORIES_STORAGE_KEY = 'sigecon_supplier_auto_categories';
 
 export interface AutoCategoryEntry {
@@ -244,7 +277,7 @@ export interface AutoCategorizeResult {
   byCategory: Record<string, number>;
 }
 
-export type CategoryResolutionOrigin = 'manual' | 'automatica' | 'padrao';
+export type CategoryResolutionOrigin = 'manual' | 'padrao_sistema' | 'automatica' | 'padrao';
 
 export function normalizeText(text: string): string {
   if (!text) return '';
@@ -294,6 +327,57 @@ function migrateStoredCategoriesToV2(storedList: CategoryDefinition[]): Category
   return migrated;
 }
 
+function migrateStoredCategoriesToV3(
+  storedList: CategoryDefinition[],
+  previousSchemaVersion: string | null
+): CategoryDefinition[] {
+  // Se vier de v1 ou sem versão, aplica primeiro o ajuste v2; se já estava em v2, preserva 100% as categorias salvas.
+  const baseList =
+    previousSchemaVersion === '2'
+      ? storedList.filter((c) => Boolean(c && c.id)).map((c) => ({ ...c }))
+      : migrateStoredCategoriesToV2(storedList);
+
+  const hasInst = baseList.some((c) => isInstitutionalCategory(c));
+  if (hasInst) {
+    return baseList.map((c) =>
+      c.id === INSTITUTIONAL_CATEGORY_ID ? { ...c, isInstitutional: true } : c
+    );
+  }
+
+  const next = [...baseList];
+  const outrosIdx = next.findIndex((c) => c.id === 'cat_outros');
+  if (outrosIdx >= 0) {
+    next.splice(outrosIdx, 0, { ...INSTITUTIONAL_CATEGORY_DEFAULT });
+  } else {
+    next.push({ ...INSTITUTIONAL_CATEGORY_DEFAULT });
+  }
+  return next;
+}
+
+/**
+ * Migra categorias vindas de um snapshot do Google Drive respeitando exclusões intencionais quando
+ * o snapshot remoto já está na versão de esquema atual (v3).
+ */
+export function migrateCategoriesFromCloudSnapshot(
+  storedList: CategoryDefinition[],
+  remoteSchemaVersion?: string | null
+): CategoryDefinition[] {
+  if (!Array.isArray(storedList) || storedList.length === 0) {
+    return DEFAULT_CATEGORIES;
+  }
+  if (remoteSchemaVersion === CURRENT_CATEGORIES_SCHEMA_VERSION) {
+    return storedList.map((c) =>
+      c && c.id === INSTITUTIONAL_CATEGORY_ID ? { ...c, isInstitutional: true } : c
+    );
+  }
+  return migrateStoredCategoriesToV3(storedList, remoteSchemaVersion || '2');
+}
+
+export function getCategoriesSchemaVersion(): string {
+  if (typeof localStorage === 'undefined') return CURRENT_CATEGORIES_SCHEMA_VERSION;
+  return localStorage.getItem(CATEGORIES_SCHEMA_KEY) || CURRENT_CATEGORIES_SCHEMA_VERSION;
+}
+
 export function getCategories(): CategoryDefinition[] {
   if (typeof localStorage === 'undefined') {
     return DEFAULT_CATEGORIES;
@@ -315,7 +399,7 @@ export function getCategories(): CategoryDefinition[] {
       const parsed = JSON.parse(stored);
       if (Array.isArray(parsed) && parsed.length > 0) {
         if (schemaVersion !== CURRENT_CATEGORIES_SCHEMA_VERSION) {
-          const migrated = migrateStoredCategoriesToV2(parsed);
+          const migrated = migrateStoredCategoriesToV3(parsed, schemaVersion);
           const str = JSON.stringify(migrated);
           localStorage.setItem(CATEGORIES_STORAGE_KEY, str);
           localStorage.setItem(CATEGORIES_SCHEMA_KEY, CURRENT_CATEGORIES_SCHEMA_VERSION);
@@ -323,9 +407,12 @@ export function getCategories(): CategoryDefinition[] {
           cachedCategories = migrated;
           return migrated;
         }
+        const normalized = parsed.map((c: CategoryDefinition) =>
+          c && c.id === INSTITUTIONAL_CATEGORY_ID ? { ...c, isInstitutional: true } : c
+        );
         lastCategoriesRaw = stored;
-        cachedCategories = parsed;
-        return parsed;
+        cachedCategories = normalized;
+        return normalized;
       }
     }
     localStorage.setItem(CATEGORIES_SCHEMA_KEY, CURRENT_CATEGORIES_SCHEMA_VERSION);
@@ -374,23 +461,175 @@ export function getSupplierOverrides(): Record<string, string> {
   return {};
 }
 
+let cachedOverridesMeta: Record<string, string> | null = null;
+let lastOverridesMetaRaw: string | null = null;
+
+export function getSupplierOverridesMeta(): Record<string, string> {
+  if (typeof localStorage === 'undefined') {
+    return cachedOverridesMeta || {};
+  }
+  try {
+    const stored = localStorage.getItem(OVERRIDES_META_STORAGE_KEY);
+    if (stored === lastOverridesMetaRaw && cachedOverridesMeta !== null) {
+      return cachedOverridesMeta;
+    }
+    lastOverridesMetaRaw = stored;
+    if (stored) {
+      const parsed = JSON.parse(stored);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        cachedOverridesMeta = parsed;
+        return parsed;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  cachedOverridesMeta = {};
+  return {};
+}
+
+function persistOverridesWithMeta(
+  updatedOverrides: Record<string, string>,
+  touchedKeys: string[],
+  removedKeys: string[] = []
+): void {
+  cachedOverrides = updatedOverrides;
+  const nowIso = new Date().toISOString();
+  const nextMeta = { ...getSupplierOverridesMeta() };
+  for (const k of touchedKeys) {
+    if (k) nextMeta[k] = nowIso;
+  }
+  for (const rk of removedKeys) {
+    if (rk) nextMeta[rk] = nowIso;
+  }
+  cachedOverridesMeta = nextMeta;
+
+  if (typeof localStorage !== 'undefined') {
+    try {
+      const str = JSON.stringify(updatedOverrides);
+      const metaStr = JSON.stringify(nextMeta);
+      lastOverridesRaw = str;
+      lastOverridesMetaRaw = metaStr;
+      localStorage.setItem(OVERRIDES_STORAGE_KEY, str);
+      localStorage.setItem(OVERRIDES_META_STORAGE_KEY, metaStr);
+      notifyCategoriesChanged();
+    } catch (err) {
+      console.error('Erro ao salvar overrides de fornecedores:', err);
+    }
+  }
+}
+
+/**
+ * Mescla classificações manuais vindas do Google Drive por favorecido (chave a chave, prevalece a mais recente).
+ */
+export function mergeCategoryOverridesFromCloud(
+  remoteOverridesInput: Record<string, string> | string | null | undefined,
+  remoteMetaInput?: Record<string, string> | string | null
+): { merged: Record<string, string>; mergedMeta: Record<string, string>; localHadNewer: boolean } {
+  const local = getSupplierOverrides();
+  const localMeta = getSupplierOverridesMeta();
+
+  let remote: Record<string, string> = {};
+  if (typeof remoteOverridesInput === 'string') {
+    try {
+      const p = JSON.parse(remoteOverridesInput);
+      if (p && typeof p === 'object' && !Array.isArray(p)) remote = p;
+    } catch {
+      remote = {};
+    }
+  } else if (remoteOverridesInput && typeof remoteOverridesInput === 'object' && !Array.isArray(remoteOverridesInput)) {
+    remote = remoteOverridesInput;
+  }
+
+  let remoteMeta: Record<string, string> = {};
+  if (typeof remoteMetaInput === 'string') {
+    try {
+      const p = JSON.parse(remoteMetaInput);
+      if (p && typeof p === 'object' && !Array.isArray(p)) remoteMeta = p;
+    } catch {
+      remoteMeta = {};
+    }
+  } else if (remoteMetaInput && typeof remoteMetaInput === 'object' && !Array.isArray(remoteMetaInput)) {
+    remoteMeta = remoteMetaInput;
+  }
+
+  const allKeys = new Set<string>([
+    ...Object.keys(remote),
+    ...Object.keys(local),
+    ...Object.keys(remoteMeta),
+    ...Object.keys(localMeta),
+  ]);
+
+  const merged: Record<string, string> = {};
+  const mergedMeta: Record<string, string> = {};
+  let localHadNewer = false;
+
+  for (const key of allKeys) {
+    const hasLocalVal = Object.prototype.hasOwnProperty.call(local, key);
+    const hasRemoteVal = Object.prototype.hasOwnProperty.call(remote, key);
+    const lTime = localMeta[key] ? new Date(localMeta[key]).getTime() || 0 : 0;
+    const rTime = remoteMeta[key] ? new Date(remoteMeta[key]).getTime() || 0 : 0;
+
+    if (hasLocalVal && hasRemoteVal) {
+      if (lTime > rTime) {
+        merged[key] = local[key];
+        if (localMeta[key]) mergedMeta[key] = localMeta[key];
+        localHadNewer = true;
+      } else {
+        merged[key] = remote[key];
+        if (remoteMeta[key]) mergedMeta[key] = remoteMeta[key];
+        else if (localMeta[key]) mergedMeta[key] = localMeta[key];
+      }
+    } else if (hasLocalVal && !hasRemoteVal) {
+      // Se o remoto tiver um timestamp de remoção mais novo que o local, respeita a remoção remota
+      if (rTime > lTime && rTime > 0) {
+        mergedMeta[key] = remoteMeta[key];
+      } else {
+        merged[key] = local[key];
+        if (localMeta[key]) mergedMeta[key] = localMeta[key];
+        localHadNewer = true;
+      }
+    } else if (!hasLocalVal && hasRemoteVal) {
+      // Se o local tiver um timestamp de remoção mais novo que o remoto, respeita a remoção local
+      if (lTime > rTime && lTime > 0) {
+        mergedMeta[key] = localMeta[key];
+        localHadNewer = true;
+      } else {
+        merged[key] = remote[key];
+        if (remoteMeta[key]) mergedMeta[key] = remoteMeta[key];
+      }
+    } else {
+      const latestIso = lTime >= rTime ? localMeta[key] : remoteMeta[key];
+      if (latestIso) mergedMeta[key] = latestIso;
+    }
+  }
+
+  cachedOverrides = merged;
+  cachedOverridesMeta = mergedMeta;
+  if (typeof localStorage !== 'undefined') {
+    try {
+      const str = JSON.stringify(merged);
+      const metaStr = JSON.stringify(mergedMeta);
+      lastOverridesRaw = str;
+      lastOverridesMetaRaw = metaStr;
+      localStorage.setItem(OVERRIDES_STORAGE_KEY, str);
+      localStorage.setItem(OVERRIDES_META_STORAGE_KEY, metaStr);
+      notifyCategoriesChanged();
+    } catch {
+      // ignore quota
+    }
+  }
+
+  return { merged, mergedMeta, localHadNewer };
+}
+
 export function saveSupplierOverride(
   cnpjOrName: string,
   categoryId: string
 ): Record<string, string> {
   const current = getSupplierOverrides();
   const updated = { ...current, [cnpjOrName]: categoryId };
-  cachedOverrides = updated;
-  if (typeof localStorage !== 'undefined') {
-    try {
-      const str = JSON.stringify(updated);
-      lastOverridesRaw = str;
-      localStorage.setItem(OVERRIDES_STORAGE_KEY, str);
-      notifyCategoriesChanged();
-    } catch (err) {
-      console.error('Erro ao salvar override de fornecedor:', err);
-    }
-  }
+  persistOverridesWithMeta(updated, [cnpjOrName]);
   return updated;
 }
 
@@ -400,44 +639,143 @@ export function saveMultipleSupplierOverrides(
 ): Record<string, string> {
   const current = getSupplierOverrides();
   const updated = { ...current };
+  const touched: string[] = [];
   supplierKeys.forEach((key) => {
     if (key) {
       updated[key] = categoryId;
+      touched.push(key);
     }
   });
-  cachedOverrides = updated;
-  if (typeof localStorage !== 'undefined') {
-    try {
-      const str = JSON.stringify(updated);
-      lastOverridesRaw = str;
-      localStorage.setItem(OVERRIDES_STORAGE_KEY, str);
-      notifyCategoriesChanged();
-    } catch (err) {
-      console.error('Erro ao salvar múltiplos overrides:', err);
+  persistOverridesWithMeta(updated, touched);
+  return updated;
+}
+
+export type OverrideScope = 'root8' | 'exact14';
+
+/**
+ * Salva classificação manual com escopo configurável:
+ * - 'root8' (padrão para CNPJ de 14 dígitos): herda para todas as filiais da mesma raiz de 8 dígitos,
+ *   exceto filiais que tenham exceção exata em 14 dígitos.
+ * - 'exact14': aplica somente ao CNPJ exato de 14 dígitos.
+ * - Códigos UG (6+5 dígitos) e CPF (11 dígitos) sempre usam correspondência exata.
+ */
+export function saveSupplierOverrideWithScope(
+  cnpj: string,
+  supplierName: string,
+  categoryId: string,
+  scope: OverrideScope = 'root8'
+): Record<string, string> {
+  const current = { ...getSupplierOverrides() };
+  const touched: string[] = [];
+  const removed: string[] = [];
+  const doc = normalizeCpfCnpj(
+    cnpj && cnpj !== 'N/I' && cnpj !== 'Sem CNPJ' && cnpj !== 'Sem documento' ? cnpj : ''
+  );
+
+  if (doc.type === 'cnpj' && doc.digits.length === 14) {
+    if (scope === 'root8' && doc.root8) {
+      const rootKey = `ROOT8:${doc.root8}`;
+      current[rootKey] = categoryId;
+      touched.push(rootKey);
+      // Remove eventual override exato antigo do mesmo CNPJ para que a raiz prevaleça de forma limpa
+      for (const oldKey of [`EXACT:${doc.digits}`, doc.digits, doc.formatted]) {
+        if (oldKey && Object.prototype.hasOwnProperty.call(current, oldKey)) {
+          delete current[oldKey];
+          removed.push(oldKey);
+        }
+      }
+    } else {
+      current[`EXACT:${doc.digits}`] = categoryId;
+      current[doc.digits] = categoryId;
+      touched.push(`EXACT:${doc.digits}`, doc.digits);
+    }
+  } else if (doc.type === 'ug' && doc.digits) {
+    current[`EXACT:${doc.digits}`] = categoryId;
+    current[doc.digits] = categoryId;
+    touched.push(`EXACT:${doc.digits}`, doc.digits);
+  } else if (doc.digits) {
+    current[doc.digits] = categoryId;
+    touched.push(doc.digits);
+  } else if (supplierName) {
+    current[supplierName] = categoryId;
+    touched.push(supplierName);
+  }
+
+  persistOverridesWithMeta(current, touched, removed);
+  return current;
+}
+
+/**
+ * Salva múltiplos overrides em uma única escrita/notificação (evita overhead em lotes grandes, ex.: todas as pessoas físicas).
+ */
+export function saveSupplierOverridesBatchWithScope(
+  items: Array<{ cnpj: string; supplierName: string; categoryId: string; scope?: OverrideScope }>
+): Record<string, string> {
+  const current = { ...getSupplierOverrides() };
+  const touched: string[] = [];
+  const removed: string[] = [];
+
+  for (const item of items) {
+    const scope = item.scope || 'root8';
+    const doc = normalizeCpfCnpj(
+      item.cnpj && item.cnpj !== 'N/I' && item.cnpj !== 'Sem CNPJ' && item.cnpj !== 'Sem documento'
+        ? item.cnpj
+        : ''
+    );
+
+    if (doc.type === 'cnpj' && doc.digits.length === 14) {
+      if (scope === 'root8' && doc.root8) {
+        const rootKey = `ROOT8:${doc.root8}`;
+        current[rootKey] = item.categoryId;
+        touched.push(rootKey);
+        for (const oldKey of [`EXACT:${doc.digits}`, doc.digits, doc.formatted]) {
+          if (oldKey && Object.prototype.hasOwnProperty.call(current, oldKey)) {
+            delete current[oldKey];
+            removed.push(oldKey);
+          }
+        }
+      } else {
+        current[`EXACT:${doc.digits}`] = item.categoryId;
+        current[doc.digits] = item.categoryId;
+        touched.push(`EXACT:${doc.digits}`, doc.digits);
+      }
+    } else if (doc.type === 'ug' && doc.digits) {
+      current[`EXACT:${doc.digits}`] = item.categoryId;
+      current[doc.digits] = item.categoryId;
+      touched.push(`EXACT:${doc.digits}`, doc.digits);
+    } else if (doc.digits) {
+      current[doc.digits] = item.categoryId;
+      touched.push(doc.digits);
+    } else if (item.supplierName) {
+      current[item.supplierName] = item.categoryId;
+      touched.push(item.supplierName);
     }
   }
-  return updated;
+
+  persistOverridesWithMeta(current, touched, removed);
+  return current;
 }
 
 export function removeSupplierOverride(cnpjOrName: string): Record<string, string> {
   const current = { ...getSupplierOverrides() };
-  delete current[cnpjOrName];
+  const removed: string[] = [];
+  const del = (k: string) => {
+    if (k && Object.prototype.hasOwnProperty.call(current, k)) {
+      delete current[k];
+      removed.push(k);
+    }
+  };
+  del(cnpjOrName);
   const doc = normalizeCpfCnpj(cnpjOrName);
   if (doc.digits) {
-    delete current[doc.digits];
-    if (doc.formatted) delete current[doc.formatted];
-  }
-  cachedOverrides = current;
-  if (typeof localStorage !== 'undefined') {
-    try {
-      const str = JSON.stringify(current);
-      lastOverridesRaw = str;
-      localStorage.setItem(OVERRIDES_STORAGE_KEY, str);
-      notifyCategoriesChanged();
-    } catch (err) {
-      console.error('Erro ao remover override de fornecedor:', err);
+    del(doc.digits);
+    del(`EXACT:${doc.digits}`);
+    if (doc.formatted) del(doc.formatted);
+    if (doc.type === 'cnpj' && doc.root8) {
+      del(`ROOT8:${doc.root8}`);
     }
   }
+  persistOverridesWithMeta(current, [], removed.length > 0 ? removed : [cnpjOrName]);
   return current;
 }
 
@@ -1913,7 +2251,7 @@ function extractDocAndNameFromEmpenhoRow(
   favCol?: string,
   cnpjCol?: string,
   favNeCol?: string
-): { digits: string; docType: 'cnpj' | 'cpf' | ''; formatted: string; root8: string; name: string } {
+): { digits: string; docType: 'cnpj' | 'cpf' | 'ug' | ''; formatted: string; root8: string; name: string } {
   const rawCnpj = cnpjCol && row[cnpjCol] ? String(row[cnpjCol]).trim() : '';
   const rawFav =
     (favCol && row[favCol] ? String(row[favCol]).trim() : '') ||
@@ -2211,16 +2549,35 @@ function lookupManualOverride(
   supplierName: string,
   cnpj: string,
   overrides: Record<string, string>
-): string | undefined {
+): { categoryId: string; inheritedFromRoot8: boolean } | undefined {
   if (!overrides) return undefined;
-  const validCnpj = cnpj && cnpj !== 'N/I' && cnpj !== 'Sem CNPJ' ? cnpj : '';
-  if (validCnpj && overrides[validCnpj]) return overrides[validCnpj];
-
+  const validCnpj =
+    cnpj && cnpj !== 'N/I' && cnpj !== 'Sem CNPJ' && cnpj !== 'Sem documento' ? cnpj : '';
   const doc = normalizeCpfCnpj(validCnpj);
-  if (doc.formatted && overrides[doc.formatted]) return overrides[doc.formatted];
-  if (doc.digits && overrides[doc.digits]) return overrides[doc.digits];
 
-  if (supplierName && overrides[supplierName]) return overrides[supplierName];
+  // 1. Exceção exata de 14 dígitos (sempre prevalece sobre raiz de 8 dígitos)
+  if (doc.digits && overrides[`EXACT:${doc.digits}`]) {
+    return { categoryId: overrides[`EXACT:${doc.digits}`], inheritedFromRoot8: false };
+  }
+  if (validCnpj && overrides[validCnpj]) {
+    return { categoryId: overrides[validCnpj], inheritedFromRoot8: false };
+  }
+  if (doc.formatted && overrides[doc.formatted]) {
+    return { categoryId: overrides[doc.formatted], inheritedFromRoot8: false };
+  }
+  if (doc.digits && overrides[doc.digits]) {
+    return { categoryId: overrides[doc.digits], inheritedFromRoot8: false };
+  }
+
+  // 2. Herança pela raiz de 8 dígitos do CNPJ (filiais da mesma empresa)
+  if (doc.type === 'cnpj' && doc.root8 && overrides[`ROOT8:${doc.root8}`]) {
+    return { categoryId: overrides[`ROOT8:${doc.root8}`], inheritedFromRoot8: true };
+  }
+
+  // 3. Fallback por nome (fornecedores sem documento)
+  if (supplierName && overrides[supplierName]) {
+    return { categoryId: overrides[supplierName], inheritedFromRoot8: false };
+  }
   return undefined;
 }
 
@@ -2230,7 +2587,9 @@ function lookupAutoCategoryEntry(
   autoMap: Record<string, AutoCategoryEntry>,
   naturezasDespesa?: string[]
 ): AutoCategoryEntry | null {
-  const doc = normalizeCpfCnpj(cnpj && cnpj !== 'N/I' && cnpj !== 'Sem CNPJ' ? cnpj : '');
+  const doc = normalizeCpfCnpj(
+    cnpj && cnpj !== 'N/I' && cnpj !== 'Sem CNPJ' && cnpj !== 'Sem documento' ? cnpj : ''
+  );
   const normName = normalizeSupplierNameForMatching(supplierName || '');
 
   if (autoMap) {
@@ -2267,6 +2626,8 @@ export function resolveSupplierCategoryWithOrigin(
 ): {
   category: CategoryDefinition;
   origin: CategoryResolutionOrigin;
+  autoSubOrigin?: 'nome' | 'empenho';
+  inheritedFromRoot8?: boolean;
   reason?: string;
 } {
   const fallbackOutros =
@@ -2274,43 +2635,139 @@ export function resolveSupplierCategoryWithOrigin(
     categories[categories.length - 1] ||
     DEFAULT_CATEGORIES[DEFAULT_CATEGORIES.length - 1];
 
-  // 1. Classificação manual explícita (sempre prevalece)
-  const overrideCatId = lookupManualOverride(supplierName, cnpj, overrides);
-  if (overrideCatId) {
-    const found = categories.find((c) => c.id === overrideCatId);
+  // Aplica nome oficial / dicionário automático antes da classificação
+  const resolvedName = resolveOfficialSupplierDisplayName(supplierName, cnpj).displayName;
+
+  // 1. Classificação manual explícita (sempre prevalece; suporta 14 dígitos exato, UG exata e raiz 8 dígitos para CNPJ)
+  const overrideHit =
+    lookupManualOverride(resolvedName, cnpj, overrides) ||
+    (resolvedName !== supplierName ? lookupManualOverride(supplierName, cnpj, overrides) : undefined);
+  if (overrideHit) {
+    const found = categories.find((c) => c.id === overrideHit.categoryId);
     if (found) {
-      return { category: found, origin: 'manual' };
+      return {
+        category: found,
+        origin: 'manual',
+        inheritedFromRoot8: overrideHit.inheritedFromRoot8,
+      };
     }
   }
 
-  // 2. Classificação automática prioritária pelo nome (razão social) do fornecedor
-  const byName = classifySupplierByName(supplierName);
+  // 2. Grupo especial padrão: Repasses e obrigações institucionais (UG ou um dos 5 órgãos públicos semeados)
+  // Só atua se a categoria institucional estiver ativa; nunca sobrescreve classificação manual existente.
+  const institutionalCat = findInstitutionalCategory(categories);
+  if (institutionalCat) {
+    const validDocRaw =
+      cnpj && cnpj !== 'N/I' && cnpj !== 'Sem CNPJ' && cnpj !== 'Sem documento' ? cnpj : '';
+    const parsedDoc = normalizeCpfCnpj(validDocRaw);
+    if (parsedDoc.type === 'ug') {
+      return {
+        category: institutionalCat,
+        origin: 'padrao_sistema',
+        reason: `Unidade Gestora (${parsedDoc.formatted}) — Repasse institucional`,
+      };
+    }
+    const seededAgency = matchSeededInstitutionalAgency(validDocRaw);
+    if (seededAgency) {
+      return {
+        category: institutionalCat,
+        origin: 'padrao_sistema',
+        reason: `Órgão público padrão (${seededAgency.docFormatted}) — Repasse institucional`,
+      };
+    }
+  }
+
+  // 3. Classificação automática prioritária pelo nome oficial / razão social do fornecedor
+  const byName = classifySupplierByName(resolvedName) || (resolvedName !== supplierName ? classifySupplierByName(supplierName) : null);
   if (byName) {
     const found = categories.find((c) => c.id === byName.categoryId);
     if (found) {
       return {
         category: found,
         origin: 'automatica',
+        autoSubOrigin: 'nome',
         reason: byName.reason,
       };
     }
   }
 
-  // 3. Apoio / complemento pela planilha "Imprimir Nota Empenho Célula" / Natureza da Despesa
+  // 4. Apoio / complemento pela planilha "Imprimir Nota Empenho Célula" / Natureza da Despesa
   const autoMap = getAutoSupplierCategories();
-  const autoEntry = lookupAutoCategoryEntry(supplierName, cnpj, autoMap, naturezasDespesa);
+  const autoEntry = lookupAutoCategoryEntry(resolvedName, cnpj, autoMap, naturezasDespesa);
   if (autoEntry) {
     const found = categories.find((c) => c.id === autoEntry.categoryId);
     if (found) {
       return {
         category: found,
         origin: 'automatica',
+        autoSubOrigin: 'empenho',
         reason: autoEntry.reason,
       };
     }
   }
 
   return { category: fallbackOutros, origin: 'padrao' };
+}
+
+export type InstitutionalCheckTarget =
+  | Pick<ConsolidatedSupplier, 'name' | 'cnpj' | 'naturezasDespesa'>
+  | {
+      name?: string;
+      supplierName?: string;
+      favorecidoName?: string;
+      fornecedor?: string;
+      cnpj?: string;
+      favorecidoCnpj?: string;
+      naturezasDespesa?: string[];
+    };
+
+/**
+ * Fonte única de verdade para verificar se um favorecido pertence a
+ * "Repasses e obrigações institucionais" (considerando categoria ativa, overrides manuais, UG e órgãos padrão).
+ * Se o administrador excluir a categoria institucional, retorna sempre false.
+ */
+export function isRepasseInstitucional(
+  target: InstitutionalCheckTarget | null | undefined,
+  categories?: CategoryDefinition[],
+  overrides?: Record<string, string>
+): boolean {
+  if (!target) return false;
+  const cats = categories || getCategories();
+  const institutionalCat = findInstitutionalCategory(cats);
+  if (!institutionalCat) return false;
+  const ovs = overrides ?? getSupplierOverrides();
+  const name =
+    ('name' in target && target.name) ||
+    ('supplierName' in target && target.supplierName) ||
+    ('favorecidoName' in target && target.favorecidoName) ||
+    ('fornecedor' in target && target.fornecedor) ||
+    '';
+  const cnpj =
+    ('cnpj' in target && target.cnpj) ||
+    ('favorecidoCnpj' in target && target.favorecidoCnpj) ||
+    '';
+
+  // 1. Classificação manual explícita (sempre prevalece)
+  const resolvedName = resolveOfficialSupplierDisplayName(name, cnpj).displayName;
+  const overrideHit =
+    lookupManualOverride(resolvedName, cnpj, ovs) ||
+    (resolvedName !== name ? lookupManualOverride(name, cnpj, ovs) : undefined);
+  if (overrideHit) {
+    const found = cats.find((c) => c.id === overrideHit.categoryId);
+    if (found) {
+      return isInstitutionalCategory(found);
+    }
+  }
+
+  // 2. Grupo especial padrão: Unidade Gestora (UG) ou órgão público semeado
+  const validDocRaw =
+    cnpj && cnpj !== 'N/I' && cnpj !== 'Sem CNPJ' && cnpj !== 'Sem documento' ? cnpj : '';
+  if (!validDocRaw) return false;
+  const parsedDoc = normalizeCpfCnpj(validDocRaw);
+  if (parsedDoc.type === 'ug') return true;
+  if (matchSeededInstitutionalAgency(validDocRaw)) return true;
+
+  return false;
 }
 
 export function categorizeSupplier(

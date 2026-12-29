@@ -1,5 +1,5 @@
 import React from 'react';
-import { ShieldCheck } from 'lucide-react';
+import { Loader2, ShieldCheck } from 'lucide-react';
 
 interface AppLoadingScreenProps {
   message?: string;
@@ -16,71 +16,49 @@ export const AppLoadingScreen: React.FC<AppLoadingScreenProps> = ({
 
   return (
     <div
-      className="min-h-screen w-full bg-[#04140e] text-white flex flex-col items-center justify-center p-6 relative overflow-hidden select-none"
+      className="min-h-screen w-full bg-slate-50 text-slate-900 flex flex-col items-center justify-center p-6 select-none"
       role="status"
       aria-live="polite"
       aria-label={message}
     >
-      {/* Subtle institutional ambient glow */}
-      <div
-        className="pointer-events-none absolute inset-0"
-        style={{
-          background:
-            'radial-gradient(circle at 50% 38%, rgba(16, 185, 129, 0.14) 0%, rgba(6, 29, 21, 0.55) 45%, rgba(4, 20, 14, 1) 80%)',
-        }}
-      />
-
-      {/* Main Institutional Loading Surface */}
-      <div className="relative z-10 w-full max-w-md bg-[#061d15]/95 border border-emerald-800/50 rounded-3xl px-8 py-10 shadow-2xl shadow-black/50 flex flex-col items-center text-center">
-        {/* Emblem with refined orbital spinner */}
-        <div className="relative w-20 h-20 flex items-center justify-center mb-6">
-          <div className="absolute inset-0 rounded-full border-2 border-emerald-500/15" />
-          <div className="absolute inset-0 rounded-full border-2 border-transparent border-t-emerald-400 border-r-emerald-500/60 animate-spin" />
-          <div className="w-14 h-14 rounded-2xl bg-emerald-500/10 border border-emerald-400/25 flex items-center justify-center shadow-inner">
-            <ShieldCheck className="w-7 h-7 text-emerald-400" strokeWidth={1.8} />
-          </div>
+      <div className="w-full max-w-md bg-white border border-slate-200 rounded-xl px-6 py-8 shadow-sm flex flex-col items-center text-center">
+        <div className="w-12 h-12 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-700 flex items-center justify-center mb-4">
+          <ShieldCheck className="w-6 h-6" />
         </div>
 
-        {/* Institutional identity */}
-        <p className="text-[11px] font-bold uppercase tracking-[0.22em] text-emerald-400/85 mb-1.5">
-          FES • SESAP / RN
-        </p>
-        <h1 className="text-2xl font-bold text-white tracking-tight">
+        <p className="text-xs font-medium text-emerald-700 mb-1">FES · SESAP / RN</p>
+        <h1 className="text-xl font-semibold text-slate-900 tracking-tight">
           Painel Financeiro
         </h1>
 
-        <div className="w-12 h-px bg-emerald-700/60 my-5" />
+        <div className="w-12 h-px bg-slate-200 my-4" />
 
-        {/* Dynamic loading message */}
-        <p className="text-sm font-bold text-emerald-50 leading-snug">
-          {message}
-        </p>
-        <p className="text-xs text-emerald-200/65 mt-2 leading-relaxed max-w-xs">
-          {subtitle}
-        </p>
+        <div className="flex items-center justify-center gap-2 text-sm font-semibold text-slate-800">
+          <Loader2 className="w-4 h-4 animate-spin text-emerald-600 shrink-0" />
+          <span>{message}</span>
+        </div>
+        <p className="text-xs text-slate-600 mt-1.5 leading-relaxed max-w-xs">{subtitle}</p>
 
-        {/* Progress track */}
-        <div className="w-full mt-7">
-          <div className="w-full h-1.5 bg-emerald-950 rounded-full overflow-hidden border border-emerald-800/40 relative">
+        <div className="w-full mt-6">
+          <div className="w-full h-1.5 bg-slate-100 rounded-full overflow-hidden relative">
             {hasDeterminateProgress ? (
               <div
-                className="h-full bg-gradient-to-r from-emerald-500 to-teal-300 rounded-full transition-all duration-300 ease-out"
+                className="h-full bg-emerald-600 rounded-full transition-all duration-300 ease-out"
                 style={{ width: `${Math.min(100, Math.max(4, progress))}%` }}
               />
             ) : (
-              <div className="h-full w-2/5 bg-gradient-to-r from-emerald-600 via-emerald-400 to-teal-300 rounded-full app-loading-bar" />
+              <div className="h-full w-2/5 bg-emerald-600 rounded-full app-loading-bar" />
             )}
           </div>
           {hasDeterminateProgress && (
-            <p className="mt-2 text-[11px] font-bold text-emerald-300/80 tabular-nums">
+            <p className="mt-2 text-xs font-medium text-slate-600 tabular-nums">
               {Math.round(progress)}%
             </p>
           )}
         </div>
       </div>
 
-      {/* Institutional footer note */}
-      <p className="relative z-10 mt-6 text-[11px] text-emerald-200/40 tracking-wide">
+      <p className="mt-5 text-xs text-slate-500">
         Fundo Estadual de Saúde do Rio Grande do Norte
       </p>
     </div>

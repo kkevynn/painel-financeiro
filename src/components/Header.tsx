@@ -1,20 +1,24 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
-  Menu,
-  Save,
-  FileDown,
-  Trash2,
+  Bell,
   Calendar,
   Check,
-  GitCompareArrows,
-  Bell,
+  ChevronDown,
+  Cloud,
+  CloudOff,
   Loader2,
-  RefreshCw,
   LogOut,
+  Menu,
+  RefreshCw,
+  Save,
+  Settings2,
+  Trash2,
+  User,
 } from 'lucide-react';
 import { GoogleDriveState } from '../utils/googleDriveService';
 import { CloudSyncState } from '../utils/cloudSyncService';
 import { UserRole } from '../utils/authService';
+import { Badge, StatusDot } from './common/ui';
 
 interface HeaderProps {
   activeTab: string;
@@ -22,10 +26,9 @@ interface HeaderProps {
   onExportStandaloneHtml: () => void;
   onClearData: () => void;
   onSaveData?: () => Promise<void> | void;
-  onOpenConciliacaoNlPp?: () => void;
-  pendingConciliacoesCount?: number;
   onOpenNotifications?: () => void;
   unreadAlertsCount?: number;
+  alertsTooltip?: string;
   isProcessed: boolean;
   lastProcessedAt?: Date | string | null;
 
@@ -50,55 +53,27 @@ interface HeaderProps {
   onLogout?: () => void;
 }
 
-const TAB_TITLES: Record<string, { title: string; subtitle: string }> = {
-  painel: {
-    title: 'Painel Geral',
-    subtitle: 'Relatórios de Liquidação e Ordens de Pagamento',
-  },
-  historico_metas: {
-    title: 'Histórico 6 Meses & Metas',
-    subtitle: 'Evolução de pagamentos nos últimos 6 meses e acompanhamento de metas mensais por grupo gerencial',
-  },
-  pagamentos_fonte: {
-    title: 'Pagamentos por Fonte de Recursos',
-    subtitle: 'Divisão, detalhamento e consolidação das Ordens Bancárias por Fonte e Credor',
-  },
-  publicacao: {
-    title: 'NLs para Publicação por Dia',
-    subtitle: 'Acompanhamento diário de publicação, emissão de PP/OB e pendências em Obedece',
-  },
-  para_publicar: {
-    title: 'Para Publicar',
-    subtitle: 'Liquidações selecionadas para publicação no Diário Oficial (DOE)',
-  },
-  fornecedores_mes: {
-    title: 'Controle Mensal de Fornecedores',
-    subtitle: 'Acompanhamento e registro mensal de fornecedores atendidos e pendentes',
-  },
-  recorrencia: {
-    title: 'Fornecedores Recorrentes',
-    subtitle: 'Identificação e Análise de Credores Recorrentes',
-  },
-  categorias: {
-    title: 'Grupos de Fornecedores',
-    subtitle: 'Classificação por Categoria e Métricas de Liquidação e PPs',
-  },
-  importacoes: {
-    title: 'Central de Importações',
-    subtitle: 'Carregamento e Mapeamento de Planilhas',
-  },
+const TAB_TITLES: Record<string, string> = {
+  painel: 'Painel Geral',
+  historico_metas: 'Histórico 6 Meses & Metas',
+  pagamentos_fonte: 'Pagamentos por Fonte',
+  consulta_obs: 'Consulta de OBs',
+  publicacao: 'Publicação',
+  para_publicar: 'Para Publicar',
+  fornecedores_mes: 'Fornecedores do Mês',
+  recorrencia: 'Fornecedores Recorrentes',
+  categorias: 'Categorias & Classificação',
+  importacoes: 'Importações',
 };
 
 export const Header: React.FC<HeaderProps> = ({
   activeTab,
   onToggleSidebar,
-  onExportStandaloneHtml,
   onClearData,
   onSaveData,
-  onOpenConciliacaoNlPp,
-  pendingConciliacoesCount,
   onOpenNotifications,
   unreadAlertsCount,
+  alertsTooltip,
   isProcessed,
   lastProcessedAt,
   driveState,
@@ -106,7 +81,6 @@ export const Header: React.FC<HeaderProps> = ({
   onDisconnectDrive,
   onSyncDriveNow,
   isDriveSyncing,
-  cloudSyncState,
   isProcessing,
   processingProgress,
   processingMessage,
@@ -117,26 +91,54 @@ export const Header: React.FC<HeaderProps> = ({
   const [isSaving, setIsSaving] = useState(false);
   const [savedNotification, setSavedNotification] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
+  const [dataMenuOpen, setDataMenuOpen] = useState(false);
+  const [userMenuOpen, setUserMenuOpen] = useState(false);
 
-  const activeInfo = TAB_TITLES[activeTab] || TAB_TITLES.painel;
+  const dataMenuRef = useRef<HTMLDivElement>(null);
+  const userMenuRef = useRef<HTMLDivElement>(null);
+
+  const isAdmin = userRole !== 'viewer';
+  const activeTitle = TAB_TITLES[activeTab] || TAB_TITLES.painel;
+
+  useEffect(() => {
+    const handleOutside = (e: MouseEvent) => {
+      if (dataMenuRef.current && !dataMenuRef.current.contains(e.target as Node)) {
+        setDataMenuOpen(false);
+        setConfirmClear(false);
+      }
+      if (userMenuRef.current && !userMenuRef.current.contains(e.target as Node)) {
+        setUserMenuOpen(false);
+      }
+    };
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setDataMenuOpen(false);
+        setUserMenuOpen(false);
+        setConfirmClear(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('keydown', handleKey);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('keydown', handleKey);
+    };
+  }, []);
 
   const formattedUpdateDate = React.useMemo(() => {
-    if (!lastProcessedAt) {
-      return 'Nenhuma atualização realizada';
-    }
+    if (!lastProcessedAt) return 'Sem atualização';
     const d = typeof lastProcessedAt === 'string' ? new Date(lastProcessedAt) : lastProcessedAt;
-    if (isNaN(d.getTime())) return 'Nenhuma atualização realizada';
-
-    return (
-      'Atualizado em: ' +
-      d.toLocaleDateString('pt-BR', {
-        day: '2-digit',
-        month: '2-digit',
-        year: 'numeric',
-      }) +
-      ' - ' +
-      d.toLocaleTimeString('pt-BR')
-    );
+    if (isNaN(d.getTime())) return 'Sem atualização';
+    const datePart = d.toLocaleDateString('pt-BR', {
+      day: '2-digit',
+      month: '2-digit',
+      year: '2-digit',
+    });
+    const timePart = d.toLocaleTimeString('pt-BR', {
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+    return `${datePart} ${timePart}`;
   }, [lastProcessedAt]);
 
   const handleSaveClick = async () => {
@@ -152,252 +154,360 @@ export const Header: React.FC<HeaderProps> = ({
     }
   };
 
+  const displayName = userName || (userRole === 'admin' ? 'Administrador' : 'Modo Consulta');
+  const roleLabel = userRole === 'admin' ? 'Administrador' : 'Consulta';
+
   return (
-    <header className="bg-white/95 backdrop-blur-md border-b border-slate-200/90 shadow-xs sticky top-0 z-30 px-4 sm:px-6 py-3.5 min-h-[68px] transition-colors cls-stable">
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-        
-        {/* Toggle Button & Title */}
-        <div className="flex items-center gap-3.5">
+    <header className="bg-white border-b border-slate-200 sticky top-0 z-30 px-4 sm:px-6 h-16 flex items-center cls-stable">
+      <div className="w-full flex items-center justify-between gap-3 min-w-0">
+        {/* Esquerda: menu lateral + título em linha única */}
+        <div className="flex items-center gap-3 min-w-0">
           {onToggleSidebar && (
             <button
               type="button"
               onClick={onToggleSidebar}
-              className="p-2 rounded-xl text-slate-700 bg-slate-100 hover:bg-emerald-50 hover:text-emerald-800 border border-slate-200 shadow-2xs transition-colors flex items-center justify-center cursor-pointer active:scale-95 shrink-0"
-              title="Abrir Menu de Navegação"
-              aria-label="Abrir Menu de Navegação"
+              className="p-2 rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-100 border border-slate-200 transition-colors cursor-pointer shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600/40"
+              title="Abrir menu de navegação"
+              aria-label="Abrir menu de navegação"
             >
               <Menu className="w-5 h-5" />
             </button>
           )}
 
-          <div>
-            <h1 className="text-xl font-bold text-slate-900 tracking-tight">
-              {activeInfo.title}
-            </h1>
-          </div>
+          <h1 className="text-base sm:text-lg font-semibold text-slate-900 tracking-tight truncate">
+            {activeTitle}
+          </h1>
         </div>
 
-        {/* Date/Time + Action Buttons */}
-        <div className="flex flex-wrap items-center gap-3">
-          
-          {/* Updated Date & Time Display OR Discreet Updating Indicator */}
+        {/* Direita: apenas o essencial em linha única até 1024px */}
+        <div className="flex items-center gap-2 lg:gap-3 shrink-0">
+          {/* Selo discreto de atualização */}
           {isProcessing ? (
-            <div className="bg-emerald-50 text-emerald-900 px-3.5 py-1.5 min-w-[235px] min-h-[34px] rounded-xl border border-emerald-300 text-xs font-bold flex items-center gap-2 shadow-2xs tabular-nums">
+            <div className="hidden lg:flex items-center gap-2 px-3 py-1.5 rounded-lg bg-emerald-50 border border-emerald-200 text-xs font-medium text-emerald-800 whitespace-nowrap tabular-nums">
               <RefreshCw className="w-3.5 h-3.5 animate-spin text-emerald-600 shrink-0" />
-              <span>{processingMessage || 'Atualizando informações...'} ({processingProgress || 100}%)</span>
+              <span className="max-w-[200px] truncate">
+                {processingMessage || 'Atualizando...'}
+              </span>
+              {typeof processingProgress === 'number' && (
+                <span>{processingProgress}%</span>
+              )}
             </div>
           ) : (
-            <div className="bg-emerald-50/80 text-emerald-900 px-3.5 py-1.5 min-w-[235px] min-h-[34px] rounded-xl border border-emerald-200 text-xs font-semibold flex items-center gap-2 tabular-nums">
-              <Calendar className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
-              <span className="font-mono">{formattedUpdateDate}</span>
+            <div
+              className="hidden lg:flex items-center gap-1.5 text-xs text-slate-500 whitespace-nowrap tabular-nums px-2 py-1"
+              title={`Atualizado em: ${formattedUpdateDate}`}
+            >
+              <Calendar className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+              <span>Atualizado em {formattedUpdateDate}</span>
             </div>
           )}
 
-          {/* Conciliação NL/PP Button - Admin Only */}
-          {userRole === 'admin' && onOpenConciliacaoNlPp && (
-            <button
-              type="button"
-              onClick={onOpenConciliacaoNlPp}
-              className={`px-3.5 py-2 rounded-xl text-xs font-bold transition flex items-center gap-1.5 border shadow-2xs cursor-pointer active:scale-95 ${
-                typeof pendingConciliacoesCount === 'number' && pendingConciliacoesCount > 0
-                  ? 'bg-amber-50 hover:bg-amber-100 text-amber-950 border-amber-300 ring-2 ring-amber-400/30'
-                  : 'bg-indigo-50 hover:bg-indigo-100 text-indigo-900 border-indigo-200'
-              }`}
-              title="Auditoria de Vínculos e Validação de Conversões (NL em PP / OB)"
-            >
-              <GitCompareArrows
-                className={`w-4 h-4 ${
-                  typeof pendingConciliacoesCount === 'number' && pendingConciliacoesCount > 0
-                    ? 'text-amber-600 animate-pulse'
-                    : 'text-indigo-600'
-                }`}
-              />
-              <span>Conciliação NL/PP</span>
-              {typeof pendingConciliacoesCount === 'number' && pendingConciliacoesCount > 0 && (
-                <span className="bg-amber-600 text-white text-[10px] font-black px-1.5 py-0.5 rounded-full leading-none tabular-nums">
-                  {pendingConciliacoesCount}
-                </span>
-              )}
-            </button>
-          )}
-
-          {/* Central de Notificações e Alertas */}
-          {onOpenNotifications && (
-            <button
-              type="button"
-              onClick={onOpenNotifications}
-              className="px-3.5 py-2 rounded-xl text-xs font-bold transition flex items-center gap-1.5 border shadow-2xs cursor-pointer bg-amber-50 hover:bg-amber-100 text-amber-900 border-amber-200 active:scale-95"
-              title="Central de Notificações e Alertas do Sistema"
-            >
-              <Bell className="w-4 h-4 text-amber-600" />
-              <span>Alertas</span>
-              {typeof unreadAlertsCount === 'number' && unreadAlertsCount > 0 && (
-                <span className="bg-amber-600 text-white text-[10px] font-black px-1.5 py-0.5 rounded-full leading-none">
-                  {unreadAlertsCount}
-                </span>
-              )}
-            </button>
-          )}
-
-          {/* User Role Badge & Logout Button */}
-          {userRole && (
-            <div className="flex items-center gap-2">
-              <span
-                className={`px-3 py-1.5 rounded-xl text-xs font-black border flex items-center gap-1.5 ${
-                  userRole === 'admin'
-                    ? 'bg-emerald-50 text-emerald-900 border-emerald-300'
-                    : 'bg-sky-50 text-sky-900 border-sky-300'
-                }`}
-                title={`Perfil ativo: ${userName || (userRole === 'admin' ? 'Administrador' : 'Modo Consulta')}`}
-              >
-                <span className={`w-2 h-2 rounded-full ${userRole === 'admin' ? 'bg-emerald-500' : 'bg-sky-500'}`} />
-                <span>{userRole === 'admin' ? 'Administrador' : 'Modo Consulta'}</span>
-              </span>
-
-              {onLogout && (
-                <button
-                  type="button"
-                  onClick={onLogout}
-                  className="px-3 py-1.5 bg-white hover:bg-rose-50 text-slate-600 hover:text-rose-700 border border-slate-300 hover:border-rose-300 rounded-xl text-xs font-bold transition flex items-center gap-1.5 cursor-pointer active:scale-95 shadow-2xs"
-                  title="Trocar de conta / Sair do sistema"
-                >
-                  <LogOut className="w-3.5 h-3.5 text-slate-500 hover:text-rose-600" />
-                  <span className="hidden sm:inline">Sair</span>
-                </button>
-              )}
-            </div>
-          )}
-
-          {/* Google Integration Controls (Drive + Cloud Sync Tablet & PC) - Admin Only */}
-          {driveState && userRole !== 'viewer' && (
-            <div className="flex items-center gap-2">
-              {!driveState.isConnected ? (
+          {/* Drive conectado (pequeno ponto verde com texto — somente admin em telas >= 1024px) */}
+          {isAdmin && driveState && (
+            <div className="hidden lg:flex items-center">
+              {driveState.isConnected ? (
+                <StatusDot
+                  tone="emerald"
+                  label="Drive conectado"
+                  title={`Conta Google conectada: ${driveState.userEmail || 'ativa'}`}
+                  className="px-2 py-1 text-slate-600"
+                />
+              ) : (
                 <button
                   type="button"
                   onClick={onConnectDrive}
                   disabled={driveState.status === 'connecting'}
-                  className="px-3.5 py-2 rounded-xl text-xs font-bold transition flex items-center gap-2 border shadow-2xs cursor-pointer active:scale-95 bg-white hover:bg-slate-50 text-slate-700 border-slate-300"
-                  title="Conectar Conta Google para sincronização automática entre Tablet, PC e relatórios do SIGEF"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition-colors cursor-pointer whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600/40"
+                  title="Conectar Conta Google para sincronização"
                 >
                   {driveState.status === 'connecting' ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-600" />
                   ) : (
-                    <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none">
-                      <path d="M7.71 3.5L1.15 15l3.43 6 6.55-11.5L7.71 3.5z" fill="#0066DA" />
-                      <path d="M16.29 3.5H7.71l6.56 11.5h8.58L16.29 3.5z" fill="#00AC47" />
-                      <path d="M14.27 15l-3.43 6h11.96l3.43-6H14.27z" fill="#EA4335" />
-                      <path d="M7.71 3.5l3.43 6-3.43 6-3.43-6 3.43-6z" fill="#00832D" />
-                      <path d="M14.27 15l-3.14-5.5-3.42 6h6.56z" fill="#2684FC" />
-                      <path d="M22.85 15h-8.58l3.44-6h5.14z" fill="#FFBA00" />
-                    </svg>
+                    <Cloud className="w-3.5 h-3.5 text-slate-500" />
                   )}
-                  <span>{driveState.status === 'connecting' ? 'Conectando...' : 'Conectar Conta Google'}</span>
+                  <span>{driveState.status === 'connecting' ? 'Conectando...' : 'Conectar Drive'}</span>
                 </button>
-              ) : (
-                <div className="flex items-center gap-1.5 bg-slate-50 border border-slate-200 p-1 rounded-xl">
-                  {/* Status Indicator */}
-                  <div
-                    className="flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-slate-700"
-                    title={`Conta Google Conectada (${driveState.userEmail || ''}). Sincronização em nuvem e Drive ativas entre Tablet e PC.`}
-                  >
-                    <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-                    <span className="font-semibold text-slate-800 max-w-[120px] sm:max-w-[160px] truncate">
-                      {driveState.userEmail || 'Conta Google'}
-                    </span>
+              )}
+            </div>
+          )}
+
+          {/* Pendências abertas e histórico de alertas */}
+          {onOpenNotifications && (
+            <button
+              type="button"
+              onClick={onOpenNotifications}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-200 transition-colors cursor-pointer whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600/40"
+              title={alertsTooltip || 'Central de pendências abertas e histórico de eventos'}
+              aria-label="Abrir central de pendências e alertas"
+            >
+              <Bell className="w-4 h-4 text-slate-600 shrink-0" />
+              <span className="hidden sm:inline">Alertas</span>
+              {typeof unreadAlertsCount === 'number' && unreadAlertsCount > 0 && (
+                <Badge tone="amber">{unreadAlertsCount}</Badge>
+              )}
+            </button>
+          )}
+
+          {/* Menu "Dados" (ações administrativas: Salvar, Conciliação, Drive, Limpar tudo) */}
+          {isAdmin && (
+            <div ref={dataMenuRef} className="relative">
+              <button
+                type="button"
+                onClick={() => {
+                  setDataMenuOpen((v) => !v);
+                  setUserMenuOpen(false);
+                }}
+                aria-haspopup="menu"
+                aria-expanded={dataMenuOpen}
+                aria-label="Menu de dados e ações administrativas"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-200 transition-colors cursor-pointer whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600/40"
+              >
+                {isSaving ? (
+                  <Loader2 className="w-4 h-4 animate-spin text-emerald-600 shrink-0" />
+                ) : savedNotification ? (
+                  <Check className="w-4 h-4 text-emerald-600 shrink-0" />
+                ) : (
+                  <Settings2 className="w-4 h-4 text-slate-600 shrink-0" />
+                )}
+                <span className="hidden sm:inline">
+                  {savedNotification ? 'Salvo' : 'Dados'}
+                </span>
+                <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+              </button>
+
+              {dataMenuOpen && (
+                <div
+                  role="menu"
+                  className="absolute right-0 mt-2 w-72 bg-white border border-slate-200 rounded-xl shadow-lg py-1.5 z-40 animate-in fade-in duration-100"
+                >
+                  {/* Info secundária em telas menores (< 1024px) */}
+                  <div className="lg:hidden px-3.5 py-2 border-b border-slate-100 space-y-1">
+                    <p className="text-xs text-slate-500 tabular-nums">
+                      Atualizado em {formattedUpdateDate}
+                    </p>
+                    {driveState?.isConnected && (
+                      <StatusDot tone="emerald" label="Drive conectado" />
+                    )}
                   </div>
 
-                  {/* Desconectar */}
-                  {onDisconnectDrive && (
+                  {/* Salvar */}
+                  {onSaveData && (
                     <button
                       type="button"
-                      onClick={onDisconnectDrive}
-                      className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition cursor-pointer"
-                      title="Desconectar Conta Google"
+                      role="menuitem"
+                      disabled={isSaving}
+                      onClick={async () => {
+                        await handleSaveClick();
+                        setDataMenuOpen(false);
+                      }}
+                      className="w-full px-3.5 py-2.5 text-left text-sm text-slate-700 hover:bg-slate-50 hover:text-slate-900 flex items-center gap-2.5 transition-colors cursor-pointer disabled:opacity-50"
                     >
-                      <LogOut className="w-3.5 h-3.5" />
+                      {isSaving ? (
+                        <Loader2 className="w-4 h-4 animate-spin text-emerald-600 shrink-0" />
+                      ) : (
+                        <Save className="w-4 h-4 text-emerald-700 shrink-0" />
+                      )}
+                      <div className="min-w-0">
+                        <span className="block font-medium">
+                          {isSaving ? 'Salvando...' : 'Salvar e sincronizar'}
+                        </span>
+                        <span className="block text-xs text-slate-500">
+                          Grava localmente e envia para a nuvem
+                        </span>
+                      </div>
                     </button>
+                  )}
+
+                  {/* Google Drive */}
+                  {driveState && (
+                    <>
+                      <div className="my-1 border-t border-slate-100" />
+                      {driveState.isConnected ? (
+                        <>
+                          <div className="px-3.5 py-1.5">
+                            <StatusDot
+                              tone="emerald"
+                              label={driveState.userEmail || 'Drive conectado'}
+                            />
+                          </div>
+                          {onSyncDriveNow && (
+                            <button
+                              type="button"
+                              role="menuitem"
+                              disabled={isDriveSyncing}
+                              onClick={() => {
+                                setDataMenuOpen(false);
+                                onSyncDriveNow();
+                              }}
+                              className="w-full px-3.5 py-2 text-left text-sm text-slate-700 hover:bg-slate-50 flex items-center gap-2.5 transition-colors cursor-pointer disabled:opacity-50"
+                            >
+                              <RefreshCw
+                                className={`w-4 h-4 text-slate-500 shrink-0 ${
+                                  isDriveSyncing ? 'animate-spin text-emerald-600' : ''
+                                }`}
+                              />
+                              <span className="font-medium">Sincronizar Drive agora</span>
+                            </button>
+                          )}
+                          {onDisconnectDrive && (
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() => {
+                                setDataMenuOpen(false);
+                                onDisconnectDrive();
+                              }}
+                              className="w-full px-3.5 py-2 text-left text-sm text-slate-700 hover:bg-slate-50 flex items-center gap-2.5 transition-colors cursor-pointer"
+                            >
+                              <CloudOff className="w-4 h-4 text-slate-500 shrink-0" />
+                              <span className="font-medium">Desconectar Drive</span>
+                            </button>
+                          )}
+                        </>
+                      ) : (
+                        onConnectDrive && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            disabled={driveState.status === 'connecting'}
+                            onClick={() => {
+                              setDataMenuOpen(false);
+                              onConnectDrive();
+                            }}
+                            className="w-full px-3.5 py-2 text-left text-sm text-slate-700 hover:bg-slate-50 flex items-center gap-2.5 transition-colors cursor-pointer"
+                          >
+                            <Cloud className="w-4 h-4 text-emerald-700 shrink-0" />
+                            <span className="font-medium">Conectar Conta Google</span>
+                          </button>
+                        )
+                      )}
+                    </>
+                  )}
+
+                  {/* Limpar tudo (confirmação em duas etapas preservada) */}
+                  {isProcessed && (
+                    <>
+                      <div className="my-1 border-t border-slate-100" />
+                      {confirmClear ? (
+                        <div className="px-3.5 py-2.5 bg-rose-50/80 space-y-2">
+                          <p className="text-xs font-semibold text-rose-900">
+                            Limpar todos os dados do painel?
+                          </p>
+                          <p className="text-xs text-rose-800">
+                            Esta ação remove todas as planilhas carregadas localmente e na nuvem.
+                          </p>
+                          <div className="flex items-center gap-2 pt-1">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setConfirmClear(false);
+                                setDataMenuOpen(false);
+                                onClearData();
+                              }}
+                              className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-medium cursor-pointer transition-colors"
+                            >
+                              Sim, limpar tudo
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmClear(false)}
+                              className="px-3 py-1.5 rounded-lg bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 text-xs font-medium cursor-pointer transition-colors"
+                            >
+                              Cancelar
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => setConfirmClear(true)}
+                          className="w-full px-3.5 py-2 text-left text-sm text-rose-700 hover:bg-rose-50 flex items-center gap-2.5 transition-colors cursor-pointer"
+                        >
+                          <Trash2 className="w-4 h-4 text-rose-600 shrink-0" />
+                          <span className="font-medium">Limpar tudo</span>
+                        </button>
+                      )}
+                    </>
                   )}
                 </div>
               )}
             </div>
           )}
 
-          {/* Salvar Button - Admin Only */}
-          {userRole !== 'viewer' && onSaveData && (
-            <button
-              onClick={handleSaveClick}
-              disabled={isSaving}
-              className={`px-3.5 py-2 rounded-xl text-xs font-bold transition flex items-center gap-1.5 border shadow-xs active:scale-95 ${
-                savedNotification
-                  ? 'bg-emerald-600 text-white border-emerald-600'
-                  : isSaving
-                  ? 'bg-slate-100 text-emerald-800 border-emerald-300 cursor-wait'
-                  : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50 hover:border-slate-400 cursor-pointer'
-              }`}
-            >
-              {isSaving ? (
-                <>
-                  <Loader2 className="w-4 h-4 animate-spin text-emerald-600" />
-                  <span>Salvando...</span>
-                </>
-              ) : savedNotification ? (
-                <>
-                  <Check className="w-4 h-4 text-white" />
-                  <span>Salvo!</span>
-                </>
-              ) : (
-                <>
-                  <Save className="w-4 h-4 text-slate-600" />
-                  <span>Salvar</span>
-                </>
-              )}
-            </button>
-          )}
-
-          {/* Clear Button - Admin Only */}
-          {isProcessed && userRole !== 'viewer' && (
-            confirmClear ? (
-              <div className="flex items-center gap-1.5 bg-rose-50 border border-rose-300 rounded-xl px-2.5 py-1.5 animate-in fade-in duration-100">
-                <span className="text-[11px] font-bold text-rose-800">Limpar tudo?</span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setConfirmClear(false);
-                    onClearData();
-                  }}
-                  className="px-2 py-0.5 bg-rose-600 hover:bg-rose-700 text-white rounded text-[10px] font-bold cursor-pointer"
-                >
-                  Sim
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setConfirmClear(false)}
-                  className="px-2 py-0.5 bg-slate-200 hover:bg-slate-300 text-slate-700 rounded text-[10px] font-bold cursor-pointer"
-                >
-                  Não
-                </button>
-              </div>
-            ) : (
+          {/* Menu do usuário */}
+          {userRole && (
+            <div ref={userMenuRef} className="relative">
               <button
                 type="button"
-                onClick={() => setConfirmClear(true)}
-                className="px-3 py-2 bg-white text-rose-700 hover:bg-rose-50 border border-rose-200 text-xs font-bold rounded-xl transition flex items-center gap-1.5 cursor-pointer"
-                title="Limpar dados carregados"
+                onClick={() => {
+                  setUserMenuOpen((v) => !v);
+                  setDataMenuOpen(false);
+                }}
+                aria-haspopup="menu"
+                aria-expanded={userMenuOpen}
+                aria-label="Menu do usuário"
+                className="inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs font-medium text-slate-700 bg-slate-50 hover:bg-slate-100 border border-slate-200 transition-colors cursor-pointer whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600/40"
               >
-                <Trash2 className="w-4 h-4" />
-                <span>Limpar</span>
+                <span
+                  className={`w-6 h-6 rounded-md flex items-center justify-center shrink-0 ${
+                    userRole === 'admin'
+                      ? 'bg-emerald-100 text-emerald-700'
+                      : 'bg-sky-100 text-sky-700'
+                  }`}
+                >
+                  <User className="w-3.5 h-3.5" />
+                </span>
+                <span className="hidden md:inline max-w-[120px] truncate font-medium text-slate-800">
+                  {roleLabel}
+                </span>
+                <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
               </button>
-            )
-          )}
 
+              {userMenuOpen && (
+                <div
+                  role="menu"
+                  className="absolute right-0 mt-2 w-60 bg-white border border-slate-200 rounded-xl shadow-lg py-1.5 z-40 animate-in fade-in duration-100"
+                >
+                  <div className="px-3.5 py-2.5 border-b border-slate-100 space-y-1">
+                    <p className="text-sm font-semibold text-slate-900 truncate">{displayName}</p>
+                    <StatusDot
+                      tone={userRole === 'admin' ? 'emerald' : 'sky'}
+                      label={userRole === 'admin' ? 'Perfil Administrador' : 'Perfil Consulta'}
+                    />
+                    {!isAdmin && (
+                      <p className="text-xs text-slate-500 pt-1 tabular-nums lg:hidden">
+                        Atualizado em {formattedUpdateDate}
+                      </p>
+                    )}
+                  </div>
+
+                  {onLogout && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setUserMenuOpen(false);
+                        onLogout();
+                      }}
+                      className="w-full px-3.5 py-2.5 text-left text-sm text-rose-700 hover:bg-rose-50 flex items-center gap-2.5 transition-colors cursor-pointer"
+                    >
+                      <LogOut className="w-4 h-4 text-rose-600 shrink-0" />
+                      <span className="font-medium">Sair do sistema</span>
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </div>
 
-      {/* Discreet Animated Progress Bar */}
+      {/* Barra de progresso discreta durante processamento */}
       {isProcessing && (
-        <div className="absolute bottom-0 left-0 right-0 h-1 bg-emerald-100 overflow-hidden">
+        <div className="absolute bottom-0 left-0 right-0 h-0.5 bg-emerald-100 overflow-hidden">
           <div
-            className="h-full bg-emerald-600 transition-all duration-300 ease-out shadow-xs shadow-emerald-500/50"
+            className="h-full bg-emerald-600 transition-all duration-300 ease-out"
             style={{ width: `${Math.min(100, Math.max(8, processingProgress || 100))}%` }}
           />
         </div>

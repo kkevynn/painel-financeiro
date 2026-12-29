@@ -52,25 +52,61 @@ const CORPORATE_SUFFIX_REGEX =
  * Formata chave interna "YYYY-MM" para o padrão de exibição "set./26".
  * Se monthKey estiver vazio e fallbackRaw for informado, retorna o texto limpo original.
  */
+const EXCEL_EPOCH_UTC_MS = Date.UTC(1899, 11, 30);
+const MS_PER_DAY = 86400 * 1000;
+const EXCEL_SERIAL_MIN = 20000;
+const EXCEL_SERIAL_MAX = 80000;
+
+/**
+ * Converte um número serial de data do Excel (número ou texto numérico, inteiro ou
+ * com decimais usando "." ou ",", no intervalo 20000..80000) para timestamp UTC (meia-noite),
+ * com base em 30/12/1899. Retorna null se o valor não for um serial válido.
+ */
+export function parseExcelSerialToUtcMs(raw: unknown): number | null {
+  if (raw === null || raw === undefined || raw === '') return null;
+  let serialNum = NaN;
+  if (typeof raw === 'number') {
+    serialNum = raw;
+  } else if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (/^\d{5}(?:[.,]\d+)?$/.test(trimmed)) {
+      serialNum = parseFloat(trimmed.replace(',', '.'));
+    }
+  }
+  if (!Number.isFinite(serialNum) || serialNum < EXCEL_SERIAL_MIN || serialNum > EXCEL_SERIAL_MAX) {
+    return null;
+  }
+  const wholeDays = Math.floor(serialNum + 1e-6);
+  const utcMs = EXCEL_EPOCH_UTC_MS + wholeDays * MS_PER_DAY;
+  const dt = new Date(utcMs);
+  return isNaN(dt.getTime()) ? null : utcMs;
+}
+
 export function formatCompetenciaLabel(
   monthKey?: string | null,
   fallbackRaw?: unknown
 ): string {
-  const key = String(monthKey || '').trim();
-  if (!key) {
+  const rawKey = String(monthKey || '').trim();
+  const resolvedKey =
+    rawKey && /^\d{4}-\d{2}$/.test(rawKey)
+      ? rawKey
+      : (rawKey ? normalizeCompetencia(rawKey) : '') ||
+        (fallbackRaw !== undefined && fallbackRaw !== null ? normalizeCompetencia(fallbackRaw) : '');
+
+  if (!resolvedKey) {
     if (fallbackRaw !== undefined && fallbackRaw !== null) {
       const fb = String(fallbackRaw).trim();
       if (fb && fb !== '-' && fb !== '--' && fb !== '0' && !/^n\/?i$/i.test(fb)) {
         return fb;
       }
     }
-    return '';
+    return rawKey;
   }
-  const m = key.match(/^(\d{4})-(\d{2})$/);
-  if (!m) return key;
+  const m = resolvedKey.match(/^(\d{4})-(\d{2})$/);
+  if (!m) return resolvedKey;
   const year = m[1];
   const monthIdx = parseInt(m[2], 10) - 1;
-  if (monthIdx < 0 || monthIdx > 11) return key;
+  if (monthIdx < 0 || monthIdx > 11) return resolvedKey;
   return `${PT_MONTH_ABBR[monthIdx]}./${year.slice(-2)}`;
 }
 
@@ -100,27 +136,19 @@ export function normalizeCompetencia(raw: unknown): string {
   // Date object
   if (raw instanceof Date && !isNaN(raw.getTime())) {
     const { year, month } = getSafeDateParts(raw);
-    if (year >= 2000 && year <= 2100) {
+    if (year >= 1950 && year <= 2120) {
       return `${year}-${String(month).padStart(2, '0')}`;
     }
     return '';
   }
 
-  // Excel serial date (numérico ou string de 5 dígitos)
-  const serialNum =
-    typeof raw === 'number'
-      ? raw
-      : typeof raw === 'string' && /^\d{5}(\.\d+)?$/.test(raw.trim())
-      ? parseFloat(raw.trim())
-      : NaN;
-  if (Number.isFinite(serialNum) && serialNum > 36526 && serialNum < 73050) {
-    const utcDays = Math.floor(serialNum - 25569 + 1e-6);
-    const dt = new Date(utcDays * 86400 * 1000);
-    if (!isNaN(dt.getTime())) {
-      const y = dt.getUTCFullYear();
-      const m = dt.getUTCMonth() + 1;
-      return `${y}-${String(m).padStart(2, '0')}`;
-    }
+  // Excel serial date (numérico ou texto numérico entre 20000 e 80000, inteiro ou decimal)
+  const serialUtcMs = parseExcelSerialToUtcMs(raw);
+  if (serialUtcMs !== null) {
+    const dt = new Date(serialUtcMs);
+    const y = dt.getUTCFullYear();
+    const m = dt.getUTCMonth() + 1;
+    return `${y}-${String(m).padStart(2, '0')}`;
   }
 
   const trimmed = String(raw).trim();
@@ -317,17 +345,30 @@ export function normalizeCnpj14(raw: unknown): string {
   return digits;
 }
 
+export const UG_CODE_REGEX = /\b(?:UG\s*)?(\d{6}-\d{5})\b/i;
+
+/**
+ * Extrai código de Unidade Gestora (UG) no formato de 6 dígitos + hífen + 5 dígitos (ex.: 220500-00001).
+ */
+export function normalizeUgCode(raw: unknown): string {
+  if (raw === null || raw === undefined) return '';
+  const str = String(raw).trim();
+  if (!str) return '';
+  const m = str.match(UG_CODE_REGEX);
+  return m ? m[1] : '';
+}
+
 export interface NormalizedCpfCnpj {
   digits: string;
-  type: 'cnpj' | 'cpf' | '';
+  type: 'cnpj' | 'cpf' | 'ug' | '';
   formatted: string;
-  /** Raiz de 8 dígitos preenchida SOMENTE para CNPJ (14 dígitos). Sempre vazia para CPF (11 dígitos). */
+  /** Raiz de 8 dígitos preenchida SOMENTE para CNPJ (14 dígitos). Sempre vazia para CPF e UG. */
   root8: string;
 }
 
 /**
- * Normaliza tanto CNPJ (14 dígitos, ou 12-13 dígitos sem zero à esquerda) quanto CPF (11 dígitos).
- * CPF nunca recebe raiz de 8 dígitos e deve sempre ser comparado por chave exata.
+ * Normaliza CNPJ (14 dígitos, ou 12-13 sem zero à esquerda), código de Unidade Gestora (UG: 6+5 dígitos)
+ * e CPF (11 dígitos). CPF e UG nunca recebem raiz de 8 dígitos e sempre usam correspondência exata.
  */
 export function normalizeCpfCnpj(raw: unknown): NormalizedCpfCnpj {
   const empty: NormalizedCpfCnpj = { digits: '', type: '', formatted: '', root8: '' };
@@ -335,6 +376,19 @@ export function normalizeCpfCnpj(raw: unknown): NormalizedCpfCnpj {
   const str = String(raw).trim();
   if (!str || str === '-' || str === '--' || /^n\/?i$/i.test(str)) {
     return empty;
+  }
+
+  // 0. Código de Unidade Gestora (UG) no formato 6 dígitos + hífen + 5 dígitos (ex.: 220500-00001)
+  // IMPORTANTE: deve ser verificado ANTES de allDigits.length === 11 para nunca ser confundido com CPF!
+  const ugMatch = str.match(UG_CODE_REGEX);
+  if (ugMatch) {
+    const ugCode = ugMatch[1];
+    return {
+      digits: ugCode,
+      type: 'ug',
+      formatted: `UG ${ugCode}`,
+      root8: '',
+    };
   }
 
   // 1. CNPJ formatado explícito
@@ -397,7 +451,7 @@ export function normalizeCpfCnpj(raw: unknown): NormalizedCpfCnpj {
 }
 
 /**
- * Formata CNPJ (XX.XXX.XXX/XXXX-XX) ou CPF (XXX.XXX.XXX-XX).
+ * Formata CNPJ (XX.XXX.XXX/XXXX-XX), CPF (XXX.XXX.XXX-XX) ou UG (UG XXXXXX-XXXXX).
  */
 export function formatCpfCnpj(raw: unknown): string {
   return normalizeCpfCnpj(raw).formatted;
@@ -421,7 +475,8 @@ export function normalizeSupplierNameForMatching(raw: unknown): string {
   let str = String(raw).trim();
   if (!str || str === '-' || /^n\/?i$/i.test(str)) return '';
 
-  // Remove CNPJ embutido no início/meio do texto
+  // Remove CNPJ ou código de Unidade Gestora (UG) embutido no início/meio do texto
+  str = str.replace(/\b(?:UG\s*)?\d{6}-\d{5}\b/gi, ' ');
   str = str.replace(/\b\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2}\b/g, ' ');
   str = str.replace(/\b\d{14}\b/g, ' ');
 
@@ -450,20 +505,12 @@ export function formatSpreadsheetDate(raw: unknown): string {
     return '';
   }
 
-  const serialNum =
-    typeof raw === 'number'
-      ? raw
-      : typeof raw === 'string' && /^\d{5}(\.\d+)?$/.test(raw.trim())
-      ? parseFloat(raw.trim())
-      : NaN;
-  if (Number.isFinite(serialNum) && serialNum > 30000 && serialNum < 70000) {
-    const utcDays = Math.floor(serialNum - 25569 + 1e-6);
-    const dt = new Date(utcDays * 86400 * 1000);
-    if (!isNaN(dt.getTime())) {
-      const dd = String(dt.getUTCDate()).padStart(2, '0');
-      const mm = String(dt.getUTCMonth() + 1).padStart(2, '0');
-      return `${dd}/${mm}/${dt.getUTCFullYear()}`;
-    }
+  const serialUtcMs = parseExcelSerialToUtcMs(raw);
+  if (serialUtcMs !== null) {
+    const dt = new Date(serialUtcMs);
+    const dd = String(dt.getUTCDate()).padStart(2, '0');
+    const mm = String(dt.getUTCMonth() + 1).padStart(2, '0');
+    return `${dd}/${mm}/${dt.getUTCFullYear()}`;
   }
 
   const str = String(raw).trim();

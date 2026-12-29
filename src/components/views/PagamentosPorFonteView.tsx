@@ -20,8 +20,22 @@ import {
   FileText,
   Filter,
   AlertTriangle,
+  Clock,
 } from 'lucide-react';
 import { loadXlsx, loadJsPdf } from '../../utils/lazyLibs';
+import {
+  ActionMenuItem,
+  Badge,
+  DATA_TABLE_CLASSES,
+  EmptyState,
+  InlineAlert,
+  KpiCard,
+  PageHeader,
+  SectionCard,
+  SemanticTone,
+  StatusDot,
+  UiButton,
+} from '../common/ui';
 import {
   OrdemBancariaItem,
   parseListarOrdemBancariaMatrixAsync,
@@ -38,8 +52,30 @@ import {
   PagamentosPorFonteSituacaoFiltro,
 } from '../../utils/obPpStatus';
 import { extractFileExtractionTimestamp } from '../../utils/sourceDateUtils';
+import { computePagamentosPainelReconciliation } from '../../utils/pendenciasService';
+import { PagamentosReconciliationModal } from '../PagamentosReconciliationModal';
 import { FileData } from '../../types';
 import { isAdmin } from '../../utils/authService';
+import {
+  getCategories,
+  getSupplierOverrides,
+  hasActiveInstitutionalCategory,
+  isRepasseInstitucional,
+  subscribeToCategories,
+} from '../../utils/categoryService';
+import {
+  getInstitutionalGroupLabel,
+  InstitutionalGroupFilter,
+} from '../../utils/institutionalTransfersService';
+import { normalizeCpfCnpj } from '../../utils/documentNormalization';
+import {
+  buildObDetalheLookup,
+  formatNfsPreview,
+  getObDetalheStore,
+  lookupObDetalheForDocument,
+  ObDetalheSigefStore,
+  subscribeObDetalheStore,
+} from '../../utils/obDetalheSigefService';
 
 interface PagamentosPorFonteViewProps {
   files?: FileData[];
@@ -51,6 +87,11 @@ interface PagamentosPorFonteViewProps {
     cnpj: string;
     initialSituacaoFiltro?: PagamentosPorFonteSituacaoFiltro;
   }) => void;
+  onOpenConsultaObs?: (filter: {
+    cnpj?: string;
+    supplierName?: string;
+    fonte?: string;
+  }) => void;
   onNavigateToImportacoes?: () => void;
   onOpenColumnMapModal?: (fileId: string) => void;
   onFileUpload?: (file: File) => void;
@@ -60,6 +101,7 @@ interface SupplierFonteRow {
   key: string;
   name: string;
   cnpj: string;
+  isInstitutional: boolean;
   qtdOrdens: number;
   totalGeral: number;
   pagoNoMes: number;
@@ -185,6 +227,7 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
   ordensBancariasFileName = '',
   onUpdateOrdensBancariasList,
   onOpenCompanyAudit,
+  onOpenConsultaObs,
   onNavigateToImportacoes,
   onOpenColumnMapModal,
   onFileUpload,
@@ -193,6 +236,8 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
   const [selectedMes, setSelectedMes] = useState<string>('all');
   const [situacaoFiltro, setSituacaoFiltro] =
     useState<PagamentosPorFonteSituacaoFiltro>('pago_confirmado');
+  const [groupFilter, setGroupFilter] = useState<InstitutionalGroupFilter>('all');
+  const [catTick, setCatTick] = useState(0);
   const [sortField, setSortField] = useState<string>('pagoNoMes');
   const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('desc');
   const [isUploading, setIsUploading] = useState(false);
@@ -201,6 +246,26 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
   const [pageSize, setPageSize] = useState(50);
   const [confirmClear, setConfirmClear] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [obDetalheStore, setObDetalheStore] = useState<ObDetalheSigefStore>(() => getObDetalheStore());
+
+  useEffect(() => {
+    setObDetalheStore(getObDetalheStore());
+    const unsubCat = subscribeToCategories(() => setCatTick((t) => t + 1));
+    const unsubObDet = subscribeObDetalheStore((next) => setObDetalheStore(next));
+    return () => {
+      unsubCat();
+      unsubObDet();
+    };
+  }, []);
+
+  const obDetalheLookup = useMemo(() => buildObDetalheLookup(obDetalheStore), [obDetalheStore]);
+
+  const categories = useMemo(() => getCategories(), [catTick]);
+  const categoryOverrides = useMemo(() => getSupplierOverrides(), [catTick]);
+  const hasInstitutionalGroup = useMemo(
+    () => hasActiveInstitutionalCategory(categories),
+    [categories]
+  );
 
   const userClearedRef = useRef(false);
   const autoHealedObRef = useRef<string | null>(null);
@@ -392,6 +457,18 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
     return linkOrdensBancariasToBasePps(items, files);
   }, [items, files]);
 
+  const [showReconciliationModal, setShowReconciliationModal] = useState(false);
+
+  const painelReconciliation = useMemo(
+    () =>
+      computePagamentosPainelReconciliation(files, items, new Date(), {
+        groupFilter: hasInstitutionalGroup ? groupFilter : 'all',
+        categories,
+        overrides: categoryOverrides,
+      }),
+    [files, items, groupFilter, hasInstitutionalGroup, categories, categoryOverrides]
+  );
+
   // Itens filtrados pelo seletor "Situação das PPs" (C, PPRJ, REPP, RENE, REE ficam sempre fora)
   const activeLinkedItems = useMemo(() => {
     return filterLinkedObsBySelector(linkedResult.items, situacaoFiltro);
@@ -477,7 +554,7 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
     };
   }, [linkedResult.items, selectedMes, searchTerm]);
 
-  // Aggregated Supplier rows: single fast O(N) pass respeitando situacaoFiltro
+  // Aggregated Supplier rows: single fast O(N) pass respeitando situacaoFiltro e distinguindo UG/CNPJ/CPF
   const supplierRows = useMemo<SupplierFonteRow[]>(() => {
     if (activeLinkedItems.length === 0) return [];
 
@@ -485,17 +562,32 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
 
     for (let i = 0; i < activeLinkedItems.length; i++) {
       const it = activeLinkedItems[i];
-      const cnpjDigits = it.favorecidoCnpj.replace(/\D/g, '');
+      const parsedDoc = normalizeCpfCnpj(it.favorecidoCnpj);
       const rawName = it.favorecidoName.trim().toUpperCase();
 
-      const key = cnpjDigits.length >= 11 ? cnpjDigits : rawName || it.ob || String(i);
+      const key =
+        parsedDoc.type === 'ug'
+          ? `UG::${parsedDoc.digits}`
+          : parsedDoc.type === 'cnpj' || parsedDoc.type === 'cpf'
+          ? parsedDoc.digits
+          : rawName || it.ob || String(i);
 
       let row = map.get(key);
       if (!row) {
+        const displayCnpj =
+          parsedDoc.formatted ||
+          (it.favorecidoCnpj !== 'N/I' ? it.favorecidoCnpj : 'N/I');
         row = {
           key,
           name: it.favorecidoName,
-          cnpj: it.favorecidoCnpj !== 'N/I' ? it.favorecidoCnpj : (cnpjDigits || 'N/I'),
+          cnpj: displayCnpj,
+          isInstitutional:
+            hasInstitutionalGroup &&
+            isRepasseInstitucional(
+              { name: it.favorecidoName, cnpj: displayCnpj },
+              categories,
+              categoryOverrides
+            ),
           qtdOrdens: 0,
           totalGeral: 0,
           pagoNoMes: 0,
@@ -507,7 +599,14 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
         map.set(key, row);
       } else {
         if ((!row.cnpj || row.cnpj === 'N/I') && it.favorecidoCnpj && it.favorecidoCnpj !== 'N/I') {
-          row.cnpj = it.favorecidoCnpj;
+          row.cnpj = parsedDoc.formatted || it.favorecidoCnpj;
+          if (!row.isInstitutional && hasInstitutionalGroup) {
+            row.isInstitutional = isRepasseInstitucional(
+              { name: row.name, cnpj: row.cnpj },
+              categories,
+              categoryOverrides
+            );
+          }
         }
         if ((row.name === 'NÃO INFORMADO' || row.name.length < 5) && it.favorecidoName && it.favorecidoName.length >= 5) {
           row.name = it.favorecidoName;
@@ -532,23 +631,53 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
     }
 
     return Array.from(map.values());
-  }, [activeLinkedItems, selectedMes]);
+  }, [activeLinkedItems, selectedMes, hasInstitutionalGroup, categories, categoryOverrides]);
 
-  // Filter suppliers by search query (name or CNPJ) and only show suppliers active in period
-  const filteredSuppliers = useMemo(() => {
+  // Favorecidos ativos no período + busca (antes do filtro de grupo, para manter KPIs de separação precisos)
+  const periodScopedSuppliers = useMemo(() => {
     const query = searchTerm.toLowerCase().trim();
     const cleanQuery = query.replace(/\D/g, '');
 
-    const list = supplierRows.filter((s) => {
+    return supplierRows.filter((s) => {
       if (s.pagoNoMes <= 0 && selectedMes !== 'all') return false;
       if (!query) return true;
 
       const cleanCnpj = s.cnpj.replace(/\D/g, '');
-      return (
+      if (
         s.name.toLowerCase().includes(query) ||
         s.cnpj.toLowerCase().includes(query) ||
         (cleanQuery.length >= 3 && cleanCnpj.includes(cleanQuery))
-      );
+      ) {
+        return true;
+      }
+
+      // Também busca por OB, PP, Processo SEI, NF, Contrato, ARP ou Descrição no detalhamento SIGEF
+      return s.despesas.some((d) => {
+        if (d.ob.toLowerCase().includes(query) || (d.pp && d.pp.toLowerCase().includes(query))) {
+          return true;
+        }
+        const det = lookupObDetalheForDocument(obDetalheLookup, { ob: d.ob, pp: d.pp });
+        if (!det) return false;
+        const hay = [
+          det.processoSei,
+          det.nfs,
+          det.contrato,
+          det.arp,
+          det.descricao,
+          det.motivoCancelamento,
+        ]
+          .join(' ')
+          .toLowerCase();
+        return hay.includes(query);
+      });
+    });
+  }, [supplierRows, searchTerm, selectedMes, obDetalheLookup]);
+
+  // Filter suppliers by selected group and sort
+  const filteredSuppliers = useMemo(() => {
+    const list = periodScopedSuppliers.filter((s) => {
+      if (!hasInstitutionalGroup || groupFilter === 'all') return true;
+      return groupFilter === 'repasses' ? s.isInstitutional : !s.isInstitutional;
     });
 
     // Sorting
@@ -576,7 +705,7 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
     });
 
     return list;
-  }, [supplierRows, searchTerm, selectedMes, sortField, sortOrder]);
+  }, [periodScopedSuppliers, hasInstitutionalGroup, groupFilter, sortField, sortOrder]);
 
   // Totals for table footer, KPI cards, and full breakdown of ALL Fonte de Recursos
   const columnTotals = useMemo(() => {
@@ -585,7 +714,22 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
     let totalOrdens = 0;
     let aguardandoPpNoMesValue = 0;
     let aguardandoPpNoMesCount = 0;
+    let fornecedoresAtendidosCount = 0;
+    let repassesPagoNoMes = 0;
+    let repassesOrgaosCount = 0;
+    let totalScopedPagoNoMes = 0;
     const fonteTotalsMap = new Map<string, { fonte: string; total: number; qtdOrdens: number }>();
+
+    for (let i = 0; i < periodScopedSuppliers.length; i++) {
+      const s = periodScopedSuppliers[i];
+      totalScopedPagoNoMes += s.pagoNoMes;
+      if (s.isInstitutional) {
+        repassesPagoNoMes += s.pagoNoMes;
+        repassesOrgaosCount += 1;
+      } else {
+        fornecedoresAtendidosCount += 1;
+      }
+    }
 
     for (let i = 0; i < filteredSuppliers.length; i++) {
       const s = filteredSuppliers[i];
@@ -604,6 +748,8 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
     }
 
     const fonteBreakdown = Array.from(fonteTotalsMap.values()).sort((a, b) => b.total - a.total);
+    const repassesPct =
+      totalScopedPagoNoMes > 0 ? (repassesPagoNoMes / totalScopedPagoNoMes) * 100 : 0;
 
     return {
       totalPagoNoMes,
@@ -612,9 +758,13 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
       aguardandoPpNoMesValue,
       aguardandoPpNoMesCount,
       fornecedoresCount: filteredSuppliers.length,
+      fornecedoresAtendidosCount,
+      repassesPagoNoMes,
+      repassesOrgaosCount,
+      repassesPct,
       fonteBreakdown,
     };
-  }, [filteredSuppliers]);
+  }, [filteredSuppliers, periodScopedSuppliers]);
 
   // Pagination
   const totalPages = pageSize === 0 ? 1 : Math.ceil(filteredSuppliers.length / pageSize) || 1;
@@ -667,6 +817,10 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
     // Sheet 1: Metadados e resumo do filtro aplicado
     const metaRows = [
       { Campo: 'Situação das PPs selecionada', Valor: selectedSituacaoOption.label },
+      {
+        Campo: 'Grupo selecionado',
+        Valor: getInstitutionalGroupLabel(hasInstitutionalGroup ? groupFilter : 'all'),
+      },
       { Campo: 'Período selecionado', Valor: activeMonthLabel },
       {
         Campo: 'Base de PPs utilizada',
@@ -726,6 +880,7 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
     const detailRows: any[] = [];
     filteredSuppliers.forEach((s) => {
       s.despesas.forEach((d) => {
+        const det = lookupObDetalheForDocument(obDetalheLookup, { ob: d.ob, pp: d.pp });
         detailRows.push({
           'Fornecedor': s.name,
           'CNPJ': s.cnpj,
@@ -736,6 +891,13 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
           'Fonte de Recursos': d.fonteRecurso || '',
           'Situação PP': d.situacaoPp || 'Sem vínculo',
           'Descrição Situação PP': d.situacaoPpDescricao || '',
+          'Processo SEI': det?.processoSei || '',
+          'NFs': det?.nfs || '',
+          'Contrato': det?.contrato || '',
+          'ARP': det?.arp || '',
+          'Recursos Federais': det?.recursosFederais || '',
+          'Situação OB (SIGEF)': det?.situacaoOb ? `${det.situacaoOb} — ${det.situacaoObTexto}` : '',
+          'Descrição / Objeto': det?.descricao || '',
           'Valor (R$)': d.valor,
         });
       });
@@ -791,7 +953,10 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
       doc.setTextColor(209, 250, 229);
       doc.setFont('helvetica', 'normal');
       doc.setFontSize(7.6);
-      const subtitleText = `Período: ${periodLabel}  |  Situação: ${selectedSituacaoOption.label}  |  Emissão: ${nowStr}${
+      const groupText = hasInstitutionalGroup
+        ? `  |  Grupo: ${getInstitutionalGroupLabel(groupFilter)}`
+        : '';
+      const subtitleText = `Período: ${periodLabel}  |  Situação: ${selectedSituacaoOption.label}${groupText}  |  Emissão: ${nowStr}${
         isFirst && !specificSuppliers && searchTerm.trim() ? `  |  Pesquisa: "${searchTerm.trim()}"` : ''
       }`;
       doc.text(subtitleText, margin, 22);
@@ -1056,466 +1221,529 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
     doc.save(`Pagamentos_Por_Fonte_${safeName}_${new Date().toISOString().slice(0, 10)}.pdf`);
   };
 
+  const getSituationTone = (grupo?: string): SemanticTone => {
+    switch (grupo) {
+      case 'pago':
+        return 'teal';
+      case 'pago_aguardando_pp':
+        return 'violet';
+      case 'em_andamento':
+        return 'emerald';
+      case 'problema_banco':
+        return 'rose';
+      default:
+        return 'slate';
+    }
+  };
+
   // Empty State: No data loaded
   if (items.length === 0) {
     return (
-      <div className="space-y-8 animate-in fade-in-50 duration-200">
-        <div className="bg-[#061d15] border border-emerald-900/80 text-white rounded-3xl p-8 md:p-12 shadow-xl text-center space-y-6 max-w-3xl mx-auto my-8">
-          <div className="w-16 h-16 bg-emerald-600/20 text-emerald-400 rounded-2xl flex items-center justify-center mx-auto border border-emerald-500/30">
-            <Receipt className="w-8 h-8" />
-          </div>
-          <div className="space-y-2">
-            <h2 className="text-2xl font-black tracking-tight text-white">
-              Nenhuma Ordem Bancária Carregada
-            </h2>
-          </div>
+      <div className="space-y-6 animate-in fade-in-50 duration-200">
+        <PageHeader
+          title="Pagamentos por Fonte de Recursos"
+          subtitle="Distribuição das Ordens Bancárias por fornecedor e fonte, cruzadas com a Base de PPs."
+        />
+        <EmptyState
+          className="max-w-2xl mx-auto"
+          icon={<Receipt className="w-6 h-6 text-teal-700" />}
+          title="Nenhuma Ordem Bancária carregada"
+          description="Importe a planilha OBs - sigef - Principal para consultar os pagamentos por fornecedor e fonte de recursos."
+          action={
+            isAdmin() ? (
+              <div className="flex flex-col sm:flex-row items-center justify-center gap-2.5">
+                <label className="inline-flex items-center justify-center gap-2 px-4 py-2 bg-emerald-700 hover:bg-emerald-800 text-white font-medium text-sm rounded-lg transition-colors cursor-pointer whitespace-nowrap">
+                  <Upload className="w-4 h-4" />
+                  <span>{isUploading ? 'Processando planilha...' : 'Carregar planilha de OBs'}</span>
+                  <input
+                    type="file"
+                    accept=".xlsx, .xls, .csv"
+                    onChange={handleFileUpload}
+                    disabled={isUploading}
+                    className="hidden"
+                  />
+                </label>
 
-          {isAdmin() ? (
-            <div className="flex flex-col sm:flex-row items-center justify-center gap-3 pt-2">
-              <label className="w-full sm:w-auto px-6 py-3 bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-sm rounded-xl transition flex items-center justify-center gap-2 shadow-lg shadow-emerald-600/20 cursor-pointer active:scale-98">
-                <Upload className="w-4 h-4" />
-                <span>{isUploading ? 'Processando Planilha...' : 'Carregar Planilha do SIGEF'}</span>
-                <input
-                  type="file"
-                  accept=".xlsx, .xls, .csv"
-                  onChange={handleFileUpload}
-                  disabled={isUploading}
-                  className="hidden"
-                />
-              </label>
-
-              {onNavigateToImportacoes && (
-                <button
-                  type="button"
-                  onClick={onNavigateToImportacoes}
-                  className="w-full sm:w-auto px-6 py-3 bg-white/10 hover:bg-white/20 text-white font-bold text-sm rounded-xl transition flex items-center justify-center gap-2 cursor-pointer active:scale-98"
-                >
-                  <span>Ir para Central de Importações</span>
-                  <ArrowRight className="w-4 h-4" />
-                </button>
-              )}
-            </div>
-          ) : (
-            <p className="text-xs text-emerald-300/80 font-medium pt-2">
-              Aguardando importação da planilha de Ordens Bancárias pelo Administrador.
-            </p>
-          )}
-        </div>
+                {onNavigateToImportacoes && (
+                  <UiButton variant="secondary" onClick={onNavigateToImportacoes}>
+                    <span>Ir para Importações</span>
+                    <ArrowRight className="w-4 h-4" />
+                  </UiButton>
+                )}
+              </div>
+            ) : (
+              <span className="text-xs text-slate-500">
+                Aguardando importação da planilha de Ordens Bancárias pelo administrador.
+              </span>
+            )
+          }
+        />
       </div>
     );
   }
 
   const isAllExpanded = expandedSuppliers.size >= filteredSuppliers.length && filteredSuppliers.length > 0;
+  const pdfEnabled = Boolean(searchTerm.trim() && filteredSuppliers.length > 0);
+
+  const moreMenuItems: ActionMenuItem[] = [];
+  if (isAdmin() && activeObFile && onOpenColumnMapModal) {
+    moreMenuItems.push({
+      id: 'adjust-columns',
+      label: 'Ajustar colunas da planilha',
+      icon: <Settings2 className="w-4 h-4" />,
+      onClick: () => onOpenColumnMapModal(activeObFile.id),
+    });
+  }
+  if (isAdmin() && onUpdateOrdensBancariasList) {
+    moreMenuItems.push({
+      id: 'clear-ob-report',
+      label: 'Limpar relatório de OBs',
+      description: 'Remove apenas a planilha de OBs desta tela',
+      icon: <Trash2 className="w-4 h-4" />,
+      danger: true,
+      dividerBefore: moreMenuItems.length > 0,
+      onClick: () => setConfirmClear(true),
+    });
+  }
 
   return (
     <div className="space-y-6 animate-in fade-in-50 duration-200">
-      {/* Top Banner */}
-      <div className="bg-[#061d15] text-white rounded-3xl p-6 sm:p-8 border border-emerald-900/80 shadow-xl flex flex-col md:flex-row items-start md:items-center justify-between gap-6">
-        <div>
-          <h2 className="text-2xl sm:text-3xl font-black tracking-tight text-white">
-            Pagamentos por Fonte de Recursos
-          </h2>
-        </div>
-
-        {/* Action Buttons */}
-        <div className="flex flex-wrap items-center gap-3">
-          <button
-            type="button"
-            onClick={() => handleExportSupplierPdf()}
-            disabled={!searchTerm.trim() || filteredSuppliers.length === 0}
-            className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold transition shadow-lg shadow-emerald-950/20 ${
-              searchTerm.trim() && filteredSuppliers.length > 0
-                ? 'bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer active:scale-98'
-                : 'bg-emerald-950/60 text-emerald-300/60 border border-emerald-800/50 cursor-not-allowed'
-            }`}
-            title={
-              searchTerm.trim() && filteredSuppliers.length > 0
-                ? filteredSuppliers.length === 1
-                  ? 'Extrair relatório em PDF para 1 fornecedor pesquisado'
-                  : `Extrair relatório em PDF para ${filteredSuppliers.length} fornecedores pesquisados`
-                : 'Pesquise um fornecedor abaixo para habilitar a extração do relatório em PDF'
-            }
-          >
-            <FileText className="w-4 h-4" />
-            <span>
-              {searchTerm.trim() && filteredSuppliers.length > 0
-                ? `Relatório PDF (${filteredSuppliers.length})`
-                : 'Relatório PDF do Fornecedor'}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={handleExportExcel}
-            className="inline-flex items-center gap-2 px-4 py-2.5 bg-white/10 hover:bg-white/20 text-white rounded-xl text-xs font-bold transition cursor-pointer active:scale-98"
-            title="Exportar fornecedores e detalhamento para Excel"
-          >
-            <Download className="w-4 h-4 text-emerald-300" />
-            <span>Exportar Excel</span>
-          </button>
-
-          {isAdmin() && activeObFile && onOpenColumnMapModal && (
-            <button
-              type="button"
-              onClick={() => onOpenColumnMapModal(activeObFile.id)}
-              className="inline-flex items-center gap-2 px-4 py-2.5 bg-emerald-700 hover:bg-emerald-600 text-white rounded-xl text-xs font-bold transition shadow-md cursor-pointer active:scale-98"
-              title="Ajustar manualmente as colunas dos dados a serem analisados"
+      {/* Cabeçalho da página com até 2 ações primárias + menu "Mais" */}
+      <PageHeader
+        title="Pagamentos por Fonte de Recursos"
+        subtitle="Detalhamento das Ordens Bancárias por credor e fonte, com situação oficial da Base de PPs."
+        actions={
+          <>
+            <UiButton
+              variant="secondary"
+              size="sm"
+              onClick={handleExportExcel}
+              title="Exportar fornecedores e detalhamento para Excel"
             >
-              <Settings2 className="w-4 h-4 text-emerald-200" />
-              <span>Ajustar Colunas</span>
-            </button>
-          )}
+              <Download className="w-4 h-4 text-slate-600" />
+              <span>Exportar Excel</span>
+            </UiButton>
 
-          {isAdmin() && onUpdateOrdensBancariasList && (
-            confirmClear ? (
-              <div className="flex items-center gap-1.5 bg-rose-950/70 border border-rose-700/60 rounded-xl px-2.5 py-1.5 animate-in fade-in duration-100">
-                <span className="text-[11px] text-rose-300 font-semibold">Remover OBs?</span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    userClearedRef.current = true;
-                    onUpdateOrdensBancariasList(null, '');
-                    setConfirmClear(false);
-                  }}
-                  className="px-2 py-0.5 bg-rose-600 hover:bg-rose-700 text-white rounded text-[10px] font-bold cursor-pointer"
-                >
-                  Sim
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setConfirmClear(false)}
-                  className="px-2 py-0.5 bg-slate-700 hover:bg-slate-600 text-slate-200 rounded text-[10px] font-bold cursor-pointer"
-                >
-                  Não
-                </button>
-              </div>
-            ) : (
+            <UiButton
+              variant="primary"
+              size="sm"
+              onClick={() => handleExportSupplierPdf()}
+              disabled={!pdfEnabled}
+              title={
+                pdfEnabled
+                  ? `Extrair relatório em PDF para ${filteredSuppliers.length} ${
+                      filteredSuppliers.length === 1 ? 'fornecedor pesquisado' : 'fornecedores pesquisados'
+                    }`
+                  : 'Pesquise um fornecedor abaixo para habilitar o relatório em PDF'
+              }
+            >
+              <FileText className="w-4 h-4" />
+              <span>
+                {pdfEnabled ? `Relatório PDF (${filteredSuppliers.length})` : 'Relatório PDF'}
+              </span>
+            </UiButton>
+          </>
+        }
+        moreActions={moreMenuItems}
+      />
+
+      {/* Confirmação em duas etapas para limpar relatório de OBs */}
+      {confirmClear && isAdmin() && onUpdateOrdensBancariasList && (
+        <InlineAlert
+          tipo="erro"
+          title="Confirmar remoção do relatório de OBs"
+          action={
+            <div className="flex items-center gap-2">
+              <UiButton
+                variant="secondary"
+                size="sm"
+                onClick={() => setConfirmClear(false)}
+              >
+                Cancelar
+              </UiButton>
               <button
                 type="button"
-                onClick={() => setConfirmClear(true)}
-                className="inline-flex items-center gap-1.5 px-3 py-2.5 bg-rose-950/40 hover:bg-rose-900/60 text-rose-300 border border-rose-800/40 rounded-xl text-xs font-bold transition cursor-pointer active:scale-98"
-                title="Limpar relatório de Ordens Bancárias"
+                onClick={() => {
+                  userClearedRef.current = true;
+                  onUpdateOrdensBancariasList(null, '');
+                  setConfirmClear(false);
+                }}
+                className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-medium cursor-pointer transition-colors"
               >
-                <Trash2 className="w-4 h-4" />
-                <span className="hidden sm:inline">Limpar</span>
+                Sim, limpar relatório de OBs
               </button>
-            )
-          )}
-        </div>
-      </div>
-
-      {/* Error Message Banner */}
-      {errorMessage && (
-        <div className="bg-rose-50 border border-rose-200 text-rose-800 px-4 py-2.5 rounded-xl text-xs flex items-center justify-between animate-in fade-in duration-150">
-          <span>{errorMessage}</span>
-          <button
-            type="button"
-            onClick={() => setErrorMessage(null)}
-            className="text-rose-500 hover:text-rose-700 font-bold ml-2 cursor-pointer"
-          >
-            ✕
-          </button>
-        </div>
+            </div>
+          }
+        >
+          Esta ação limpa apenas o relatório de Ordens Bancárias desta aba, mantendo as demais
+          planilhas do painel.
+        </InlineAlert>
       )}
 
-      {/* KPI Cards Strip */}
-      <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
-        {/* Total Pago no Mês */}
-        <div className="bg-white rounded-2xl p-5 border border-slate-200/80 shadow-sm flex items-center justify-between">
-          <div className="min-w-0 pr-2">
-            <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block">
-              {selectedMes === 'all' ? 'Total no Filtro (Acumulado)' : `Total no Mês (${activeMonthLabel})`}
-            </span>
-            <span className="text-xl sm:text-2xl font-black text-slate-900 tracking-tight block mt-1 tabular-nums">
-              {formatBRL(columnTotals.totalPagoNoMes)}
-            </span>
-            {columnTotals.aguardandoPpNoMesCount > 0 && situacaoFiltro !== 'somente_pp_confirmada' && (
-              <span className="text-[11px] text-slate-500 block mt-1 leading-snug tabular-nums">
-                inclui {formatBRL(columnTotals.aguardandoPpNoMesValue)} de PPs aguardando confirmação (PPNC e CBNC)
-              </span>
-            )}
-          </div>
-          <div className="w-12 h-12 rounded-2xl bg-emerald-50 border border-emerald-200 text-emerald-700 flex items-center justify-center shrink-0">
-            <Receipt className="w-6 h-6" />
-          </div>
-        </div>
+      {/* Erro de leitura */}
+      {errorMessage && (
+        <InlineAlert
+          tipo="erro"
+          action={
+            <UiButton variant="ghost" size="sm" onClick={() => setErrorMessage(null)}>
+              Fechar
+            </UiButton>
+          }
+        >
+          {errorMessage}
+        </InlineAlert>
+      )}
 
-        {/* Fornecedores Atendidos */}
-        <div className="bg-white rounded-2xl p-5 border border-slate-200/80 shadow-sm flex items-center justify-between">
-          <div>
-            <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block">
-              Fornecedores Atendidos
-            </span>
-            <span className="text-xl sm:text-2xl font-black text-slate-900 tracking-tight block mt-1 tabular-nums">
-              {columnTotals.fornecedoresCount.toLocaleString('pt-BR')}
-            </span>
-          </div>
-          <div className="w-12 h-12 rounded-2xl bg-blue-50 border border-blue-200 text-blue-700 flex items-center justify-center shrink-0">
-            <Building className="w-6 h-6" />
-          </div>
-        </div>
+      {/* 4 KpiCards semânticos (teal, sky, violet, slate) */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <KpiCard
+          label={selectedMes === 'all' ? 'Pago (OB confirmada)' : `Pago em ${activeMonthLabel}`}
+          value={formatBRL(columnTotals.totalPagoNoMes)}
+          fullValue={formatBRL(columnTotals.totalPagoNoMes)}
+          tone="teal"
+          icon={<Receipt className="w-4 h-4" />}
+          support={
+            columnTotals.aguardandoPpNoMesCount > 0 && situacaoFiltro !== 'somente_pp_confirmada'
+              ? `Inclui ${formatBRL(columnTotals.aguardandoPpNoMesValue)} aguardando confirmação (PPNC e CBNC)`
+              : selectedSituacaoOption.label
+          }
+        />
 
-        {/* Fontes em Operação */}
-        <div className="bg-white rounded-2xl p-5 border border-slate-200/80 shadow-sm flex items-center justify-between">
-          <div>
-            <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block">
-              Fontes em Operação
-            </span>
-            <span className="text-xl sm:text-2xl font-black text-slate-900 tracking-tight block mt-1 tabular-nums">
-              {availableFontes.length}
-            </span>
-          </div>
-          <div className="w-12 h-12 rounded-2xl bg-teal-50 border border-teal-200 text-teal-700 flex items-center justify-center shrink-0">
-            <Layers className="w-6 h-6" />
-          </div>
-        </div>
+        <KpiCard
+          label="Fornecedores atendidos"
+          value={
+            hasInstitutionalGroup
+              ? columnTotals.fornecedoresAtendidosCount.toLocaleString('pt-BR')
+              : columnTotals.fornecedoresCount.toLocaleString('pt-BR')
+          }
+          tone="sky"
+          icon={<Building className="w-4 h-4" />}
+          support={`${availableFontes.length} ${
+            availableFontes.length === 1 ? 'fonte em operação' : 'fontes em operação'
+          }${hasInstitutionalGroup ? ' · exclui repasses' : ''}`}
+        />
 
-        {/* Total Acumulado */}
-        <div className="bg-white rounded-2xl p-5 border border-slate-200/80 shadow-sm flex items-center justify-between">
-          <div>
-            <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block">
-              Total Geral Acumulado
-            </span>
-            <span className="text-xl sm:text-2xl font-black text-slate-900 tracking-tight block mt-1 tabular-nums">
-              {formatBRL(columnTotals.totalGeral)}
-            </span>
-            <span className="text-[11px] text-slate-500 block mt-0.5 truncate" title={selectedSituacaoOption.label}>
-              {selectedSituacaoOption.label}
-            </span>
-          </div>
-          <div className="w-12 h-12 rounded-2xl bg-slate-100 border border-slate-200 text-slate-700 flex items-center justify-center shrink-0">
-            <CheckCircle2 className="w-6 h-6" />
-          </div>
-        </div>
+        <KpiCard
+          label="Aguardando confirmação da PP"
+          value={formatBRL(columnTotals.aguardandoPpNoMesValue)}
+          fullValue={formatBRL(columnTotals.aguardandoPpNoMesValue)}
+          tone="violet"
+          icon={<Clock className="w-4 h-4" />}
+          support={`${columnTotals.aguardandoPpNoMesCount.toLocaleString('pt-BR')} ${
+            columnTotals.aguardandoPpNoMesCount === 1 ? 'PP (PPNC/CBNC)' : 'PPs (PPNC/CBNC)'
+          }`}
+        />
+
+        {hasInstitutionalGroup ? (
+          <KpiCard
+            label="Repasses institucionais"
+            value={formatBRL(columnTotals.repassesPagoNoMes)}
+            fullValue={formatBRL(columnTotals.repassesPagoNoMes)}
+            tone="violet"
+            icon={<Layers className="w-4 h-4" />}
+            support={`${columnTotals.repassesOrgaosCount.toLocaleString('pt-BR')} ${
+              columnTotals.repassesOrgaosCount === 1 ? 'órgão' : 'órgãos'
+            } · ${columnTotals.repassesPct.toFixed(1).replace('.', ',')}% do pago`}
+          />
+        ) : (
+          <KpiCard
+            label="Total no período"
+            value={formatBRL(columnTotals.totalGeral)}
+            fullValue={formatBRL(columnTotals.totalGeral)}
+            tone="slate"
+            icon={<CheckCircle2 className="w-4 h-4" />}
+            support={selectedSituacaoOption.label}
+          />
+        )}
       </div>
 
-      {/* Avisos discretos: Rejeitadas pelo banco (RJ) e OBs sem vínculo na Base de PPs */}
+      {/* Linha discreta de conciliação Pagamentos por Fonte × Painel Geral */}
+      {linkedResult.hasBasePps &&
+        (painelReconciliation.isObReportMissingOrIncomplete ? (
+          <InlineAlert tipo="aviso">
+            Relatório de OB não carregado ou incompleto: reimporte a planilha completa de Ordens Bancárias para conciliar com a Base de PPs.
+          </InlineAlert>
+        ) : (
+          (painelReconciliation.paidPpsWithoutObCount > 0 ||
+            Math.abs(painelReconciliation.diferencaPainelMenosOb) >= 0.01) && (
+            <div className="bg-white border border-slate-200 rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+              <span className="tabular-nums">
+                Diferença para o painel
+                {hasInstitutionalGroup && groupFilter !== 'all'
+                  ? ` (${getInstitutionalGroupLabel(groupFilter)})`
+                  : ''}
+                :{' '}
+                <strong className="font-semibold text-slate-900">
+                  {formatBRL(painelReconciliation.diferencaPainelMenosOb)}
+                </strong>{' '}
+                ({painelReconciliation.paidPpsWithoutObCount.toLocaleString('pt-BR')}{' '}
+                {painelReconciliation.paidPpsWithoutObCount === 1
+                  ? 'PP paga não encontrada no relatório de OB'
+                  : 'PPs pagas não encontradas no relatório de OB'}
+                )
+              </span>
+              {painelReconciliation.paidPpsWithoutObCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowReconciliationModal(true)}
+                  className="text-emerald-700 hover:text-emerald-900 font-medium underline cursor-pointer"
+                >
+                  Ver PPs da diferença
+                </button>
+              )}
+            </div>
+          )
+        ))}
+
+      <PagamentosReconciliationModal
+        isOpen={showReconciliationModal}
+        onClose={() => setShowReconciliationModal(false)}
+        reconciliation={painelReconciliation}
+      />
+
+      {/* Avisos de rejeitadas (RJ) e OBs sem vínculo na Base de PPs */}
       {(periodNotices.rejeitadasCount > 0 || periodNotices.semVinculoCount > 0) && (
-        <div className="bg-white border border-slate-200/90 rounded-2xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
-          <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5">
-            {periodNotices.rejeitadasCount > 0 && (
-              <div className="inline-flex items-center gap-1.5 text-rose-800">
-                <span className="w-2 h-2 rounded-full bg-rose-500 shrink-0" />
-                <span className="font-semibold">
-                  Rejeitadas pelo banco: {periodNotices.rejeitadasCount.toLocaleString('pt-BR')}{' '}
-                  {periodNotices.rejeitadasCount === 1 ? 'PP' : 'PPs'},{' '}
-                  {formatBRL(periodNotices.rejeitadasValue)}
+        <InlineAlert tipo="aviso">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5">
+              {periodNotices.rejeitadasCount > 0 && (
+                <span className="text-rose-800 font-medium">
+                  Rejeitadas pelo banco (RJ):{' '}
+                  {periodNotices.rejeitadasCount.toLocaleString('pt-BR')}{' '}
+                  {periodNotices.rejeitadasCount === 1 ? 'PP' : 'PPs'} (
+                  {formatBRL(periodNotices.rejeitadasValue)})
+                  {situacaoFiltro !== 'todas_exceto_encerradas' ? ' — fora dos totais' : ''}
                 </span>
-                {situacaoFiltro !== 'todas_exceto_encerradas' && (
-                  <span className="text-[11px] text-slate-500">(fora dos totais)</span>
-                )}
-              </div>
-            )}
-            {periodNotices.semVinculoCount > 0 && (
-              <div className="inline-flex items-center gap-1.5 text-amber-800">
-                <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+              )}
+              {periodNotices.semVinculoCount > 0 && (
                 <span>
                   {periodNotices.semVinculoCount.toLocaleString('pt-BR')}{' '}
-                  {periodNotices.semVinculoCount === 1 ? 'OB sem PP' : 'OBs sem PP'} na Base de PPs (
+                  {periodNotices.semVinculoCount === 1 ? 'OB sem PP' : 'OBs sem PP'} na Base de PPs
+                  (
                   {linkedResult.hasBasePps
                     ? `Base de PPs de ${linkedResult.basePpsExtractedDisplay || linkedResult.basePpsFileName}`
                     : 'nenhuma Base de PPs carregada'}
                   )
                 </span>
-              </div>
-            )}
-          </div>
-          {linkedResult.hasBasePps && linkedResult.basePpsExtractedDisplay && (
-            <span className="text-[11px] text-slate-400 shrink-0">
-              Situação real via Base de PPs ({linkedResult.basePpsExtractedDisplay})
-            </span>
-          )}
-        </div>
-      )}
-
-      {/* Control Bar: Search Input, Situação das PPs Selector, Month Selector & View Controls */}
-      <div className="bg-white rounded-2xl p-4 border border-slate-200/80 shadow-sm space-y-4">
-        <div className="flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-3">
-          {/* Search Box - Matches Supplier Name & CNPJ */}
-          <div className="relative flex-1 max-w-lg">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-            <input
-              type="text"
-              value={searchTerm}
-              onChange={(e) => {
-                setSearchTerm(e.target.value);
-                setCurrentPage(1);
-              }}
-              placeholder="Pesquisar fornecedor por nome ou CNPJ..."
-              className="w-full pl-9 pr-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 focus:bg-white focus:outline-hidden focus:border-emerald-500 transition font-medium"
-            />
-            {searchTerm && (
-              <button
-                type="button"
-                onClick={() => setSearchTerm('')}
-                className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 text-xs font-bold"
-              >
-                ✕
-              </button>
-            )}
-          </div>
-
-          {/* Situação das PPs + Month Selector Filters */}
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="flex items-center gap-2 bg-emerald-50/80 border border-emerald-200 px-3 py-2 rounded-xl text-xs font-bold text-emerald-950">
-              <Filter className="w-4 h-4 text-emerald-700 shrink-0" />
-              <span className="text-[11px] text-emerald-800 whitespace-nowrap">Situação das PPs:</span>
-              <select
-                value={situacaoFiltro}
-                onChange={(e) => {
-                  setSituacaoFiltro(e.target.value as PagamentosPorFonteSituacaoFiltro);
-                  setCurrentPage(1);
-                }}
-                className="bg-transparent border-none font-black text-emerald-950 text-xs cursor-pointer focus:outline-none"
-              >
-                {PAGAMENTOS_FONTE_SITUACAO_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
+              )}
             </div>
-
-            <div className="flex items-center gap-2 bg-teal-50/80 border border-teal-200 px-3.5 py-2 rounded-xl text-xs font-bold text-teal-950">
-              <Calendar className="w-4 h-4 text-teal-700 shrink-0" />
-              <span className="text-[11px] text-teal-800">Mês de Referência:</span>
-              <select
-                value={selectedMes}
-                onChange={(e) => {
-                  setSelectedMes(e.target.value);
-                  setCurrentPage(1);
-                }}
-                className="bg-transparent border-none font-black text-teal-950 text-xs cursor-pointer focus:outline-none"
-              >
-                <option value="all">Todos os Meses (Acumulado)</option>
-                {availableMonths.map((m) => (
-                  <option key={m.key} value={m.key}>
-                    {m.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            {/* Expand / Collapse All Accordions Button */}
-            <button
-              type="button"
-              onClick={handleToggleExpandAll}
-              className="px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold transition flex items-center gap-1.5 cursor-pointer active:scale-98"
-              title={isAllExpanded ? 'Recolher fontes de todos os fornecedores' : 'Expandir fontes de todos os fornecedores'}
-            >
-              <ChevronsUpDown className="w-3.5 h-3.5 text-slate-500" />
-              <span>{isAllExpanded ? 'Recolher Fontes' : 'Expandir Todas as Fontes'}</span>
-            </button>
-          </div>
-        </div>
-
-        {/* Secondary Info and Active Filter Reset */}
-        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 text-xs text-slate-500">
-          <div className="flex items-center gap-2">
-            <span>
-              Exibindo <strong>{filteredSuppliers.length}</strong> fornecedores
-            </span>
-            {searchTerm && (
-              <span className="bg-emerald-50 text-emerald-800 px-2 py-0.5 rounded text-[11px] font-bold border border-emerald-200">
-                Filtro: "{searchTerm}"
+            {linkedResult.hasBasePps && linkedResult.basePpsExtractedDisplay && (
+              <span className="text-xs text-amber-800 shrink-0">
+                Base de PPs: {linkedResult.basePpsExtractedDisplay}
               </span>
             )}
           </div>
+        </InlineAlert>
+      )}
 
-          {/* Rows per page */}
-          <div className="flex items-center gap-2">
-            <span className="text-[11px]">Linhas:</span>
-            <select
-              value={pageSize}
-              onChange={(e) => {
-                setPageSize(Number(e.target.value));
-                setCurrentPage(1);
-              }}
-              className="bg-slate-50 border border-slate-200 rounded-lg px-2 py-1 text-xs font-bold text-slate-800 cursor-pointer focus:outline-none"
-            >
-              <option value={25}>25</option>
-              <option value={50}>50</option>
-              <option value={100}>100</option>
-              <option value={0}>Todas</option>
-            </select>
+      {/* Barra de filtros em um SectionCard único */}
+      <SectionCard>
+        <div className="space-y-3">
+          <div className="flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-3">
+            {/* Busca */}
+            <div className="relative flex-1 max-w-lg">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={searchTerm}
+                onChange={(e) => {
+                  setSearchTerm(e.target.value);
+                  setCurrentPage(1);
+                }}
+                placeholder="Pesquisar fornecedor por nome ou CNPJ..."
+                aria-label="Pesquisar fornecedor por nome ou CNPJ"
+                className="w-full pl-9 pr-8 py-2 bg-white border border-slate-300 rounded-lg text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-emerald-600 focus:ring-2 focus:ring-emerald-600/20"
+              />
+              {searchTerm && (
+                <button
+                  type="button"
+                  onClick={() => setSearchTerm('')}
+                  aria-label="Limpar busca"
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 text-xs font-medium cursor-pointer"
+                >
+                  ✕
+                </button>
+              )}
+            </div>
+
+            {/* Seletores de Situação e Mês */}
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="flex items-center gap-2 bg-slate-50 border border-slate-200 px-3 py-1.5 rounded-lg text-xs">
+                <Filter className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                <label htmlFor="pf-situacao" className="text-slate-600 font-medium whitespace-nowrap">
+                  Situação das PPs:
+                </label>
+                <select
+                  id="pf-situacao"
+                  value={situacaoFiltro}
+                  onChange={(e) => {
+                    setSituacaoFiltro(e.target.value as PagamentosPorFonteSituacaoFiltro);
+                    setCurrentPage(1);
+                  }}
+                  className="bg-transparent border-none font-semibold text-slate-900 text-xs cursor-pointer focus:outline-none"
+                >
+                  {PAGAMENTOS_FONTE_SITUACAO_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {hasInstitutionalGroup && (
+                <div className="flex items-center gap-2 bg-slate-50 border border-slate-200 px-3 py-1.5 rounded-lg text-xs">
+                  <Layers className="w-3.5 h-3.5 text-violet-700 shrink-0" />
+                  <label htmlFor="pf-grupo" className="text-slate-600 font-medium whitespace-nowrap">
+                    Grupo:
+                  </label>
+                  <select
+                    id="pf-grupo"
+                    value={groupFilter}
+                    onChange={(e) => {
+                      setGroupFilter(e.target.value as InstitutionalGroupFilter);
+                      setCurrentPage(1);
+                    }}
+                    className="bg-transparent border-none font-semibold text-slate-900 text-xs cursor-pointer focus:outline-none"
+                  >
+                    <option value="all">Todos</option>
+                    <option value="fornecedores">Fornecedores</option>
+                    <option value="repasses">Repasses institucionais</option>
+                  </select>
+                </div>
+              )}
+
+              <div className="flex items-center gap-2 bg-slate-50 border border-slate-200 px-3 py-1.5 rounded-lg text-xs">
+                <Calendar className="w-3.5 h-3.5 text-teal-700 shrink-0" />
+                <label htmlFor="pf-mes" className="text-slate-600 font-medium whitespace-nowrap">
+                  Mês:
+                </label>
+                <select
+                  id="pf-mes"
+                  value={selectedMes}
+                  onChange={(e) => {
+                    setSelectedMes(e.target.value);
+                    setCurrentPage(1);
+                  }}
+                  className="bg-transparent border-none font-semibold text-slate-900 text-xs cursor-pointer focus:outline-none"
+                >
+                  <option value="all">Todos os meses</option>
+                  {availableMonths.map((m) => (
+                    <option key={m.key} value={m.key}>
+                      {m.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <UiButton
+                variant="secondary"
+                size="sm"
+                onClick={handleToggleExpandAll}
+                title={
+                  isAllExpanded
+                    ? 'Recolher fontes de todos os fornecedores'
+                    : 'Expandir fontes de todos os fornecedores'
+                }
+              >
+                <ChevronsUpDown className="w-3.5 h-3.5 text-slate-500" />
+                <span>{isAllExpanded ? 'Recolher fontes' : 'Expandir fontes'}</span>
+              </UiButton>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-100 text-xs text-slate-600">
+            <div className="flex items-center gap-2">
+              <span>
+                Exibindo{' '}
+                <strong className="font-semibold text-slate-900">
+                  {filteredSuppliers.length.toLocaleString('pt-BR')}
+                </strong>{' '}
+                fornecedores
+              </span>
+              {searchTerm && <Badge tone="emerald">Filtro: &ldquo;{searchTerm}&rdquo;</Badge>}
+            </div>
+
+            <div className="flex items-center gap-2">
+              <label htmlFor="pf-pagesize" className="text-slate-500">
+                Linhas:
+              </label>
+              <select
+                id="pf-pagesize"
+                value={pageSize}
+                onChange={(e) => {
+                  setPageSize(Number(e.target.value));
+                  setCurrentPage(1);
+                }}
+                className="bg-white border border-slate-200 rounded-lg px-2 py-1 text-xs font-medium text-slate-800 cursor-pointer focus:outline-none"
+              >
+                <option value={25}>25</option>
+                <option value={50}>50</option>
+                <option value={100}>100</option>
+                <option value={0}>Todas</option>
+              </select>
+            </div>
           </div>
         </div>
-      </div>
+      </SectionCard>
 
-      {/* ---------------- MAIN TABLE (MASTER-DETAIL APPROACH: APENAS 4 COLUNAS PRINCIPAIS + AÇÃO) ---------------- */}
-      <div className="bg-white rounded-3xl border border-slate-200/80 shadow-sm overflow-hidden">
-        <div className="overflow-x-auto max-h-[700px] overflow-y-auto">
-          <table className="w-full text-left border-collapse text-xs">
-            <thead className="sticky top-0 z-20 bg-slate-100/95 backdrop-blur-xs shadow-xs">
-              <tr className="border-b border-slate-200 text-slate-700 font-bold uppercase tracking-wider text-[11px]">
-                {/* Index */}
-                <th className="py-3 px-3 w-12 text-center text-slate-400">
-                  #
-                </th>
-
-                {/* Fornecedor */}
-                <th className="py-3 px-4 min-w-[240px]">
+      {/* Tabela principal Master-Detail */}
+      <SectionCard noPadding>
+        <div className="overflow-x-auto max-h-[700px] overflow-y-auto cls-table-wrap rounded-xl">
+          <table className={DATA_TABLE_CLASSES.table}>
+            <thead className={DATA_TABLE_CLASSES.thead}>
+              <tr>
+                <th className="px-3 py-3 w-12 text-center text-xs font-semibold text-slate-500">#</th>
+                <th className="px-4 py-3 min-w-[240px] text-xs font-semibold text-slate-600">
                   <button
                     type="button"
                     onClick={() => handleSort('name')}
-                    className="flex items-center gap-1.5 hover:text-emerald-700 cursor-pointer font-extrabold active:scale-98"
+                    className="inline-flex items-center gap-1.5 hover:text-emerald-700 cursor-pointer"
                   >
-                    <span>FORNECEDOR</span>
+                    <span>Fornecedor</span>
                     <ArrowUpDown className="w-3.5 h-3.5 text-slate-400" />
                   </button>
                 </th>
-
-                {/* CNPJ */}
-                <th className="py-3 px-4 min-w-[160px]">
+                <th className="px-4 py-3 min-w-[160px] text-xs font-semibold text-slate-600">
                   <button
                     type="button"
                     onClick={() => handleSort('cnpj')}
-                    className="flex items-center gap-1.5 hover:text-emerald-700 cursor-pointer font-extrabold active:scale-98"
+                    className="inline-flex items-center gap-1.5 hover:text-emerald-700 cursor-pointer"
                   >
                     <span>CNPJ</span>
                     <ArrowUpDown className="w-3.5 h-3.5 text-slate-400" />
                   </button>
                 </th>
-
-                {/* Qtd de Ordens */}
-                <th className="py-3 px-4 text-center min-w-[140px]">
+                <th className="px-4 py-3 text-center min-w-[130px] text-xs font-semibold text-slate-600">
                   <button
                     type="button"
                     onClick={() => handleSort('qtdOrdens')}
-                    className="inline-flex items-center gap-1.5 hover:text-emerald-700 cursor-pointer font-extrabold active:scale-98"
+                    className="inline-flex items-center gap-1.5 hover:text-emerald-700 cursor-pointer"
                   >
-                    <span>QTD DE ORDENS</span>
+                    <span>Ordens</span>
                     <ArrowUpDown className="w-3.5 h-3.5 text-slate-400" />
                   </button>
                 </th>
-
-                {/* Total Pago no Mês */}
-                <th className="py-3 px-4 text-right min-w-[180px]">
+                <th className="px-4 py-3 text-right min-w-[180px] text-xs font-semibold text-slate-600">
                   <button
                     type="button"
                     onClick={() => handleSort('pagoNoMes')}
-                    className="inline-flex items-center justify-end gap-1.5 w-full hover:text-emerald-700 cursor-pointer font-extrabold active:scale-98"
+                    className="inline-flex items-center justify-end gap-1.5 w-full hover:text-emerald-700 cursor-pointer"
                   >
-                    <span>{selectedMes === 'all' ? 'TOTAL PAGO (ACUMULADO)' : `TOTAL PAGO NO MÊS (${activeMonthLabel.toUpperCase()})`}</span>
-                    <ArrowUpDown className="w-3.5 h-3.5 text-emerald-700" />
+                    <span>{selectedMes === 'all' ? 'Pago no filtro' : `Pago em ${activeMonthLabel}`}</span>
+                    <ArrowUpDown className="w-3.5 h-3.5 text-teal-700" />
                   </button>
                 </th>
-
-                {/* Ação: Detalhar Fontes */}
-                <th className="py-3 px-4 text-center min-w-[150px]">
-                  <span>FONTES DE RECURSO</span>
+                <th className="px-4 py-3 text-center min-w-[150px] text-xs font-semibold text-slate-600">
+                  Fontes de recurso
                 </th>
               </tr>
             </thead>
 
-            <tbody className="divide-y divide-slate-100 font-medium">
+            <tbody className={DATA_TABLE_CLASSES.tbody}>
               {paginatedSuppliers.length === 0 ? (
                 <tr>
-                  <td
-                    colSpan={6}
-                    className="py-12 text-center text-slate-400 italic"
-                  >
-                    Nenhum fornecedor localizado com o termo digitado ou sem pagamentos no período selecionado.
+                  <td colSpan={6} className="py-12 text-center text-sm text-slate-500">
+                    Nenhum fornecedor localizado com os filtros atuais.
                   </td>
                 </tr>
               ) : (
@@ -1525,67 +1753,70 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
 
                   return (
                     <React.Fragment key={supplier.key}>
-                      <tr className={`hover:bg-slate-50 transition-colors ${isExpanded ? 'bg-slate-50/70' : ''}`}>
-                        {/* Index */}
-                        <td className="py-3 px-3 text-center font-mono text-[11px] text-slate-400">
+                      <tr
+                        className={`${DATA_TABLE_CLASSES.tr} ${
+                          isExpanded ? 'bg-teal-50/40' : ''
+                        }`}
+                      >
+                        <td className="py-3 px-3 text-center font-mono text-xs text-slate-500">
                           {realIndex}
                         </td>
 
-                        {/* Fornecedor */}
-                        <td className="py-3 px-4 font-bold text-slate-900">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              onOpenCompanyAudit &&
-                              onOpenCompanyAudit({
-                                name: supplier.name,
-                                cnpj: supplier.cnpj,
-                                initialSituacaoFiltro: situacaoFiltro,
-                              })
-                            }
-                            className="flex items-center gap-2 text-left hover:text-emerald-700 transition cursor-pointer group"
-                            title="Abrir Extrato de Auditoria do Fornecedor"
-                          >
-                            <Building className="w-3.5 h-3.5 text-slate-400 group-hover:text-emerald-600 shrink-0" />
-                            <span className="font-bold text-xs group-hover:underline">
-                              {supplier.name}
-                            </span>
-                          </button>
+                        <td className="py-3 px-4">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onOpenCompanyAudit &&
+                                onOpenCompanyAudit({
+                                  name: supplier.name,
+                                  cnpj: supplier.cnpj,
+                                  initialSituacaoFiltro: situacaoFiltro,
+                                })
+                              }
+                              className="flex items-center gap-2 text-left text-sm font-medium text-slate-900 hover:text-emerald-700 transition-colors cursor-pointer group"
+                              title="Abrir extrato de auditoria do fornecedor"
+                            >
+                              <Building className="w-4 h-4 text-slate-400 group-hover:text-emerald-600 shrink-0" />
+                              <span className="group-hover:underline">{supplier.name}</span>
+                            </button>
+                            {supplier.isInstitutional && <Badge tone="violet">Repasse</Badge>}
+                          </div>
                         </td>
 
-                        {/* CNPJ */}
-                        <td className="py-3 px-4 font-mono text-slate-600 font-medium text-xs whitespace-nowrap">
+                        <td className="py-3 px-4 font-mono text-slate-600 text-xs whitespace-nowrap">
                           {supplier.cnpj}
                         </td>
 
-                        {/* Qtd de Ordens */}
-                        <td className="py-3 px-4 text-center">
-                          <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-bold bg-slate-100 text-slate-700 border border-slate-200/80">
+                        <td className="py-3 px-4 text-center whitespace-nowrap">
+                          <Badge tone="slate">
                             {supplier.qtdOrdens} {supplier.qtdOrdens === 1 ? 'ordem' : 'ordens'}
-                          </span>
+                          </Badge>
                         </td>
 
-                        {/* Total Pago no Mês */}
-                        <td className="py-3 px-4 text-right tabular-nums font-bold text-emerald-950 whitespace-nowrap text-xs">
-                          <span className="inline-block px-2.5 py-1 rounded-lg bg-emerald-50 border border-emerald-200/80 font-mono font-bold text-emerald-950 shadow-2xs">
+                        <td className="py-3 px-4 text-right tabular-nums whitespace-nowrap">
+                          <span className="text-sm font-semibold text-teal-800">
                             {formatBRL(supplier.pagoNoMes)}
                           </span>
                         </td>
 
-                        {/* Botão Detalhar Fontes */}
                         <td className="py-3 px-4 text-center whitespace-nowrap">
                           <button
                             type="button"
                             onClick={() => toggleSupplierExpand(supplier.key)}
-                            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer active:scale-98 ${
+                            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
                               isExpanded
-                                ? 'bg-emerald-600 text-white shadow-sm'
-                                : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+                                ? 'bg-teal-700 text-white'
+                                : 'bg-white hover:bg-slate-50 text-slate-700 border border-slate-200'
                             }`}
-                            title={isExpanded ? 'Ocultar divisão de fontes' : 'Ver divisão de valores por fonte'}
+                            title={
+                              isExpanded
+                                ? 'Ocultar divisão de fontes'
+                                : 'Ver divisão de valores por fonte'
+                            }
                           >
                             <Layers className="w-3.5 h-3.5" />
-                            <span>Detalhar Fontes</span>
+                            <span>Detalhar fontes</span>
                             {isExpanded ? (
                               <ChevronDown className="w-3.5 h-3.5" />
                             ) : (
@@ -1595,65 +1826,101 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
                         </td>
                       </tr>
 
-                      {/* ---------------- EXPANDED DETAIL: DIVISÃO DE VALORES POR FONTE APENAS PARA ESTE FORNECEDOR ---------------- */}
                       {isExpanded && (
-                        <tr className="bg-emerald-50/20">
-                          <td
-                            colSpan={6}
-                            className="p-4 sm:p-6 border-b border-emerald-200/60"
-                          >
-                            <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm space-y-4">
-                              {/* Header do Detalhamento */}
+                        <tr className="bg-slate-50/70">
+                          <td colSpan={6} className="p-4 sm:p-5 border-b border-slate-200">
+                            <div className="bg-white rounded-xl border border-slate-200 p-4 sm:p-5 space-y-4">
                               <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 border-b border-slate-100 pb-3">
                                 <div className="flex items-center gap-2 flex-wrap">
-                                  <Layers className="w-4 h-4 text-emerald-600" />
-                                  <h4 className="text-xs font-black text-slate-900">
-                                    Divisão de Pagamentos por Fonte de Recursos
+                                  <Layers className="w-4 h-4 text-teal-700" />
+                                  <h4 className="text-sm font-semibold text-slate-900">
+                                    Divisão por fonte de recursos
                                   </h4>
-                                  <span className="text-[11px] font-mono text-slate-500">
-                                    ({supplier.name} — {supplier.cnpj})
+                                  <span className="text-xs font-mono text-slate-500">
+                                    {supplier.name} · {supplier.cnpj}
                                   </span>
                                 </div>
-                                <div className="flex items-center gap-3">
-                                  <button
-                                    type="button"
+                                <div className="flex flex-wrap items-center gap-2.5">
+                                  {onOpenConsultaObs && (
+                                    <UiButton
+                                      variant="secondary"
+                                      size="sm"
+                                      onClick={() =>
+                                        onOpenConsultaObs({
+                                          cnpj: supplier.cnpj !== 'N/I' ? supplier.cnpj : undefined,
+                                          supplierName: supplier.name,
+                                        })
+                                      }
+                                      title="Abrir Consulta de OBs filtrada por este fornecedor"
+                                    >
+                                      <Search className="w-3.5 h-3.5" />
+                                      <span>Ver OBs</span>
+                                    </UiButton>
+                                  )}
+                                  <UiButton
+                                    variant="primary"
+                                    size="sm"
                                     onClick={() => handleExportSupplierPdf([supplier])}
-                                    className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-[11px] font-bold transition cursor-pointer active:scale-98"
-                                    title="Extrair relatório em PDF exclusivamente deste fornecedor"
+                                    title="Extrair relatório em PDF deste fornecedor"
                                   >
                                     <FileText className="w-3.5 h-3.5" />
                                     <span>Extrair PDF</span>
-                                  </button>
-                                  <div className="text-xs tabular-nums font-bold text-slate-700">
-                                    <span>Total Pago: </span>
-                                    <span className="text-emerald-900 font-black font-mono text-sm">
+                                  </UiButton>
+                                  <div className="text-xs tabular-nums text-slate-600">
+                                    Total:{' '}
+                                    <strong className="text-sm font-semibold text-teal-800">
                                       {formatBRL(supplier.pagoNoMes)}
-                                    </span>
+                                    </strong>
                                   </div>
                                 </div>
                               </div>
 
-                              {/* Badges/Cards de cada Fonte usada por este fornecedor */}
-                              <div className="space-y-1.5">
-                                <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">
-                                  Fontes Utilizadas
-                                </span>
-                                <div className="flex flex-wrap items-center gap-2.5">
+                              {/* Resumo por fonte */}
+                              <div className="space-y-2">
+                                <p className="text-xs font-medium text-slate-600">Fontes utilizadas</p>
+                                <div className="flex flex-wrap items-center gap-2">
                                   {Object.keys(supplier.fontesValues).length === 0 ? (
-                                    <span className="text-xs text-slate-400 italic">Nenhuma fonte vinculada.</span>
+                                    <span className="text-xs text-slate-500">
+                                      Nenhuma fonte vinculada.
+                                    </span>
                                   ) : (
                                     Object.entries(supplier.fontesValues).map(([fonte, val]) => {
                                       const style = getFonteColorStyle(fonte);
-                                      const pct = supplier.pagoNoMes > 0 ? ((val / supplier.pagoNoMes) * 100).toLocaleString('pt-BR', { minimumFractionDigits: 1, maximumFractionDigits: 1 }) : '0,0';
-                                      return (
-                                        <div
+                                      const pct =
+                                        supplier.pagoNoMes > 0
+                                          ? ((val / supplier.pagoNoMes) * 100).toLocaleString(
+                                              'pt-BR',
+                                              { minimumFractionDigits: 1, maximumFractionDigits: 1 }
+                                            )
+                                          : '0,0';
+                                      return onOpenConsultaObs ? (
+                                        <button
                                           key={fonte}
-                                          className={`flex items-center gap-2 px-3.5 py-2 rounded-xl border ${style.badgeBg} ${style.badgeBorder} ${style.badgeText} text-xs font-semibold shadow-2xs`}
+                                          type="button"
+                                          onClick={() =>
+                                            onOpenConsultaObs({
+                                              cnpj: supplier.cnpj !== 'N/I' ? supplier.cnpj : undefined,
+                                              supplierName: supplier.name,
+                                              fonte,
+                                            })
+                                          }
+                                          title={`Ver OBs deste fornecedor na Fonte ${fonte}`}
+                                          className={`flex items-center gap-2 px-3 py-1.5 rounded-lg border ${style.badgeBg} ${style.badgeBorder} ${style.badgeText} text-xs tabular-nums hover:brightness-95 transition cursor-pointer`}
                                         >
                                           <span className={`w-2 h-2 rounded-full ${style.dot} shrink-0`} />
-                                          <span className="font-mono font-bold">Fonte {fonte}:</span>
-                                          <span className="font-mono font-black">{formatBRL(val)}</span>
-                                          <span className="text-[10px] opacity-75">({pct}%)</span>
+                                          <span className="font-mono font-medium">Fonte {fonte}:</span>
+                                          <span className="font-semibold">{formatBRL(val)}</span>
+                                          <span className="opacity-80">({pct}%)</span>
+                                        </button>
+                                      ) : (
+                                        <div
+                                          key={fonte}
+                                          className={`flex items-center gap-2 px-3 py-1.5 rounded-lg border ${style.badgeBg} ${style.badgeBorder} ${style.badgeText} text-xs tabular-nums`}
+                                        >
+                                          <span className={`w-2 h-2 rounded-full ${style.dot} shrink-0`} />
+                                          <span className="font-mono font-medium">Fonte {fonte}:</span>
+                                          <span className="font-semibold">{formatBRL(val)}</span>
+                                          <span className="opacity-80">({pct}%)</span>
                                         </div>
                                       );
                                     })
@@ -1661,73 +1928,123 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
                                 </div>
                               </div>
 
-                              {/* Lista de Despesas Individuais do Fornecedor */}
+                              {/* Ordens Bancárias individuais */}
                               {supplier.despesas.length > 0 && (
-                                <div className="pt-2 space-y-1.5">
-                                  <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">
-                                    Ordens Bancárias Individuais ({supplier.despesas.length})
-                                  </span>
+                                <div className="space-y-2">
+                                  <p className="text-xs font-medium text-slate-600">
+                                    Ordens Bancárias ({supplier.despesas.length})
+                                  </p>
                                   <div className="overflow-x-auto rounded-xl border border-slate-200">
-                                    <table className="w-full text-left border-collapse text-xs">
-                                      <thead>
-                                        <tr className="bg-slate-50 text-[10px] font-bold text-slate-600 uppercase border-b border-slate-200">
-                                          <th className="py-2.5 px-3">#</th>
-                                          <th className="py-2.5 px-3">Ordem Bancária (OB)</th>
-                                          <th className="py-2.5 px-3">PP (Preparação)</th>
-                                          <th className="py-2.5 px-3">Data</th>
-                                          <th className="py-2.5 px-3">Mês</th>
-                                          <th className="py-2.5 px-3">Fonte de Recursos</th>
-                                          <th className="py-2.5 px-3 text-center">Situação</th>
-                                          <th className="py-2.5 px-3 text-right">Valor Pago (R$)</th>
+                                    <table className={DATA_TABLE_CLASSES.table}>
+                                      <thead className={DATA_TABLE_CLASSES.thead}>
+                                        <tr>
+                                          <th className="px-3 py-2.5 text-xs font-semibold text-slate-500">#</th>
+                                          <th className="px-3 py-2.5 text-xs font-semibold text-slate-600">OB</th>
+                                          <th className="px-3 py-2.5 text-xs font-semibold text-slate-600">PP</th>
+                                          <th className="px-3 py-2.5 text-xs font-semibold text-slate-600">Data</th>
+                                          <th className="px-3 py-2.5 text-xs font-semibold text-slate-600">Fonte</th>
+                                          {obDetalheStore.obs.length > 0 && (
+                                            <th className="px-3 py-2.5 text-xs font-semibold text-slate-600">
+                                              SEI / NF / Contrato
+                                            </th>
+                                          )}
+                                          <th className="px-3 py-2.5 text-xs font-semibold text-slate-600">Situação</th>
+                                          <th className="px-3 py-2.5 text-right text-xs font-semibold text-slate-600">Valor</th>
                                         </tr>
                                       </thead>
-                                      <tbody className="divide-y divide-slate-100 text-[11px]">
+                                      <tbody className={DATA_TABLE_CLASSES.tbody}>
                                         {supplier.despesas.map((despesa, dIdx) => {
                                           const fStyle = getFonteColorStyle(despesa.fonteRecurso || '');
+                                          const obDet =
+                                            obDetalheStore.obs.length > 0
+                                              ? lookupObDetalheForDocument(obDetalheLookup, {
+                                                  ob: despesa.ob,
+                                                  pp: despesa.pp,
+                                                })
+                                              : null;
                                           return (
-                                            <tr key={despesa.id || dIdx} className="hover:bg-slate-50">
-                                              <td className="py-2.5 px-3 text-slate-400 font-mono text-[10px]">
+                                            <tr key={despesa.id || dIdx} className={DATA_TABLE_CLASSES.tr}>
+                                              <td className="py-2.5 px-3 text-slate-500 font-mono text-xs">
                                                 {dIdx + 1}
                                               </td>
-                                              <td className="py-2.5 px-3 font-mono font-bold text-slate-900">
-                                                {despesa.ob}
+                                              <td className="py-2.5 px-3 font-mono font-medium text-slate-900 text-xs whitespace-nowrap">
+                                                <div>{despesa.ob}</div>
+                                                {obDet?.recursosFederais === 'Sim' && (
+                                                  <span className="text-[10px] font-sans font-medium text-sky-700">
+                                                    Recurso Federal
+                                                  </span>
+                                                )}
                                               </td>
-                                              <td className="py-2.5 px-3 font-mono text-slate-600">
+                                              <td className="py-2.5 px-3 font-mono text-slate-600 text-xs whitespace-nowrap">
                                                 {despesa.pp || '—'}
                                               </td>
-                                              <td className="py-2.5 px-3 text-slate-700">
-                                                {despesa.dataReferencia || '—'}
+                                              <td className="py-2.5 px-3 text-slate-700 text-xs whitespace-nowrap">
+                                                <div>{despesa.dataReferencia || '—'}</div>
+                                                <div className="text-[11px] text-slate-500">
+                                                  {despesa.mesAnoLabel || ''}
+                                                </div>
                                               </td>
-                                              <td className="py-2.5 px-3 text-slate-600 font-medium">
-                                                {despesa.mesAnoLabel || '—'}
-                                              </td>
-                                              <td className="py-2.5 px-3">
-                                                <span
-                                                  className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md ${fStyle.badgeBg} border ${fStyle.badgeBorder} ${fStyle.badgeText} font-semibold font-mono text-[10px]`}
-                                                >
-                                                  <span className={`w-1.5 h-1.5 rounded-full ${fStyle.dot}`} />
-                                                  <span>Fonte {despesa.fonteRecurso || 'Fonte Não Identificada'}</span>
+                                              <td className="py-2.5 px-3 text-xs whitespace-nowrap">
+                                                <span className="inline-flex items-center gap-1.5 font-mono text-slate-700">
+                                                  <span className={`w-2 h-2 rounded-full ${fStyle.dot}`} />
+                                                  <span>Fonte {despesa.fonteRecurso || 'Não identificada'}</span>
                                                 </span>
                                               </td>
-                                              <td className="py-2.5 px-3 text-center">
-                                                <span
-                                                  title={despesa.situacaoPpDescricao || 'Sem vínculo na Base de PPs'}
-                                                  className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold border ${
-                                                    despesa.grupoSituacaoPp === 'pago'
-                                                      ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                                                      : despesa.grupoSituacaoPp === 'pago_aguardando_pp'
-                                                      ? 'bg-teal-50 text-teal-800 border-teal-200'
-                                                      : despesa.grupoSituacaoPp === 'em_andamento'
-                                                      ? 'bg-sky-50 text-sky-800 border-sky-200'
-                                                      : despesa.grupoSituacaoPp === 'problema_banco'
-                                                      ? 'bg-rose-50 text-rose-800 border-rose-200'
-                                                      : 'bg-slate-100 text-slate-600 border-slate-200'
-                                                  }`}
-                                                >
-                                                  {despesa.situacaoPp || 'S/V'}
-                                                </span>
+                                              {obDetalheStore.obs.length > 0 && (
+                                                <td className="py-2.5 px-3 text-xs text-slate-700 max-w-[280px]">
+                                                  {obDet ? (
+                                                    <div className="space-y-0.5">
+                                                      {obDet.processoSei && (
+                                                        <div className="font-mono text-[11px] text-slate-800">
+                                                          SEI: {obDet.processoSei}
+                                                        </div>
+                                                      )}
+                                                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-600">
+                                                        {obDet.nfs && (
+                                                          <span title={`NFs: ${obDet.nfs}`}>
+                                                            NF: {formatNfsPreview(obDet.nfs, 2)}
+                                                          </span>
+                                                        )}
+                                                        {obDet.contrato && (
+                                                          <span className="font-medium text-slate-800">
+                                                            Ctr. {obDet.contrato}
+                                                          </span>
+                                                        )}
+                                                        {obDet.arp && <span>ARP {obDet.arp}</span>}
+                                                      </div>
+                                                      {obDet.descricao && (
+                                                        <div
+                                                          className="text-[11px] text-slate-500 truncate"
+                                                          title={obDet.descricao}
+                                                        >
+                                                          {obDet.descricao}
+                                                        </div>
+                                                      )}
+                                                      {obDet.motivoCancelamento && (
+                                                        <div
+                                                          className="text-[11px] text-rose-700 truncate"
+                                                          title={obDet.motivoCancelamento}
+                                                        >
+                                                          Cancel.: {obDet.motivoCancelamento}
+                                                        </div>
+                                                      )}
+                                                    </div>
+                                                  ) : (
+                                                    <span className="text-slate-400">—</span>
+                                                  )}
+                                                </td>
+                                              )}
+                                              <td className="py-2.5 px-3 whitespace-nowrap">
+                                                <StatusDot
+                                                  tone={getSituationTone(despesa.grupoSituacaoPp)}
+                                                  label={despesa.situacaoPp || 'Sem vínculo'}
+                                                  title={
+                                                    despesa.situacaoPpDescricao ||
+                                                    'Sem vínculo na Base de PPs'
+                                                  }
+                                                />
                                               </td>
-                                              <td className="py-2.5 px-3 text-right font-mono font-bold text-emerald-950 tabular-nums">
+                                              <td className="py-2.5 px-3 text-right font-semibold text-teal-800 text-xs tabular-nums whitespace-nowrap">
                                                 {formatBRL(despesa.valor)}
                                               </td>
                                             </tr>
@@ -1748,55 +2065,45 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
               )}
             </tbody>
 
-            {/* Table Footer: Totals */}
             {filteredSuppliers.length > 0 && (
-              <tfoot className="sticky bottom-0 z-20 bg-slate-100/95 backdrop-blur-xs border-t-2 border-slate-300 font-black text-slate-900 text-xs">
+              <tfoot className={DATA_TABLE_CLASSES.tfoot}>
                 <tr>
-                  <td className="py-3.5 px-3 text-center text-slate-400">
-                    Σ
+                  <td className="py-3.5 px-3 text-center text-slate-500 text-xs">Σ</td>
+                  <td className="py-3.5 px-4 text-xs font-semibold text-slate-800">
+                    Total consolidado ({filteredSuppliers.length} fornecedores)
                   </td>
-                  <td className="py-3.5 px-4 uppercase text-[11px] tracking-wider">
-                    TOTAL CONSOLIDADO ({filteredSuppliers.length} fornecedores)
-                  </td>
-                  <td className="py-3.5 px-4 text-slate-400">
-                    —
-                  </td>
-                  <td className="py-3.5 px-4 text-center font-mono font-bold text-slate-800">
+                  <td className="py-3.5 px-4 text-slate-400 text-xs">—</td>
+                  <td className="py-3.5 px-4 text-center text-xs font-semibold text-slate-800 tabular-nums">
                     {columnTotals.totalOrdens} {columnTotals.totalOrdens === 1 ? 'ordem' : 'ordens'}
                   </td>
-                  <td className="py-3.5 px-4 text-right tabular-nums font-black text-emerald-950">
-                    <span className="inline-block px-3 py-1 rounded-lg bg-emerald-200/80 border border-emerald-300 font-mono font-black text-emerald-950 shadow-2xs">
-                      {formatBRL(columnTotals.totalPagoNoMes)}
-                    </span>
+                  <td className="py-3.5 px-4 text-right tabular-nums text-sm font-semibold text-teal-800">
+                    {formatBRL(columnTotals.totalPagoNoMes)}
                   </td>
-                  <td className="py-3.5 px-4 text-center text-slate-400">
-                    —
-                  </td>
+                  <td className="py-3.5 px-4 text-center text-slate-400 text-xs">—</td>
                 </tr>
               </tfoot>
             )}
           </table>
         </div>
 
-        {/* Pagination Bar */}
         {pageSize > 0 && totalPages > 1 && (
-          <div className="p-4 border-t border-slate-100 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs bg-slate-50/50">
-            <span className="text-slate-500 font-medium">
+          <div className="px-4 py-3 border-t border-slate-100 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs bg-slate-50/70">
+            <span className="text-slate-600">
               Exibindo {filteredSuppliers.length.toLocaleString('pt-BR')} fornecedores
             </span>
 
-            <div className="flex items-center gap-1 font-bold">
+            <div className="flex items-center gap-1.5 font-medium">
               <button
                 type="button"
                 onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
                 disabled={currentPage === 1}
-                className="p-1.5 rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
-                title="Página Anterior"
+                aria-label="Página anterior"
+                className="p-1.5 rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
               >
                 <ChevronLeft className="w-4 h-4" />
               </button>
 
-              <span className="px-3 py-1 bg-white border border-slate-200 text-slate-800 rounded-lg">
+              <span className="px-3 py-1 bg-white border border-slate-200 text-slate-800 rounded-lg tabular-nums">
                 Página {currentPage} de {totalPages}
               </span>
 
@@ -1804,15 +2111,15 @@ export const PagamentosPorFonteView: React.FC<PagamentosPorFonteViewProps> = ({
                 type="button"
                 onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
                 disabled={currentPage === totalPages}
-                className="p-1.5 rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
-                title="Próxima Página"
+                aria-label="Próxima página"
+                className="p-1.5 rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
               >
                 <ChevronRightIcon className="w-4 h-4" />
               </button>
             </div>
           </div>
         )}
-      </div>
+      </SectionCard>
     </div>
   );
 };

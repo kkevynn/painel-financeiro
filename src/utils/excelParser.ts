@@ -6,6 +6,7 @@ import {
   classifySituacaoSigef,
   contaComoPago,
   evaluatePPInProgress,
+  isAoValida,
   PPNC_ALERTA_DIAS,
   SituacaoSigefGrupo,
 } from './situacoesSigef';
@@ -460,8 +461,8 @@ export function evaluatePPProntaAO(params: {
   });
 
   return {
-    isAO: res.classification.isEmAndamento,
-    isValid: res.countsAsEmAndamento,
+    isAO: res.classification.sigla === 'AO',
+    isValid: res.countsAsAo,
     isAPagar: res.countsAsAPagar,
     missingFields: res.missingFields,
     reasonLabel: res.reason,
@@ -2897,6 +2898,10 @@ export function cleanDigits(val: any): string {
 
 export function formatCnpjOrCpf(input: string): string {
   if (!input) return 'N/I';
+  const ugMatch = String(input).trim().match(/\b(?:UG\s*)?(\d{6}-\d{5})\b/i);
+  if (ugMatch) {
+    return `UG ${ugMatch[1]}`;
+  }
   const clean = cleanDigits(input);
   if (clean.length === 14) {
     return clean.replace(/^(\d{2})(\d{3})(\d{3})(\d{4})(\d{2})$/, '$1.$2.$3/$4-$5');
@@ -2922,7 +2927,7 @@ export function formatCnpjOrCpf(input: string): string {
   return input.trim();
 }
 
-// Parse CNPJ and Name using Regex from string like "08.234.112/0001-45 - HOSPITAL SANTA MARIA LTDA"
+// Parse CNPJ, UG (Unidade Gestora) and Name using Regex from string like "08.234.112/0001-45 - HOSPITAL SANTA MARIA LTDA"
 export function parseFavorecidoField(rawInput: any): { cnpj: string; name: string } {
   if (rawInput === null || rawInput === undefined) {
     return { cnpj: 'N/I', name: 'NÃO INFORMADO' };
@@ -2930,6 +2935,21 @@ export function parseFavorecidoField(rawInput: any): { cnpj: string; name: strin
 
   const str = String(rawInput).trim();
   if (!str) return { cnpj: 'N/I', name: 'NÃO INFORMADO' };
+
+  // 0. Código de Unidade Gestora (UG): 6 dígitos + hífen + 5 dígitos (ex.: 220500-00001 ou UG 220500-00001)
+  const ugRegex = /\b(?:UG\s*)?(\d{6}-\d{5})\b/i;
+  const ugMatch = str.match(ugRegex);
+  if (ugMatch) {
+    let cleanName = str
+      .replace(ugMatch[0], '')
+      .replace(/^[\s\-\/\:\.\,]+|[\s\-\/\:\.\,]+$/g, '')
+      .trim();
+    if (!cleanName) cleanName = str;
+    return {
+      cnpj: `UG ${ugMatch[1]}`,
+      name: cleanName.toUpperCase(),
+    };
+  }
 
   // 1. Full or shortened formatted CNPJ: 00.000.000/0000-00 or 00.000.000/0000
   const cnpjFormattedRegex = /(\d{2}\.\d{3}\.\d{3}\/\d{4}-?\d{2}|\d{2}\.\d{3}\.\d{3}\/\d{4})/;
@@ -3563,6 +3583,8 @@ export function processUploadedFiles(
       grandTotalCount: 0,
       totalBasePps: 0,
       totalPpProntas: 0,
+      totalOutrasObsEmTransito: 0,
+      countOutrasObsEmTransito: 0,
       totalAPagarSemOb: 0,
       countAPagarSemOb: 0,
       totalProblemaBanco: 0,
@@ -3603,6 +3625,7 @@ export function processUploadedFiles(
   let staleQueueNlCount = 0;
   let staleQueueNlValue = 0;
   let totalQueueNlCount = 0;
+  let basePpsSemSituacao = false;
 
   // Canonical transaction store across all files:
   // Ensures that when the user keeps previous files loaded, identical records/documents (PP, OB, NL)
@@ -3625,6 +3648,7 @@ export function processUploadedFiles(
       isAO: boolean;
       enviadaInfo: ReturnType<typeof isSituacaoEnviadaBanco>;
       isPPProntaValida: boolean;
+      isOutraObEmTransitoValida: boolean;
       isAPagarValida: boolean;
       hasAllSixColumns: boolean;
       fileHasSituacaoValues: boolean;
@@ -3718,6 +3742,9 @@ export function processUploadedFiles(
     }
 
     const isBasePpsStage = stage === 'base_pps' || stage === 'pp_prontas';
+    if (isBasePpsStage && file.rows.length > 0 && !fileHasSituacaoValues) {
+      basePpsSemSituacao = true;
+    }
     const fileTxOccurrences = new Map<string, number>();
 
     file.rows.forEach((row, rowIdx) => {
@@ -3959,18 +3986,20 @@ export function processUploadedFiles(
       }
 
       const sitClass = classifySituacaoSigef(rawSit, 'PP');
-      const ppEval = evaluatePPInProgress({
+      const ppEvalInput = {
         situacaoRaw: rawSit,
         numeroPP: rawNumero,
         ordemBancaria: rawOB,
         favorecido: rawFav,
         notaEmpenho: rawNE,
         valor: val,
-      });
+      };
+      const ppEval = evaluatePPInProgress(ppEvalInput);
 
-      const isAO = sitClass.isEmAndamento;
+      const isAO = sitClass.sigla === 'AO';
       const enviadaInfo = isSituacaoEnviadaBanco(rawSit);
-      const isPPProntaValida = ppEval.countsAsEmAndamento;
+      const isPPProntaValida = isAoValida(ppEvalInput);
+      const isOutraObEmTransitoValida = ppEval.countsAsOutrasObsEmTransito;
       const isAPagarValida = ppEval.countsAsAPagar;
       const isConclusivoPago = contaComoPago(sitClass);
       const isPagoAguardandoPp = sitClass.isPagoAguardandoPp;
@@ -4026,7 +4055,7 @@ export function processUploadedFiles(
       if (stage === 'nao_obedece' || stage === 'obedece') {
         shouldCountInTotals = true;
       } else if (stage === 'base_pps' || stage === 'pp_prontas') {
-        if (isPPProntaValida || !fileHasSituacaoValues) {
+        if (isPPProntaValida) {
           shouldCountInTotals = true;
         }
       } else if (!isConclusivoPago && !isPagoAguardandoPp && !sitClass.isEncerrada && !sitClass.isProblemaBanco) {
@@ -4060,21 +4089,23 @@ export function processUploadedFiles(
         if (!isObSourceFile && rawSit && rawSit !== '-' && rawSit !== '0') {
           existingTx.rawSit = String(rawSit);
           const updatedCls = classifySituacaoSigef(existingTx.rawSit, 'PP');
-          const updatedEval = evaluatePPInProgress({
+          const updatedEvalInput = {
             situacaoRaw: existingTx.rawSit,
             numeroPP: rawNumero || existingTx.rawNumero,
             ordemBancaria: rawOB || existingTx.rawOB,
             favorecido: rawFav || existingTx.name,
             notaEmpenho: rawNE || existingTx.rawNE,
             valor: existingTx.val,
-          });
+          };
+          const updatedEval = evaluatePPInProgress(updatedEvalInput);
           existingTx.situacaoGrupo = updatedCls.grupo;
           existingTx.situacaoSigla = updatedCls.sigla;
-          existingTx.isAO = updatedCls.isEmAndamento;
+          existingTx.isAO = updatedCls.sigla === 'AO';
           existingTx.enviadaInfo = isSituacaoEnviadaBanco(existingTx.rawSit);
           existingTx.isConclusivoPago = contaComoPago(updatedCls);
           existingTx.isPagoAguardandoPp = updatedCls.isPagoAguardandoPp;
-          existingTx.isPPProntaValida = updatedEval.countsAsEmAndamento;
+          existingTx.isPPProntaValida = isAoValida(updatedEvalInput);
+          existingTx.isOutraObEmTransitoValida = updatedEval.countsAsOutrasObsEmTransito;
           existingTx.isAPagarValida = updatedEval.countsAsAPagar;
         }
 
@@ -4122,6 +4153,7 @@ export function processUploadedFiles(
           isAO,
           enviadaInfo,
           isPPProntaValida,
+          isOutraObEmTransitoValida,
           isAPagarValida,
           hasAllSixColumns,
           fileHasSituacaoValues,
@@ -4145,6 +4177,8 @@ export function processUploadedFiles(
 
   let totalBasePps = 0;
   let totalPpProntas = 0;
+  let totalOutrasObsEmTransito = 0;
+  let countOutrasObsEmTransito = 0;
   let totalAPagarSemOb = 0;
   let countAPagarSemOb = 0;
   let totalProblemaBanco = 0;
@@ -4188,6 +4222,9 @@ export function processUploadedFiles(
         totalPpProntas += val;
         countPpProntasAO += 1;
         shouldCountInTotals = true;
+      } else if (tx.isOutraObEmTransitoValida) {
+        totalOutrasObsEmTransito += val;
+        countOutrasObsEmTransito += 1;
       } else if (tx.isAPagarValida) {
         totalAPagarSemOb += val;
         countAPagarSemOb += 1;
@@ -4209,10 +4246,6 @@ export function processUploadedFiles(
           ppncAntigasCount += 1;
           ppncAntigasValue += val;
         }
-      } else if (!fileHasSituacaoValues) {
-        totalBasePps += val;
-        totalPpProntas += val;
-        shouldCountInTotals = true;
       }
       if (txContaComoPago) {
         totalEnviadasBanco += val;
@@ -4261,6 +4294,8 @@ export function processUploadedFiles(
         countPagoAno: 0,
         aPagarSemObValue: 0,
         aPagarSemObCount: 0,
+        outrasObsEmTransitoValue: 0,
+        outrasObsEmTransitoCount: 0,
         problemaBancoValue: 0,
         problemaBancoCount: 0,
         pagoAguardandoPpValue: 0,
@@ -4333,12 +4368,14 @@ export function processUploadedFiles(
     } else if (stage === 'obedece') {
       supplierMap[groupKey].liqObedeceValue += val;
     } else if (stage === 'base_pps' || stage === 'pp_prontas') {
-      if (tx.isPPProntaValida || !fileHasSituacaoValues) {
+      if (tx.isPPProntaValida) {
         supplierMap[groupKey].basePpsValue = (supplierMap[groupKey].basePpsValue || 0) + val;
         supplierMap[groupKey].ppProntasValue += val;
-      }
-      if (tx.isPPProntaValida) {
         supplierMap[groupKey].countPpProntasAO = (supplierMap[groupKey].countPpProntasAO || 0) + 1;
+      }
+      if (tx.isOutraObEmTransitoValida) {
+        supplierMap[groupKey].outrasObsEmTransitoValue = (supplierMap[groupKey].outrasObsEmTransitoValue || 0) + val;
+        supplierMap[groupKey].outrasObsEmTransitoCount = (supplierMap[groupKey].outrasObsEmTransitoCount || 0) + 1;
       }
       if (tx.isAPagarValida) {
         supplierMap[groupKey].aPagarSemObValue = (supplierMap[groupKey].aPagarSemObValue || 0) + val;
@@ -4513,6 +4550,10 @@ export function processUploadedFiles(
       target.countEnviadasBanco = (target.countEnviadasBanco || 0) + (source.countEnviadasBanco || 0);
       target.aPagarSemObValue = (target.aPagarSemObValue || 0) + (source.aPagarSemObValue || 0);
       target.aPagarSemObCount = (target.aPagarSemObCount || 0) + (source.aPagarSemObCount || 0);
+      target.outrasObsEmTransitoValue =
+        (target.outrasObsEmTransitoValue || 0) + (source.outrasObsEmTransitoValue || 0);
+      target.outrasObsEmTransitoCount =
+        (target.outrasObsEmTransitoCount || 0) + (source.outrasObsEmTransitoCount || 0);
       target.problemaBancoValue = (target.problemaBancoValue || 0) + (source.problemaBancoValue || 0);
       target.problemaBancoCount = (target.problemaBancoCount || 0) + (source.problemaBancoCount || 0);
       target.pagoAguardandoPpValue = (target.pagoAguardandoPpValue || 0) + (source.pagoAguardandoPpValue || 0);
@@ -4610,6 +4651,8 @@ export function processUploadedFiles(
     grandTotalCount,
     totalBasePps,
     totalPpProntas,
+    totalOutrasObsEmTransito,
+    countOutrasObsEmTransito,
     totalAPagarSemOb,
     countAPagarSemOb,
     totalProblemaBanco,
@@ -4635,6 +4678,9 @@ export function processUploadedFiles(
       ppncSemDataValue,
       aPagarSemObCount: countAPagarSemOb,
       aPagarSemObValue: totalAPagarSemOb,
+      outrasObsEmTransitoCount: countOutrasObsEmTransito,
+      outrasObsEmTransitoValue: totalOutrasObsEmTransito,
+      basePpsSemSituacao,
       onlyInOlderBasePpsCount: basePpsSelection.onlyInOlderCount,
       onlyInOlderBasePpsValue: basePpsSelection.onlyInOlderValue,
       staleQueueNlCount,

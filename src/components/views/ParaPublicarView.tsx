@@ -5,20 +5,27 @@ import {
   FileSpreadsheet,
   FileText,
   Search,
-  Filter,
-  CheckCircle2,
-  AlertCircle,
   Building,
   DollarSign,
   Layers,
-  ArrowUpDown,
-  Download,
 } from 'lucide-react';
 import { loadXlsx, loadJsPdf } from '../../utils/lazyLibs';
 import { paraPublicarService, ItemParaPublicar } from '../../utils/paraPublicarService';
 import { formatBRL } from '../../utils/excelParser';
 import { resolveCnpj } from '../../utils/appKnowledgeDirectory';
 import { extractSigefSituacaoSigla } from '../../utils/sigefUtils';
+import {
+  PageHeader,
+  KpiCard,
+  SectionCard,
+  DATA_TABLE_CLASSES,
+  Badge,
+  StatusDot,
+  EmptyState,
+  InlineAlert,
+  UiButton,
+  formatCompactBRL,
+} from '../common/ui';
 
 export const ParaPublicarView: React.FC = () => {
   const [items, setItems] = useState<ItemParaPublicar[]>(paraPublicarService.getItems());
@@ -183,109 +190,143 @@ export const ParaPublicarView: React.FC = () => {
 
   return (
     <div className="space-y-6 animate-in fade-in-50 duration-200">
-      {/* Top Banner / KPIs */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        {/* Total Liquidações */}
-        <div className="bg-white rounded-2xl p-5 border border-slate-200 shadow-xs flex items-center justify-between">
-          <div>
-            <span className="text-xs font-bold uppercase tracking-wider text-slate-500 block">
-              Liquidações na Fila
-            </span>
-            <span className="text-2xl font-black text-slate-900 mt-1 block">
-              {items.length}
-            </span>
-            <span className="text-[11px] text-emerald-600 font-semibold block mt-0.5">
-              Prontas para publicação
-            </span>
-          </div>
-          <div className="w-12 h-12 rounded-2xl bg-emerald-50 text-emerald-600 border border-emerald-200 flex items-center justify-center">
-            <Send className="w-6 h-6" />
-          </div>
-        </div>
+      <PageHeader
+        title="Para Publicar"
+        subtitle="Liquidações selecionadas para envio à publicação no Diário Oficial (DOE)."
+        actions={
+          <>
+            <UiButton
+              variant="secondary"
+              size="sm"
+              onClick={handleExportPdf}
+              disabled={items.length === 0}
+              title="Exportar relação em PDF"
+            >
+              <FileText className="w-4 h-4 text-rose-600" />
+              <span>Exportar PDF</span>
+            </UiButton>
+            <UiButton
+              variant="primary"
+              size="sm"
+              onClick={handleExportExcel}
+              disabled={items.length === 0}
+              title="Exportar relação em Excel"
+            >
+              <FileSpreadsheet className="w-4 h-4" />
+              <span>Exportar Excel</span>
+            </UiButton>
+          </>
+        }
+        moreActions={
+          items.length > 0
+            ? [
+                {
+                  id: 'clear-queue',
+                  label: 'Limpar fila de publicação',
+                  description: 'Remove todas as liquidações selecionadas',
+                  icon: <Trash2 className="w-4 h-4" />,
+                  danger: true,
+                  onClick: () => setConfirmClear(true),
+                },
+              ]
+            : undefined
+        }
+      />
 
-        {/* Total Bruto */}
-        <div className="bg-white rounded-2xl p-5 border border-slate-200 shadow-xs flex items-center justify-between">
-          <div>
-            <span className="text-xs font-bold uppercase tracking-wider text-slate-500 block">
-              Valor Total Bruto
-            </span>
-            <span className="text-xl sm:text-2xl font-black font-mono text-emerald-700 mt-1 block truncate max-w-[200px]" title={formatBRL(totalValue)}>
-              {formatBRL(totalValue)}
-            </span>
-            <span className="text-[11px] text-slate-500 block mt-0.5">
-              Soma das NLs selecionadas
-            </span>
-          </div>
-          <div className="w-12 h-12 rounded-2xl bg-slate-900 text-emerald-400 border border-slate-800 flex items-center justify-center">
-            <DollarSign className="w-6 h-6" />
-          </div>
-        </div>
-
-        {/* Fornecedores Únicos */}
-        <div className="bg-white rounded-2xl p-5 border border-slate-200 shadow-xs flex items-center justify-between">
-          <div>
-            <span className="text-xs font-bold uppercase tracking-wider text-slate-500 block">
-              Fornecedores Únicos
-            </span>
-            <span className="text-2xl font-black text-slate-900 mt-1 block">
-              {uniqueSuppliersCount}
-            </span>
-            <span className="text-[11px] text-slate-500 block mt-0.5">
-              Empresas distintas
-            </span>
-          </div>
-          <div className="w-12 h-12 rounded-2xl bg-blue-50 text-blue-600 border border-blue-200 flex items-center justify-center">
-            <Building className="w-6 h-6" />
-          </div>
-        </div>
-
-        {/* Distribuição por Origem */}
-        <div className="bg-white rounded-2xl p-5 border border-slate-200 shadow-xs flex flex-col justify-between">
-          <div>
-            <span className="text-xs font-bold uppercase tracking-wider text-slate-500 block">
-              Origem dos Dados
-            </span>
-            <div className="flex items-center gap-2 mt-2 flex-wrap">
-              {Object.entries(sourceCounts).map(([src, count]) => (
-                <span
-                  key={src}
-                  className="px-2 py-0.5 bg-slate-100 text-slate-700 border border-slate-200 rounded-md text-[11px] font-bold"
-                >
-                  {src}: {count}
-                </span>
-              ))}
-              {Object.keys(sourceCounts).length === 0 && (
-                <span className="text-xs text-slate-400 italic">Nenhum item</span>
-              )}
+      {confirmClear && (
+        <InlineAlert
+          tipo="aviso"
+          title="Confirmar limpeza da fila"
+          action={
+            <div className="flex items-center gap-2">
+              <UiButton variant="secondary" size="sm" onClick={() => setConfirmClear(false)}>
+                Cancelar
+              </UiButton>
+              <UiButton variant="danger" size="sm" onClick={handleClearAll}>
+                Confirmar limpeza
+              </UiButton>
             </div>
-          </div>
-        </div>
+          }
+        >
+          Tem certeza que deseja remover todas as {items.length} liquidações da fila de publicação?
+        </InlineAlert>
+      )}
+
+      {/* KPIs */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <KpiCard
+          label="Liquidações na fila"
+          value={items.length.toLocaleString('pt-BR')}
+          support="Prontas para publicação"
+          tone="emerald"
+          icon={<Send className="w-4 h-4" />}
+        />
+
+        <KpiCard
+          label="Valor total bruto"
+          value={formatCompactBRL(totalValue, 100_000_000)}
+          fullValue={formatBRL(totalValue)}
+          support="Soma das NLs selecionadas"
+          tone="teal"
+          icon={<DollarSign className="w-4 h-4" />}
+        />
+
+        <KpiCard
+          label="Fornecedores únicos"
+          value={uniqueSuppliersCount.toLocaleString('pt-BR')}
+          support="Empresas distintas"
+          tone="sky"
+          icon={<Building className="w-4 h-4" />}
+        />
+
+        <KpiCard
+          label="Origem dos dados"
+          value={Object.keys(sourceCounts).length.toLocaleString('pt-BR')}
+          support={
+            Object.keys(sourceCounts).length > 0 ? (
+              <div className="flex items-center gap-1.5 flex-wrap mt-1">
+                {Object.entries(sourceCounts).map(([src, count]) => (
+                  <Badge key={src} tone="slate">
+                    {src}: {count}
+                  </Badge>
+                ))}
+              </div>
+            ) : (
+              'Nenhum item na fila'
+            )
+          }
+          tone="slate"
+          icon={<Layers className="w-4 h-4" />}
+        />
       </div>
 
-      {/* Main Content Card */}
-      <div className="bg-white rounded-3xl border border-slate-200 shadow-xs overflow-hidden">
-        {/* Header toolbar */}
-        <div className="p-5 border-b border-slate-200 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-4">
-          <div className="flex items-center gap-2 flex-wrap">
-            <div className="relative w-full sm:w-72">
-              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+      {/* Tabela principal */}
+      <SectionCard
+        noPadding
+        title="Liquidações selecionadas"
+        subtitle={`${filteredItems.length} de ${items.length} itens exibidos`}
+        actions={
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative w-full sm:w-64">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 type="text"
                 value={searchTerm}
                 onChange={(e) => setSearchTerm(e.target.value)}
                 placeholder="Buscar por NL, fornecedor, CNPJ..."
-                className="w-full pl-9 pr-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
+                aria-label="Buscar liquidações na fila"
+                className="w-full pl-9 pr-3 py-1.5 bg-white border border-slate-200 rounded-lg text-sm text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-emerald-600/30 focus:border-emerald-600"
               />
             </div>
 
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-lg">
               <button
                 type="button"
                 onClick={() => setFilterSource('all')}
-                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
+                className={`px-2.5 py-1 rounded-md text-xs font-medium transition cursor-pointer ${
                   filterSource === 'all'
-                    ? 'bg-slate-900 text-white shadow-xs'
-                    : 'bg-white text-slate-600 hover:text-slate-900 border border-slate-200'
+                    ? 'bg-white text-slate-900 shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
                 Todas ({items.length})
@@ -293,10 +334,10 @@ export const ParaPublicarView: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setFilterSource('obedece')}
-                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
+                className={`px-2.5 py-1 rounded-md text-xs font-medium transition cursor-pointer ${
                   filterSource === 'obedece'
-                    ? 'bg-blue-700 text-white shadow-xs'
-                    : 'bg-white text-blue-700 hover:bg-blue-50 border border-blue-200'
+                    ? 'bg-white text-sky-800 shadow-2xs'
+                    : 'text-slate-600 hover:text-sky-700'
                 }`}
               >
                 Obedece
@@ -304,139 +345,78 @@ export const ParaPublicarView: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setFilterSource('nao_obedece')}
-                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
+                className={`px-2.5 py-1 rounded-md text-xs font-medium transition cursor-pointer ${
                   filterSource === 'nao_obedece'
-                    ? 'bg-amber-700 text-white shadow-xs'
-                    : 'bg-white text-amber-700 hover:bg-amber-50 border border-amber-200'
+                    ? 'bg-white text-amber-800 shadow-2xs'
+                    : 'text-slate-600 hover:text-amber-700'
                 }`}
               >
                 Não Obedece
               </button>
             </div>
           </div>
-
-          {/* Action buttons */}
-          <div className="flex items-center gap-2 flex-wrap justify-end">
-            <button
-              type="button"
-              onClick={handleExportPdf}
-              disabled={items.length === 0}
-              className="px-3.5 py-2 bg-red-600 hover:bg-red-500 disabled:opacity-40 text-white text-xs font-bold rounded-xl transition flex items-center gap-1.5 cursor-pointer shadow-xs active:scale-95"
-              title="Exportar relação em PDF"
-            >
-              <FileText className="w-3.5 h-3.5" />
-              <span>Exportar PDF</span>
-            </button>
-            <button
-              type="button"
-              onClick={handleExportExcel}
-              disabled={items.length === 0}
-              className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-xs font-bold rounded-xl transition flex items-center gap-1.5 cursor-pointer shadow-xs active:scale-95"
-              title="Exportar relação em Excel"
-            >
-              <FileSpreadsheet className="w-3.5 h-3.5" />
-              <span>Exportar Excel</span>
-            </button>
-            {items.length > 0 && (
-              confirmClear ? (
-                <div className="flex items-center gap-1.5 bg-red-50 border border-red-200 rounded-xl px-2.5 py-1.5">
-                  <span className="text-[11px] font-bold text-red-800">Limpar fila?</span>
-                  <button
-                    type="button"
-                    onClick={handleClearAll}
-                    className="px-2 py-0.5 bg-red-600 hover:bg-red-700 text-white rounded text-[10px] font-bold cursor-pointer"
-                  >
-                    Sim
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setConfirmClear(false)}
-                    className="px-2 py-0.5 bg-slate-200 hover:bg-slate-300 text-slate-700 rounded text-[10px] font-bold cursor-pointer"
-                  >
-                    Não
-                  </button>
-                </div>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => setConfirmClear(true)}
-                  className="px-3.5 py-2 bg-slate-100 hover:bg-red-50 text-slate-600 hover:text-red-600 text-xs font-bold rounded-xl transition flex items-center gap-1.5 border border-slate-200 hover:border-red-200 cursor-pointer active:scale-95"
-                  title="Limpar todas as liquidações da fila"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  <span>Limpar Fila</span>
-                </button>
-              )
-            )}
-          </div>
-        </div>
-
-        {/* Table or Empty State */}
+        }
+      >
         {filteredItems.length === 0 ? (
-          <div className="p-12 text-center space-y-3">
-            <div className="w-14 h-14 rounded-2xl bg-slate-100 text-slate-400 flex items-center justify-center mx-auto">
-              <Send className="w-7 h-7" />
-            </div>
-            <h3 className="text-base font-bold text-slate-800">
-              Nenhuma liquidação selecionada para publicação
-            </h3>
-            <p className="text-xs text-slate-500 max-w-md mx-auto">
-              Para adicionar liquidações a esta fila, vá até a página inicial, clique no botão{' '}
-              <strong className="text-slate-700">"Extrato"</strong> do fornecedor correspondente e
-              marque a opção <strong className="text-slate-700">"Publicar"</strong> na coluna da tabela.
-            </p>
+          <div className="p-6">
+            <EmptyState
+              icon={<Send className="w-6 h-6" />}
+              title="Nenhuma liquidação selecionada para publicação"
+              description='Para adicionar liquidações a esta fila, abra o "Extrato" de um fornecedor no Painel Geral e marque a opção "Publicar" na tabela.'
+              className="border-0 shadow-none"
+            />
           </div>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse text-xs">
-              <thead>
-                <tr className="bg-slate-100/80 text-slate-700 font-extrabold uppercase tracking-wider border-b border-slate-200 text-[11px]">
-                  <th className="py-3 px-4 text-center w-12">#</th>
-                  <th className="py-3 px-4 w-44 font-mono">Nº LIQUIDAÇÃO</th>
-                  <th className="py-3 px-4 min-w-[240px]">FORNECEDOR</th>
-                  <th className="py-3 px-4 w-36">ORIGEM</th>
-                  <th className="py-3 px-4 w-28 text-center">FONTE</th>
-                  <th className="py-3 px-4 text-right w-36 font-mono">VALOR (R$)</th>
-                  <th className="py-3 px-4 text-center w-20">AÇÃO</th>
+          <div className={DATA_TABLE_CLASSES.container}>
+            <table className={DATA_TABLE_CLASSES.table}>
+              <thead className={DATA_TABLE_CLASSES.thead}>
+                <tr>
+                  <th className={`${DATA_TABLE_CLASSES.th} text-center w-12`}>#</th>
+                  <th className={`${DATA_TABLE_CLASSES.th} w-44`}>Nº liquidação</th>
+                  <th className={`${DATA_TABLE_CLASSES.th} min-w-[240px]`}>Fornecedor</th>
+                  <th className={`${DATA_TABLE_CLASSES.th} w-40`}>Origem</th>
+                  <th className={`${DATA_TABLE_CLASSES.th} w-28 text-center`}>Fonte</th>
+                  <th className={`${DATA_TABLE_CLASSES.thRight} w-40`}>Valor (R$)</th>
+                  <th className={`${DATA_TABLE_CLASSES.th} text-center w-20`}>Ação</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100 font-medium">
+              <tbody className={DATA_TABLE_CLASSES.tbody}>
                 {filteredItems.map((item, idx) => (
-                  <tr key={item.id} className="hover:bg-slate-50 transition-colors">
-                    <td className="py-3 px-4 text-center font-mono text-[11px] text-slate-400 border-r border-slate-100">
+                  <tr key={item.id} className={DATA_TABLE_CLASSES.tr}>
+                    <td className={`${DATA_TABLE_CLASSES.td} text-center text-xs text-slate-500 tabular-nums`}>
                       {idx + 1}
                     </td>
-                    <td className="py-3 px-4 font-mono font-bold text-slate-900 border-r border-slate-100">
-                      <span className="bg-slate-100 px-2 py-0.5 rounded border border-slate-200 text-[11px] font-bold text-slate-900">
-                        {item.documentNumber.startsWith('NL') ? item.documentNumber : `NL ${item.documentNumber}`}
-                      </span>
+                    <td className={`${DATA_TABLE_CLASSES.td} font-mono text-xs font-medium text-slate-900 whitespace-nowrap`}>
+                      {item.documentNumber.startsWith('NL') ? item.documentNumber : `NL ${item.documentNumber}`}
                     </td>
-                    <td className="py-3 px-4 border-r border-slate-100">
-                      <div className="flex flex-col">
-                        <span className="font-bold text-slate-900 text-xs">
+                    <td className={DATA_TABLE_CLASSES.td}>
+                      <div className="flex flex-col gap-0.5">
+                        <span className="font-medium text-slate-900 text-sm">
                           {item.supplierName}
                         </span>
-                        <span className="text-[10px] text-slate-500 font-mono">
+                        <span className="text-xs text-slate-500 font-mono">
                           CNPJ: {item.cnpj || resolveCnpj(item.supplierName, item.documentNumber) || 'Não informado'}
                         </span>
                       </div>
                     </td>
-                    <td className="py-3 px-4 border-r border-slate-100">
-                      <span className="inline-block px-2 py-0.5 rounded-md text-[10px] font-bold bg-blue-50 text-blue-800 border border-blue-200">
-                        {item.sourceLabel || item.sourceType}
-                      </span>
+                    <td className={DATA_TABLE_CLASSES.td}>
+                      <StatusDot
+                        tone={item.sourceType === 'nao_obedece' ? 'amber' : 'sky'}
+                        label={item.sourceLabel || item.sourceType}
+                      />
                     </td>
-                    <td className="py-3 px-4 text-center font-mono font-bold text-slate-700 border-r border-slate-100 whitespace-nowrap">
+                    <td className={`${DATA_TABLE_CLASSES.td} text-center font-mono text-xs text-slate-700 whitespace-nowrap`}>
                       {item.fonteRecurso || '—'}
                     </td>
-                    <td className="py-3 px-4 text-right font-mono font-bold text-slate-900 border-r border-slate-100">
+                    <td className={`${DATA_TABLE_CLASSES.tdNum} font-medium text-slate-900`}>
                       {formatBRL(item.value)}
                     </td>
-                    <td className="py-3 px-4 text-center">
+                    <td className={`${DATA_TABLE_CLASSES.td} text-center`}>
                       <button
                         type="button"
                         onClick={() => paraPublicarService.removeItem(item.id)}
-                        className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition cursor-pointer"
+                        aria-label={`Remover ${item.documentNumber} da fila`}
+                        className="p-1.5 text-slate-500 hover:text-rose-700 hover:bg-rose-50 rounded-lg transition cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600/40"
                         title="Remover da fila"
                       >
                         <Trash2 className="w-4 h-4" />
@@ -445,23 +425,23 @@ export const ParaPublicarView: React.FC = () => {
                   </tr>
                 ))}
               </tbody>
-              <tfoot>
-                <tr className="bg-slate-100/90 font-black text-slate-900 border-t border-slate-200 text-xs">
-                  <td colSpan={5} className="py-3 px-4 text-right uppercase tracking-wider">
-                    Total Consolidado ({filteredItems.length} itens):
+              <tfoot className={DATA_TABLE_CLASSES.tfoot}>
+                <tr>
+                  <td colSpan={5} className="px-4 py-3 text-right text-xs font-semibold text-slate-700">
+                    Total consolidado ({filteredItems.length} itens):
                   </td>
-                  <td className="py-3 px-4 text-right font-mono text-emerald-800 text-sm">
+                  <td className="px-4 py-3 text-right font-mono text-sm font-semibold text-emerald-800 tabular-nums whitespace-nowrap">
                     {formatBRL(
                       filteredItems.reduce((sum, item) => sum + (Number(item.value) || 0), 0)
                     )}
                   </td>
-                  <td></td>
+                  <td />
                 </tr>
               </tfoot>
             </table>
           </div>
         )}
-      </div>
+      </SectionCard>
     </div>
   );
 };

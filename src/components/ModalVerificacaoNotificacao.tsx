@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   X,
   ArrowRight,
@@ -8,9 +8,10 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { ToastAlert, FileData } from '../types';
-import { formatBRL } from '../utils/excelParser';
+import { formatBRL, parseCurrencyValue } from '../utils/excelParser';
 import { toastAlertService } from '../utils/toastAlertService';
 import { isAdmin } from '../utils/authService';
+import { Badge, StatusDot, UiButton } from './common/ui';
 
 interface ModalVerificacaoNotificacaoProps {
   toast: ToastAlert | null;
@@ -65,6 +66,7 @@ export const ModalVerificacaoNotificacao: React.FC<ModalVerificacaoNotificacaoPr
   );
   const [observacao, setObservacao] = useState<string>(toast?.observacao || '');
   const [isSaved, setIsSaved] = useState(false);
+  const closeTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     if (toast) {
@@ -75,15 +77,24 @@ export const ModalVerificacaoNotificacao: React.FC<ModalVerificacaoNotificacaoPr
     }
   }, [toast]);
 
-  // Lock background scroll when open
+  // Lock background scroll and support Escape key when open
   useEffect(() => {
     if (!isOpen) return;
     const orig = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
     return () => {
       document.body.style.overflow = orig;
+      window.removeEventListener('keydown', onKeyDown);
+      if (closeTimerRef.current !== null) {
+        window.clearTimeout(closeTimerRef.current);
+        closeTimerRef.current = null;
+      }
     };
-  }, [isOpen]);
+  }, [isOpen, onClose]);
 
   if (!isOpen || !toast) return null;
 
@@ -92,14 +103,17 @@ export const ModalVerificacaoNotificacao: React.FC<ModalVerificacaoNotificacaoPr
 
   const handleSave = () => {
     if (!adminUser) return;
-    const parsedVal = valorStr ? parseFloat(valorStr.replace(',', '.')) : toast.valor;
+    const trimmedVal = valorStr.trim();
+    const parsedVal = trimmedVal ? parseCurrencyValue(trimmedVal) : toast.valor;
     onSaveAlteration(toast, {
       situacao: situacao.trim(),
-      valor: isNaN(parsedVal as number) ? toast.valor : parsedVal,
+      valor: typeof parsedVal === 'number' && Number.isFinite(parsedVal) && (parsedVal > 0 || trimmedVal === '0') ? parsedVal : toast.valor,
       observacao: observacao.trim(),
     });
     setIsSaved(true);
-    setTimeout(() => {
+    if (closeTimerRef.current !== null) window.clearTimeout(closeTimerRef.current);
+    closeTimerRef.current = window.setTimeout(() => {
+      closeTimerRef.current = null;
       setIsSaved(false);
       onClose();
     }, 800);
@@ -117,114 +131,127 @@ export const ModalVerificacaoNotificacao: React.FC<ModalVerificacaoNotificacaoPr
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs overscroll-contain animate-in fade-in duration-150"
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-[1px] overscroll-contain animate-in fade-in duration-150"
       onClick={onClose}
     >
       <div
-        className="bg-white rounded-2xl shadow-xl border border-slate-200 w-full max-w-lg overflow-hidden overscroll-contain animate-in zoom-in-95 duration-150"
+        className="bg-white rounded-xl shadow-2xl border border-slate-200 w-full max-w-lg overflow-hidden overscroll-contain animate-in zoom-in-95 duration-150"
         onClick={(e) => e.stopPropagation()}
         role="dialog"
         aria-modal="true"
+        aria-label={`Verificação de PP ${toast.pp || toast.ob || 'S/N'}`}
       >
         {/* Header */}
-        <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between bg-slate-900 text-white">
-          <div className="flex items-center gap-2.5">
-            <span
-              className={`w-2 h-2 rounded-full ${
-                isCritico ? 'bg-rose-500' : 'bg-emerald-400'
-              }`}
-            />
-            <h3 className="text-sm font-bold font-mono tracking-tight text-white">
+        <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-3 bg-white">
+          <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+            <h3 className="text-base font-semibold font-mono text-slate-900 truncate">
               PP {toast.pp || toast.ob || 'S/N'}
             </h3>
-            <span
-              className={`text-[10px] font-bold uppercase px-1.5 py-0.2 rounded ${
-                isCritico
-                  ? 'bg-rose-500/20 text-rose-300 border border-rose-500/30'
-                  : 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
-              }`}
-            >
-              {toast.situacaoNova || (isCritico ? 'Rejeitada' : 'Confirmada')}
-            </span>
+            <StatusDot
+              tone={isCritico ? 'rose' : 'teal'}
+              label={toast.situacaoNova || (isCritico ? 'Rejeitada' : 'Confirmada')}
+            />
           </div>
 
           <button
+            type="button"
             onClick={onClose}
-            className="p-1 rounded-lg text-slate-400 hover:text-white transition cursor-pointer"
+            className="p-1.5 rounded-lg border border-slate-200 text-slate-500 hover:text-slate-900 hover:bg-slate-50 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600/40"
             title="Fechar"
+            aria-label="Fechar verificação"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
         {/* Body */}
-        <div className="p-5 space-y-4 text-slate-800 text-xs">
-          
+        <div className="p-5 space-y-4 text-slate-800 text-sm">
           {/* Caixa Especial: Conciliação NL/PP - Confirmação da Transição NL -> PP/OB */}
           {(toast.requerValidacao || toast.nl || toast.isFonte600) && (
-            <div className="bg-gradient-to-br from-indigo-50 to-amber-50/60 rounded-xl p-4 border border-indigo-200/90 space-y-3">
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-extrabold text-indigo-950 flex items-center gap-1.5 text-xs">
-                  <ShieldCheck className="w-4 h-4 text-indigo-700 shrink-0" />
+            <div className="bg-sky-50/70 rounded-xl p-4 border border-sky-200 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-sky-950 flex items-center gap-1.5 text-sm">
+                  <ShieldCheck className="w-4 h-4 text-sky-700 shrink-0" />
                   <span>Auditoria de Transição (NL → PP/OB)</span>
                 </span>
                 {(toast.fonteRecurso || toast.isFonte600) && (
-                  <span className="text-[10px] font-black font-mono px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-950 border border-emerald-300">
-                    Fonte {toast.fonteRecurso || '—'}
-                  </span>
+                  <Badge tone="emerald">Fonte {toast.fonteRecurso || '—'}</Badge>
                 )}
               </div>
 
-              <div className="text-[11px] text-slate-700 leading-relaxed">
-                O sistema identificou a transição da <strong className="text-slate-900 font-mono">NL {toast.nl || 'S/N'}</strong> (Fase: {toast.etapaOrigem === 'obedece' ? 'Obedece' : toast.etapaOrigem === 'nao_obedece' ? 'Não Obedece' : 'Liquidação'}) para <strong className="text-slate-900 font-mono">PP {toast.pp || 'S/N'}{toast.ob ? ` / OB ${toast.ob}` : ''}</strong>.
+              <div className="text-xs text-slate-700 leading-relaxed">
+                O sistema identificou a transição da{' '}
+                <strong className="font-semibold text-slate-900 font-mono">
+                  NL {toast.nl || 'S/N'}
+                </strong>{' '}
+                (Fase:{' '}
+                {toast.etapaOrigem === 'obedece'
+                  ? 'Obedece'
+                  : toast.etapaOrigem === 'nao_obedece'
+                  ? 'Não Obedece'
+                  : 'Liquidação'}
+                ) para{' '}
+                <strong className="font-semibold text-slate-900 font-mono">
+                  PP {toast.pp || 'S/N'}
+                  {toast.ob ? ` / OB ${toast.ob}` : ''}
+                </strong>
+                .
               </div>
 
-              <div className="bg-white/80 rounded-lg p-2.5 border border-indigo-100 text-xs space-y-1">
+              <div className="bg-white rounded-lg p-3 border border-sky-200/80 text-xs space-y-1.5">
                 <div className="flex justify-between items-center text-slate-600">
                   <span>Valor na Liquidação (NL):</span>
-                  <span className="font-mono font-bold text-slate-800">
-                    {toast.valorNL !== undefined ? formatBRL(toast.valorNL) : toast.valor !== undefined ? formatBRL(toast.valor) : '-'}
+                  <span className="font-mono font-semibold text-slate-900 tabular-nums">
+                    {toast.valorNL !== undefined
+                      ? formatBRL(toast.valorNL)
+                      : toast.valor !== undefined
+                      ? formatBRL(toast.valor)
+                      : '-'}
                   </span>
                 </div>
                 <div className="flex justify-between items-center text-slate-600">
                   <span>Valor a Pagar / Pago (PP/OB):</span>
-                  <span className="font-mono font-bold text-emerald-700">
+                  <span className="font-mono font-semibold text-emerald-700 tabular-nums">
                     {toast.valor !== undefined ? formatBRL(toast.valor) : '-'}
                   </span>
                 </div>
               </div>
 
               {adminUser && (
-                <div className="pt-1 flex flex-col sm:flex-row items-center justify-between gap-2">
-                  <span className="text-[11px] font-bold text-indigo-950">
+                <div className="pt-1 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-sky-950">
                     Esta conversão está correta?
                   </span>
                   <div className="flex items-center gap-2 w-full sm:w-auto">
-                    <button
-                      type="button"
+                    <UiButton
+                      variant="primary"
+                      size="sm"
                       onClick={() => {
                         toastAlertService.confirmTransition(toast.id);
                         setIsSaved(true);
-                        setTimeout(() => {
+                        if (closeTimerRef.current !== null) window.clearTimeout(closeTimerRef.current);
+                        closeTimerRef.current = window.setTimeout(() => {
+                          closeTimerRef.current = null;
                           setIsSaved(false);
                           onClose();
                         }, 500);
                       }}
-                      className="flex-1 sm:flex-none px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-bold transition cursor-pointer shadow-xs active:scale-95 flex items-center justify-center gap-1"
+                      className="flex-1 sm:flex-none"
                     >
                       <Check className="w-3.5 h-3.5" />
                       <span>Sim, está correto</span>
-                    </button>
-                    <button
-                      type="button"
+                    </UiButton>
+                    <UiButton
+                      variant="danger"
+                      size="sm"
                       onClick={() => {
                         toastAlertService.rejectTransition(toast.id);
                         onClose();
                       }}
-                      className="flex-1 sm:flex-none px-3 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-300 rounded-lg text-xs font-bold transition cursor-pointer active:scale-95"
+                      className="flex-1 sm:flex-none"
                     >
                       <span>Não, rejeitar</span>
-                    </button>
+                    </UiButton>
                   </div>
                 </div>
               )}
@@ -232,14 +259,17 @@ export const ModalVerificacaoNotificacao: React.FC<ModalVerificacaoNotificacaoPr
           )}
 
           {/* Informações Principais */}
-          <div className="bg-slate-50 rounded-xl p-3.5 border border-slate-200/80 space-y-2.5">
+          <div className="bg-slate-50 rounded-xl p-4 border border-slate-200 space-y-3">
             <div className="flex items-start justify-between gap-2">
               <div className="min-w-0 flex-1">
-                <span className="font-bold text-slate-900 block truncate" title={toast.fornecedor}>
+                <span
+                  className="text-sm font-semibold text-slate-900 block truncate"
+                  title={toast.fornecedor}
+                >
                   {toast.fornecedor || 'Credor não identificado'}
                 </span>
                 {toast.cnpj && (
-                  <span className="text-[11px] font-mono text-slate-500">
+                  <span className="text-xs font-mono text-slate-500">
                     CNPJ: {toast.cnpj}
                   </span>
                 )}
@@ -249,34 +279,26 @@ export const ModalVerificacaoNotificacao: React.FC<ModalVerificacaoNotificacaoPr
                 <button
                   type="button"
                   onClick={handleAuditCompany}
-                  className="text-emerald-700 hover:text-emerald-800 font-semibold flex items-center gap-1 shrink-0 cursor-pointer text-[11px]"
+                  className="text-emerald-700 hover:text-emerald-800 font-medium flex items-center gap-1 shrink-0 cursor-pointer text-xs"
                   title="Abrir extrato do credor"
                 >
                   <span>Auditar</span>
-                  <ExternalLink className="w-3 h-3" />
+                  <ExternalLink className="w-3.5 h-3.5" />
                 </button>
               )}
             </div>
 
-            <div className="flex items-center justify-between pt-2 border-t border-slate-200/60 font-mono text-xs">
-              <div className="flex items-center gap-1.5">
-                <span className="px-1.5 py-0.5 rounded bg-slate-200 text-slate-700 font-bold">
-                  {toast.situacaoAnterior || 'AO'}
-                </span>
-                <ArrowRight className="w-3 h-3 text-slate-400" />
-                <span
-                  className={`px-1.5 py-0.5 rounded font-bold ${
-                    isCritico
-                      ? 'bg-rose-100 text-rose-800 border border-rose-200'
-                      : 'bg-emerald-100 text-emerald-800 border border-emerald-200'
-                  }`}
-                >
+            <div className="flex items-center justify-between pt-2.5 border-t border-slate-200 text-xs">
+              <div className="flex items-center gap-2 font-mono">
+                <Badge tone="slate">{toast.situacaoAnterior || 'AO'}</Badge>
+                <ArrowRight className="w-3.5 h-3.5 text-slate-400" />
+                <Badge tone={isCritico ? 'rose' : 'teal'}>
                   {toast.situacaoNova || 'N/I'}
-                </span>
+                </Badge>
               </div>
 
               {toast.valor !== undefined && toast.valor > 0 && (
-                <span className="font-bold text-slate-900 text-sm">
+                <span className="font-mono font-semibold text-slate-900 text-sm tabular-nums">
                   {formatBRL(toast.valor)}
                 </span>
               )}
@@ -288,13 +310,13 @@ export const ModalVerificacaoNotificacao: React.FC<ModalVerificacaoNotificacaoPr
             <div className="space-y-3 pt-1">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-[11px] font-bold text-slate-600 mb-1">
-                    Situação:
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Situação
                   </label>
                   <select
                     value={situacao}
                     onChange={(e) => setSituacao(e.target.value)}
-                    className="w-full bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs font-semibold text-slate-800 focus:ring-1 focus:ring-emerald-500 focus:border-emerald-500 transition cursor-pointer"
+                    className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-xs font-medium text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-600/30 focus:border-emerald-600 transition cursor-pointer"
                   >
                     {SITUACOES_SUGERIDAS.map((s) => (
                       <option key={s.value} value={s.value}>
@@ -308,56 +330,43 @@ export const ModalVerificacaoNotificacao: React.FC<ModalVerificacaoNotificacaoPr
                 </div>
 
                 <div>
-                  <label className="block text-[11px] font-bold text-slate-600 mb-1">
-                    Valor (R$):
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Valor (R$)
                   </label>
                   <input
                     type="text"
                     value={valorStr}
                     onChange={(e) => setValorStr(e.target.value)}
                     placeholder="0.00"
-                    className="w-full bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs font-mono font-bold text-slate-800 focus:ring-1 focus:ring-emerald-500 focus:border-emerald-500 transition"
+                    className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-xs font-mono font-semibold text-slate-800 tabular-nums focus:outline-none focus:ring-2 focus:ring-emerald-600/30 focus:border-emerald-600 transition"
                   />
                 </div>
               </div>
 
               <div>
-                <label className="block text-[11px] font-bold text-slate-600 mb-1">
-                  Observação (opcional):
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Observação (opcional)
                 </label>
                 <textarea
                   value={observacao}
                   onChange={(e) => setObservacao(e.target.value)}
                   placeholder="Motivo ou nota da alteração..."
                   rows={2}
-                  className="w-full bg-white border border-slate-300 rounded-lg p-2 text-xs text-slate-800 focus:ring-1 focus:ring-emerald-500 focus:border-emerald-500 transition resize-none"
+                  className="w-full bg-white border border-slate-300 rounded-lg p-2.5 text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-600/30 focus:border-emerald-600 transition resize-none"
                 />
               </div>
             </div>
           )}
-
         </div>
 
         {/* Footer */}
-        <div className="px-5 py-3 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-2">
-          <button
-            type="button"
-            onClick={onClose}
-            className="px-3 py-1.5 text-xs font-semibold text-slate-600 hover:text-slate-800 hover:bg-slate-200 rounded-lg transition cursor-pointer"
-          >
+        <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-2">
+          <UiButton variant="secondary" size="sm" onClick={onClose}>
             {adminUser ? 'Cancelar' : 'Fechar'}
-          </button>
+          </UiButton>
 
           {adminUser && (
-            <button
-              type="button"
-              onClick={handleSave}
-              className={`px-4 py-1.5 rounded-lg text-xs font-bold transition flex items-center gap-1.5 shadow-xs cursor-pointer ${
-                isSaved
-                  ? 'bg-emerald-600 text-white'
-                  : 'bg-emerald-700 hover:bg-emerald-800 text-white'
-              }`}
-            >
+            <UiButton variant="primary" size="sm" onClick={handleSave}>
               {isSaved ? (
                 <>
                   <Check className="w-3.5 h-3.5" />
@@ -369,7 +378,7 @@ export const ModalVerificacaoNotificacao: React.FC<ModalVerificacaoNotificacaoPr
                   <span>Salvar</span>
                 </>
               )}
-            </button>
+            </UiButton>
           )}
         </div>
       </div>

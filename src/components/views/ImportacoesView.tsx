@@ -15,6 +15,17 @@ import {
 import { FileData, DashboardMetrics, StageKey } from '../../types';
 import { UploadSection } from '../UploadSection';
 import { OrdemBancariaItem } from '../../utils/ordemBancariaParser';
+import { DataQualityAndStorageSection } from '../DataQualityAndStorageSection';
+import { ObDetalheImportCard } from '../ObDetalheImportCard';
+import { isAdmin } from '../../utils/authService';
+import {
+  PageHeader,
+  SectionCard,
+  DATA_TABLE_CLASSES,
+  Badge,
+  EmptyState,
+  UiButton,
+} from '../common/ui';
 
 interface ImportacoesViewProps {
   files: FileData[];
@@ -32,6 +43,7 @@ interface ImportacoesViewProps {
   ordensBancariasList?: OrdemBancariaItem[] | null;
   ordensBancariasFileName?: string;
   onUpdateOrdensBancariasList?: (list: OrdemBancariaItem[] | null, fileName?: string) => void;
+  onObDetalheChanged?: (message?: string) => void;
 }
 
 export const ImportacoesView: React.FC<ImportacoesViewProps> = ({
@@ -45,6 +57,8 @@ export const ImportacoesView: React.FC<ImportacoesViewProps> = ({
   isProcessing,
   metrics,
   onNavigateToTab,
+  ordensBancariasList,
+  onObDetalheChanged,
 }) => {
   const [isSaving, setIsSaving] = useState(false);
   const [justSaved, setJustSaved] = useState(false);
@@ -95,368 +109,375 @@ export const ImportacoesView: React.FC<ImportacoesViewProps> = ({
   };
 
   return (
-    <div className="space-y-8 pb-12">
-      {/* Banner / Title Header */}
-      <div className="bg-gradient-to-r from-slate-900 via-emerald-950 to-slate-900 rounded-2xl p-6 md:p-8 text-white shadow-xl relative overflow-hidden border border-slate-800">
-        <div className="relative z-10 flex flex-col md:flex-row md:items-center justify-between gap-6">
-          <div className="flex items-center gap-3">
-            <h2 className="text-2xl font-black text-white tracking-tight">
-              Central Única de Importações
-            </h2>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+    <div className="space-y-6 pb-12">
+      <PageHeader
+        title="Central de Importações"
+        subtitle="Envie planilhas do SIGEF, ajuste o mapeamento de colunas e inspecione os registros antes de consolidar."
+        actions={
+          <>
             {files.length > 0 && onSaveData && (
-              <button
+              <UiButton
+                variant="primary"
+                size="sm"
                 onClick={handleSaveClick}
                 disabled={isSaving || isProcessing}
-                className={`px-4 py-2 font-bold text-xs rounded-xl transition flex items-center gap-2 shadow-md shadow-emerald-950/20 active:scale-95 ${
-                  justSaved
-                    ? 'bg-emerald-600 text-white'
-                    : isSaving
-                    ? 'bg-emerald-900 text-emerald-200 cursor-wait'
-                    : 'bg-emerald-700 hover:bg-emerald-600 text-white cursor-pointer'
-                }`}
                 title="Salvar importações e verificar alertas"
               >
                 {isSaving ? (
                   <>
-                    <Loader2 className="w-4 h-4 animate-spin text-emerald-200" />
-                    <span>Salvando Importações...</span>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Salvando...</span>
                   </>
                 ) : justSaved ? (
                   <>
-                    <Check className="w-4 h-4 text-emerald-300" />
-                    <span>Importações Salvas!</span>
+                    <Check className="w-4 h-4" />
+                    <span>Importações salvas</span>
                   </>
                 ) : (
                   <>
                     <Save className="w-4 h-4" />
-                    <span>Salvar Importações</span>
+                    <span>Salvar importações</span>
                   </>
                 )}
-              </button>
+              </UiButton>
             )}
 
             {metrics.isProcessed && (
-              <button
+              <UiButton
+                variant="secondary"
+                size="sm"
                 onClick={() => onNavigateToTab('painel')}
-                className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-white font-bold text-xs rounded-xl transition flex items-center gap-2 cursor-pointer shadow-md"
               >
                 <span>Ver Painel Geral</span>
                 <ArrowRight className="w-4 h-4" />
-              </button>
+              </UiButton>
             )}
-          </div>
-        </div>
-      </div>
+          </>
+        }
+      />
 
       {/* Central Unified Upload Section */}
-      <div className="space-y-8">
-        <UploadSection
-          files={files}
-          onFileUpload={onFileUpload}
-          onRemoveFile={onRemoveFile}
-          onChangeFileStage={onChangeFileStage}
-          onProcessData={() => {
-            onProcessData();
-            setTimeout(() => onNavigateToTab('painel'), 300);
-          }}
-          onOpenColumnMapModal={onOpenColumnMapModal}
-          isProcessing={isProcessing}
-        />
+      <UploadSection
+        files={files}
+        onFileUpload={onFileUpload}
+        onRemoveFile={onRemoveFile}
+        onChangeFileStage={onChangeFileStage}
+        onProcessData={() => {
+          onProcessData();
+          setTimeout(() => onNavigateToTab('painel'), 300);
+        }}
+        onOpenColumnMapModal={onOpenColumnMapModal}
+        isProcessing={isProcessing}
+      />
 
-        {/* Sheet Row Data Preview Inspector */}
-        <div className="bg-white rounded-2xl p-6 shadow-xs border border-slate-200/90 space-y-4">
-          <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-slate-100 pb-4">
-            <div>
-              <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
-                <TableIcon className="w-5 h-5 text-emerald-600" />
-                <span>Inspeção Prévia e Mapeamento de Colunas</span>
-              </h3>
+      {/* Extrações mensais detalhadas de OBs e PPs (SIGEF) */}
+      <ObDetalheImportCard isAdmin={isAdmin()} onChanged={onObDetalheChanged} />
+
+      {/* Sheet Row Data Preview Inspector */}
+      <SectionCard
+        title={
+          <span className="inline-flex items-center gap-2">
+            <TableIcon className="w-4 h-4 text-emerald-700" />
+            <span>Inspeção prévia e mapeamento de colunas</span>
+          </span>
+        }
+        subtitle="Confira os cabeçalhos detectados e navegue pelos registros brutos da planilha selecionada."
+        actions={
+          files.length > 1 ? (
+            <div className="flex items-center gap-2">
+              <label htmlFor="preview-file-select" className="text-xs font-medium text-slate-600 shrink-0">
+                Planilha:
+              </label>
+              <select
+                id="preview-file-select"
+                value={activePreviewFile?.id || ''}
+                onChange={(e) => {
+                  setSelectedPreviewFileId(e.target.value);
+                  setPreviewPage(1);
+                  setPreviewSearch('');
+                }}
+                className="text-xs font-medium bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-600/30 focus:border-emerald-600 max-w-[260px] md:max-w-[360px] truncate cursor-pointer"
+              >
+                {files.map((f, idx) => (
+                  <option key={f.id} value={f.id}>
+                    {idx + 1}. {f.fileName} ({f.rows.length} registros)
+                  </option>
+                ))}
+              </select>
             </div>
-
-            {/* Seletor dinâmico de planilha / abas importadas */}
-            {files.length > 1 ? (
-              <div className="flex items-center gap-2 bg-slate-50 border border-slate-200 p-1.5 rounded-xl text-xs">
-                <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0 ml-1.5" />
-                <label htmlFor="preview-file-select" className="font-bold text-slate-700 shrink-0">
-                  Planilha:
-                </label>
-                <select
-                  id="preview-file-select"
-                  value={activePreviewFile?.id || ''}
-                  onChange={(e) => {
-                    setSelectedPreviewFileId(e.target.value);
-                    setPreviewPage(1);
-                    setPreviewSearch('');
-                  }}
-                  className="font-semibold bg-white border border-slate-300 rounded-lg px-2.5 py-1 text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500 max-w-[260px] md:max-w-[360px] truncate cursor-pointer shadow-2xs"
-                >
-                  {files.map((f, idx) => (
-                    <option key={f.id} value={f.id}>
-                      {idx + 1}. {f.fileName} ({f.rows.length} registros)
-                    </option>
-                  ))}
-                </select>
-              </div>
-            ) : activePreviewFile ? (
-              <div className="flex items-center gap-2 bg-slate-100 px-3 py-1.5 rounded-xl border border-slate-200 text-xs">
-                <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
-                <span className="font-bold text-slate-700">Arquivo de Referência:</span>
-                <span className="text-slate-900 font-medium truncate max-w-[240px]" title={activePreviewFile.fileName}>
-                  {activePreviewFile.fileName}
+          ) : activePreviewFile ? (
+            <Badge tone="slate" title={activePreviewFile.fileName}>
+              {activePreviewFile.fileName}
+            </Badge>
+          ) : undefined
+        }
+      >
+        {activePreviewFile ? (
+          <div className="space-y-4">
+            {/* Resumo das colunas mapeadas */}
+            <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-slate-600 bg-slate-50 px-3.5 py-3 rounded-xl border border-slate-200">
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
+                <span>
+                  <strong className="font-semibold text-slate-800">Arquivo:</strong> {activePreviewFile.fileName}
                 </span>
-              </div>
-            ) : null}
-          </div>
-
-          {/* Preview Table e Controles */}
-          {activePreviewFile ? (
-            <div className="space-y-4">
-              {/* Badges de Colunas Mapeadas */}
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 bg-slate-50 p-3 rounded-xl border border-slate-200 font-medium">
-                <div>
-                  <strong>Arquivo:</strong> {activePreviewFile.fileName}
-                </div>
-                <div>
-                  <strong>Total na Planilha:</strong> {activePreviewFile.rows.length}
-                </div>
+                <span>
+                  <strong className="font-semibold text-slate-800">Total na planilha:</strong>{' '}
+                  <span className="tabular-nums">{activePreviewFile.rows.length.toLocaleString('pt-BR')}</span>
+                </span>
                 {activePreviewFile.detectedObCol && (
-                  <div>
-                    <strong>Coluna OB:</strong>{' '}
-                    <span className="text-slate-900 font-bold">{activePreviewFile.detectedObCol}</span>
-                  </div>
+                  <span>
+                    <strong className="font-semibold text-slate-800">Coluna OB:</strong>{' '}
+                    <span className="text-slate-900 font-medium">{activePreviewFile.detectedObCol}</span>
+                  </span>
                 )}
                 {activePreviewFile.detectedFonteCol && (
-                  <div>
-                    <strong>Coluna Fonte:</strong>{' '}
-                    <span className="text-teal-700 font-bold">{activePreviewFile.detectedFonteCol}</span>
-                  </div>
+                  <span>
+                    <strong className="font-semibold text-slate-800">Coluna Fonte:</strong>{' '}
+                    <span className="text-teal-700 font-medium">{activePreviewFile.detectedFonteCol}</span>
+                  </span>
                 )}
-                <div>
-                  <strong>Coluna Favorecido:</strong>{' '}
-                  <span className="text-emerald-700 font-bold">{activePreviewFile.detectedFavorecidoCol || 'Automático'}</span>
-                </div>
-                <div>
-                  <strong>Coluna Valor R$:</strong>{' '}
-                  <span className="text-emerald-700 font-bold">{activePreviewFile.detectedValorCol || 'Automático'}</span>
-                </div>
+                <span>
+                  <strong className="font-semibold text-slate-800">Coluna Favorecido:</strong>{' '}
+                  <span className="text-emerald-700 font-medium">{activePreviewFile.detectedFavorecidoCol || 'Automático'}</span>
+                </span>
+                <span>
+                  <strong className="font-semibold text-slate-800">Coluna Valor R$:</strong>{' '}
+                  <span className="text-emerald-700 font-medium">{activePreviewFile.detectedValorCol || 'Automático'}</span>
+                </span>
                 {activePreviewFile.detectedPpCol && (
-                  <div>
-                    <strong>Coluna PP:</strong>{' '}
-                    <span className="text-blue-700 font-bold">{activePreviewFile.detectedPpCol}</span>
-                  </div>
+                  <span>
+                    <strong className="font-semibold text-slate-800">Coluna PP:</strong>{' '}
+                    <span className="text-sky-700 font-medium">{activePreviewFile.detectedPpCol}</span>
+                  </span>
                 )}
                 {activePreviewFile.detectedSituacaoCol && (
-                  <div>
-                    <strong>Coluna Situação:</strong>{' '}
-                    <span className="text-amber-700 font-bold">{activePreviewFile.detectedSituacaoCol}</span>
-                  </div>
+                  <span>
+                    <strong className="font-semibold text-slate-800">Coluna Situação:</strong>{' '}
+                    <span className="text-amber-700 font-medium">{activePreviewFile.detectedSituacaoCol}</span>
+                  </span>
                 )}
-                <button
-                  onClick={() => onOpenColumnMapModal(activePreviewFile.id)}
-                  className="px-3 py-1 bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg text-xs font-bold flex items-center gap-1 cursor-pointer transition shadow-xs"
-                >
-                  <Settings2 className="w-3.5 h-3.5" />
-                  <span>Ajustar Mapeamento</span>
-                </button>
               </div>
 
-              {/* Barra de Busca Rápida e Paginação Superior */}
-              <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 text-xs bg-slate-50/80 p-3 rounded-xl border border-slate-200">
-                <div className="flex items-center gap-2 flex-1 max-w-md relative">
-                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                  <input
-                    type="text"
-                    value={previewSearch}
-                    onChange={(e) => {
-                      setPreviewSearch(e.target.value);
+              <UiButton
+                variant="primary"
+                size="sm"
+                onClick={() => onOpenColumnMapModal(activePreviewFile.id)}
+              >
+                <Settings2 className="w-3.5 h-3.5" />
+                <span>Ajustar mapeamento</span>
+              </UiButton>
+            </div>
+
+            {/* Barra de Busca Rápida e Paginação Superior */}
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 text-xs bg-slate-50/70 p-3 rounded-xl border border-slate-200">
+              <div className="flex items-center gap-2 flex-1 max-w-md relative">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={previewSearch}
+                  onChange={(e) => {
+                    setPreviewSearch(e.target.value);
+                    setPreviewPage(1);
+                  }}
+                  placeholder="Filtrar dados nesta planilha..."
+                  aria-label="Filtrar dados na planilha selecionada"
+                  className="w-full pl-9 pr-8 py-1.5 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-600/30 focus:border-emerald-600 text-slate-800"
+                />
+                {previewSearch && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPreviewSearch('');
                       setPreviewPage(1);
                     }}
-                    placeholder="Filtrar dados nesta planilha..."
-                    className="w-full pl-9 pr-8 py-1.5 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500 text-slate-800 font-medium"
-                  />
-                  {previewSearch && (
-                    <button
-                      onClick={() => {
-                        setPreviewSearch('');
-                        setPreviewPage(1);
-                      }}
-                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
-                      title="Limpar busca"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
+                    aria-label="Limpar busca"
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+                    title="Limpar busca"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3 shrink-0">
+                <div className="flex items-center gap-1.5 text-slate-600">
+                  <span>Por página:</span>
+                  <select
+                    value={previewPageSize}
+                    onChange={(e) => {
+                      setPreviewPageSize(Number(e.target.value));
+                      setPreviewPage(1);
+                    }}
+                    aria-label="Registros por página"
+                    className="bg-white border border-slate-200 rounded-lg px-2 py-1 text-xs font-medium text-slate-700 focus:outline-none focus:ring-2 focus:ring-emerald-600/30 cursor-pointer"
+                  >
+                    <option value={50}>50</option>
+                    <option value={100}>100</option>
+                    <option value={250}>250</option>
+                    <option value={500}>500</option>
+                  </select>
+                </div>
+
+                <div className="text-slate-600 font-medium tabular-nums">
+                  {totalRows > 0 ? (
+                    <span>
+                      Exibindo <strong className="font-semibold text-slate-900">{startIndex + 1}–{endIndex}</strong> de{' '}
+                      <strong className="font-semibold text-slate-900">{totalRows}</strong>
+                      {previewSearch && ' (filtrados)'}
+                    </span>
+                  ) : (
+                    <span className="text-slate-500">0 registros</span>
                   )}
                 </div>
 
-                <div className="flex flex-wrap items-center gap-3 shrink-0">
-                  <div className="flex items-center gap-1.5 text-slate-600">
-                    <span className="text-slate-500 font-medium">Por página:</span>
-                    <select
-                      value={previewPageSize}
-                      onChange={(e) => {
-                        setPreviewPageSize(Number(e.target.value));
-                        setPreviewPage(1);
-                      }}
-                      className="bg-white border border-slate-300 rounded-lg px-2 py-1 text-xs font-bold text-slate-700 focus:outline-none focus:ring-2 focus:ring-emerald-500 cursor-pointer"
-                    >
-                      <option value={50}>50</option>
-                      <option value={100}>100</option>
-                      <option value={250}>250</option>
-                      <option value={500}>500</option>
-                    </select>
-                  </div>
-
-                  <div className="text-slate-600 font-semibold">
-                    {totalRows > 0 ? (
-                      <span>
-                        Exibindo <span className="font-mono font-bold text-slate-900">{startIndex + 1}–{endIndex}</span> de <span className="font-mono font-bold text-slate-900">{totalRows}</span>
-                        {previewSearch && ' (filtrados)'}
-                      </span>
-                    ) : (
-                      <span className="text-slate-400">0 registros</span>
-                    )}
-                  </div>
-
-                  <div className="flex items-center gap-1">
-                    <button
-                      onClick={() => setPreviewPage((p) => Math.max(1, p - 1))}
-                      disabled={currentPage <= 1}
-                      className="p-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed text-slate-700 transition"
-                      title="Página Anterior"
-                    >
-                      <ChevronLeft className="w-4 h-4" />
-                    </button>
-                    <span className="px-2 font-mono font-bold text-slate-800">
-                      {currentPage} / {totalPages}
-                    </span>
-                    <button
-                      onClick={() => setPreviewPage((p) => Math.min(totalPages, p + 1))}
-                      disabled={currentPage >= totalPages}
-                      className="p-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed text-slate-700 transition"
-                      title="Próxima Página"
-                    >
-                      <ChevronRight className="w-4 h-4" />
-                    </button>
-                  </div>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setPreviewPage((p) => Math.max(1, p - 1))}
+                    disabled={currentPage <= 1}
+                    aria-label="Página anterior"
+                    className="p-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed text-slate-700 transition cursor-pointer"
+                    title="Página anterior"
+                  >
+                    <ChevronLeft className="w-4 h-4" />
+                  </button>
+                  <span className="px-2 font-mono font-medium text-slate-800 tabular-nums">
+                    {currentPage} / {totalPages}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setPreviewPage((p) => Math.min(totalPages, p + 1))}
+                    disabled={currentPage >= totalPages}
+                    aria-label="Próxima página"
+                    className="p-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed text-slate-700 transition cursor-pointer"
+                    title="Próxima página"
+                  >
+                    <ChevronRight className="w-4 h-4" />
+                  </button>
                 </div>
               </div>
+            </div>
 
-              {/* Tabela com TODAS as colunas renderizadas e scroll horizontal fluido */}
-              <div className="overflow-x-auto border border-slate-200 rounded-xl max-h-[460px] shadow-2xs">
-                <table className="w-full text-left text-xs border-collapse">
-                  <thead className="bg-slate-100 text-slate-700 font-bold uppercase tracking-wider sticky top-0 z-10 border-b border-slate-200">
-                    <tr>
-                      <th className="py-2.5 px-3 border-r border-slate-200 w-14 text-center sticky left-0 bg-slate-100 z-20">#</th>
-                      {(activePreviewFile.headers || []).map((col, cIdx) => {
-                        const isObCol = col === activePreviewFile.detectedObCol;
-                        const isFonteCol = col === activePreviewFile.detectedFonteCol;
-                        const isFavCol = col === activePreviewFile.detectedFavorecidoCol;
-                        const isValCol = col === activePreviewFile.detectedValorCol;
-                        const isPpCol = col === activePreviewFile.detectedPpCol;
-                        const isSitCol = col === activePreviewFile.detectedSituacaoCol;
-                        const isHighlighted = isObCol || isFonteCol || isFavCol || isValCol || isPpCol || isSitCol;
+            {/* Tabela com todas as colunas */}
+            <div className="overflow-x-auto border border-slate-200 rounded-xl max-h-[460px]">
+              <table className={DATA_TABLE_CLASSES.table}>
+                <thead className={DATA_TABLE_CLASSES.thead}>
+                  <tr>
+                    <th className={`${DATA_TABLE_CLASSES.th} border-r border-slate-200 w-14 text-center sticky left-0 bg-slate-50 z-20`}>
+                      #
+                    </th>
+                    {(activePreviewFile.headers || []).map((col, cIdx) => {
+                      const isObCol = col === activePreviewFile.detectedObCol;
+                      const isFonteCol = col === activePreviewFile.detectedFonteCol;
+                      const isFavCol = col === activePreviewFile.detectedFavorecidoCol;
+                      const isValCol = col === activePreviewFile.detectedValorCol;
+                      const isPpCol = col === activePreviewFile.detectedPpCol;
+                      const isSitCol = col === activePreviewFile.detectedSituacaoCol;
+                      const isHighlighted = isObCol || isFonteCol || isFavCol || isValCol || isPpCol || isSitCol;
 
-                        return (
-                          <th
-                            key={`th_${col}_${cIdx}`}
-                            className={`py-2.5 px-3 border-r border-slate-200 whitespace-nowrap ${
-                              isHighlighted ? 'bg-emerald-100/90 text-emerald-950 font-black' : ''
-                            }`}
-                          >
-                            <div className="flex items-center gap-1.5">
-                              <span>{col}</span>
-                              {isObCol && <span className="text-[9px] bg-slate-800 text-white px-1.5 py-0.5 rounded font-mono">OB</span>}
-                              {isFonteCol && <span className="text-[9px] bg-teal-800 text-white px-1.5 py-0.5 rounded font-mono">Fonte</span>}
-                              {isFavCol && <span className="text-[9px] bg-emerald-700 text-white px-1.5 py-0.5 rounded font-mono">Credor</span>}
-                              {isValCol && <span className="text-[9px] bg-emerald-800 text-white px-1.5 py-0.5 rounded font-mono">Valor</span>}
-                              {isPpCol && <span className="text-[9px] bg-blue-700 text-white px-1.5 py-0.5 rounded font-mono">PP</span>}
-                              {isSitCol && <span className="text-[9px] bg-amber-700 text-white px-1.5 py-0.5 rounded font-mono">Situação</span>}
-                            </div>
-                          </th>
-                        );
-                      })}
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 font-mono">
-                    {paginatedRows.length === 0 ? (
-                      <tr>
-                        <td
-                          colSpan={(activePreviewFile.headers?.length || 0) + 1}
-                          className="py-8 text-center text-slate-400 italic font-sans"
+                      return (
+                        <th
+                          key={`th_${col}_${cIdx}`}
+                          className={`${DATA_TABLE_CLASSES.th} border-r border-slate-200 ${
+                            isHighlighted ? 'bg-emerald-50 text-emerald-900' : ''
+                          }`}
                         >
-                          Nenhum registro encontrado para o termo pesquisado.
-                        </td>
-                      </tr>
-                    ) : (
-                      paginatedRows.map((row, idx) => {
-                        const rowNum = startIndex + idx + 1;
-                        return (
-                          <tr key={`row_${rowNum}_${idx}`} className="hover:bg-slate-50/80 transition-colors">
-                            <td className="py-2 px-3 text-slate-400 border-r border-slate-100 text-[10px] text-center sticky left-0 bg-white hover:bg-slate-50 font-sans">
-                              {rowNum}
+                          <div className="flex items-center gap-1.5">
+                            <span>{col}</span>
+                            {isObCol && <Badge tone="slate">OB</Badge>}
+                            {isFonteCol && <Badge tone="teal">Fonte</Badge>}
+                            {isFavCol && <Badge tone="emerald">Credor</Badge>}
+                            {isValCol && <Badge tone="emerald">Valor</Badge>}
+                            {isPpCol && <Badge tone="sky">PP</Badge>}
+                            {isSitCol && <Badge tone="amber">Situação</Badge>}
+                          </div>
+                        </th>
+                      );
+                    })}
+                  </tr>
+                </thead>
+                <tbody className={DATA_TABLE_CLASSES.tbody}>
+                  {paginatedRows.length === 0 ? (
+                    <tr>
+                      <td
+                        colSpan={(activePreviewFile.headers?.length || 0) + 1}
+                        className="py-10 text-center text-sm text-slate-500"
+                      >
+                        Nenhum registro encontrado para o termo pesquisado.
+                      </td>
+                    </tr>
+                  ) : (
+                    paginatedRows.map((row, idx) => {
+                      const rowNum = startIndex + idx + 1;
+                      return (
+                        <tr key={`row_${rowNum}_${idx}`} className={DATA_TABLE_CLASSES.tr}>
+                          <td className="py-2.5 px-3 text-slate-500 border-r border-slate-100 text-xs text-center sticky left-0 bg-white tabular-nums">
+                            {rowNum}
+                          </td>
+                          {(activePreviewFile.headers || []).map((col, cIdx) => (
+                            <td
+                              key={`td_${col}_${cIdx}`}
+                              className="py-2.5 px-3 border-r border-slate-100 whitespace-nowrap text-xs font-mono text-slate-700 max-w-sm truncate"
+                              title={String(row[col] ?? '')}
+                            >
+                              {String(row[col] ?? '')}
                             </td>
-                            {(activePreviewFile.headers || []).map((col, cIdx) => (
-                              <td
-                                key={`td_${col}_${cIdx}`}
-                                className="py-2 px-3 border-r border-slate-100 whitespace-nowrap text-slate-700 max-w-sm truncate"
-                                title={String(row[col] ?? '')}
-                              >
-                                {String(row[col] ?? '')}
-                              </td>
-                            ))}
-                          </tr>
-                        );
-                      })
-                    )}
-                  </tbody>
-                </table>
-              </div>
-
-              {/* Paginação Inferior e Resumo */}
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-slate-500 pt-1">
-                <p className="italic">
-                  Visualizando todas as {activePreviewFile.headers?.length || 0} colunas da planilha selecionada ({activePreviewFile.rows.length} linhas totais).
-                </p>
-
-                {totalPages > 1 && (
-                  <div className="flex items-center gap-2 self-end sm:self-auto">
-                    <button
-                      onClick={() => setPreviewPage((p) => Math.max(1, p - 1))}
-                      disabled={currentPage <= 1}
-                      className="px-3 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed text-slate-700 font-semibold transition"
-                    >
-                      Anterior
-                    </button>
-                    <span className="font-mono font-bold text-slate-700">
-                      Página {currentPage} de {totalPages}
-                    </span>
-                    <button
-                      onClick={() => setPreviewPage((p) => Math.min(totalPages, p + 1))}
-                      disabled={currentPage >= totalPages}
-                      className="px-3 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed text-slate-700 font-semibold transition"
-                    >
-                      Próxima
-                    </button>
-                  </div>
-                )}
-              </div>
+                          ))}
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
             </div>
-          ) : (
-            <div className="py-12 text-center text-slate-400 space-y-2">
-              <HelpCircle className="w-10 h-10 mx-auto text-slate-300" />
-              <p className="text-xs font-semibold text-slate-500">
-                Nenhuma planilha carregada para inspeção.
+
+            {/* Paginação Inferior e Resumo */}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-slate-600 pt-1">
+              <p>
+                Visualizando todas as {activePreviewFile.headers?.length || 0} colunas da planilha selecionada ({activePreviewFile.rows.length} linhas totais).
               </p>
-              <p className="text-[11px] text-slate-400">
-                Utilize o campo de importação acima para selecionar seus arquivos Excel ou CSV.
-              </p>
+
+              {totalPages > 1 && (
+                <div className="flex items-center gap-2 self-end sm:self-auto">
+                  <UiButton
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => setPreviewPage((p) => Math.max(1, p - 1))}
+                    disabled={currentPage <= 1}
+                  >
+                    Anterior
+                  </UiButton>
+                  <span className="font-mono font-medium text-slate-700 tabular-nums">
+                    Página {currentPage} de {totalPages}
+                  </span>
+                  <UiButton
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => setPreviewPage((p) => Math.min(totalPages, p + 1))}
+                    disabled={currentPage >= totalPages}
+                  >
+                    Próxima
+                  </UiButton>
+                </div>
+              )}
             </div>
-          )}
-        </div>
-      </div>
+          </div>
+        ) : (
+          <EmptyState
+            icon={<HelpCircle className="w-6 h-6" />}
+            title="Nenhuma planilha carregada para inspeção"
+            description="Utilize o campo de importação acima para selecionar seus arquivos Excel ou CSV."
+            className="border-0 shadow-none"
+          />
+        )}
+      </SectionCard>
+
+      {/* Qualidade dos dados e Tamanho do estado no Drive */}
+      <DataQualityAndStorageSection
+        files={files}
+        metrics={metrics}
+        ordensBancariasList={ordensBancariasList}
+      />
     </div>
   );
 };

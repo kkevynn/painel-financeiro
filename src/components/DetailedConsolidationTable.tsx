@@ -18,6 +18,8 @@ import { loadXlsx } from '../utils/lazyLibs';
 import { DashboardMetrics, ConsolidatedSupplier, FileData, QuebraOrdemItem, CategoryDefinition } from '../types';
 import { formatBRL, parseFavorecidoField, isFonteHeader, resolveEffectiveFavorecidoCol } from '../utils/excelParser';
 import { extractFullFonteRecurso, isValidSigefFonteCode } from '../utils/sigefUtils';
+import { LABEL_OB_AO, LABEL_OB_AO_UPPER } from '../utils/situacoesSigef';
+import { Badge, DATA_TABLE_CLASSES, SectionCard, UiButton } from './common/ui';
 import {
   getManualRecurringSuppliers,
   addManualRecurringSupplier,
@@ -39,7 +41,10 @@ import {
   subscribeToCategories,
   categorizeSupplier,
   COLOR_MAP,
+  hasActiveInstitutionalCategory,
+  isInstitutionalCategory,
 } from '../utils/categoryService';
+import { InstitutionalGroupFilter } from '../utils/institutionalTransfersService';
 const ExtratoAuditoriaEmpresaModal = React.lazy(() =>
   import('./ExtratoAuditoriaEmpresaModal').then((m) => ({ default: m.ExtratoAuditoriaEmpresaModal }))
 );
@@ -47,6 +52,11 @@ import { BankAuditRecord } from '../utils/auditCompanyService';
 import { OrdemBancariaItem } from '../utils/ordemBancariaParser';
 import { CheckCircle2, Clock } from 'lucide-react';
 import { InfoHelpButton } from './InfoHelpButton';
+import { analyzeNlQueueAging, getSupplierFlagLookupKeys } from '../utils/nlAgingService';
+import {
+  resolveOfficialSupplierDisplayName,
+  subscribeSupplierAliases,
+} from '../utils/supplierAliasService';
 
 interface DetailedConsolidationTableProps {
   metrics: DashboardMetrics;
@@ -74,9 +84,14 @@ export const DetailedConsolidationTable: React.FC<DetailedConsolidationTableProp
   const [sortField, setSortField] = useState<SortField>('totalValue');
   const [sortOrder, setSortOrder] = useState<'desc' | 'asc'>('desc');
   const [filterMode, setFilterMode] = useState<'all' | 'recurring_only' | 'attended_only' | 'pending_only'>('all');
+  const [groupFilter, setGroupFilter] = useState<InstitutionalGroupFilter>('all');
+  const [fiscalYearFilter, setFiscalYearFilter] = useState<'all' | 'current_year_only' | 'has_prior_year'>('all');
+  const [aliasTick, setAliasTick] = useState(0);
   const [recurringKeysSet, setRecurringKeysSet] = useState<Set<string>>(new Set());
   const [attendanceTrigger, setAttendanceTrigger] = useState(0);
   const [allAtendimentosMap, setAllAtendimentosMap] = useState<Record<string, AtendimentoMensalRecord>>(() => getAllAtendimentos());
+
+  const nlAging = useMemo(() => analyzeNlQueueAging(files), [files]);
 
   // Month reference
   const currentMonthKey = useMemo(() => getCurrentMonthKey(), []);
@@ -120,9 +135,14 @@ export const DetailedConsolidationTable: React.FC<DetailedConsolidationTableProp
       setAllCategories(getCategories());
     });
 
+    const unsubscribeAliases = subscribeSupplierAliases(() => {
+      setAliasTick((t) => t + 1);
+    });
+
     return () => {
       unsubscribeAtendimentos();
       unsubscribeCategories();
+      unsubscribeAliases();
     };
   }, []);
 
@@ -199,11 +219,43 @@ export const DetailedConsolidationTable: React.FC<DetailedConsolidationTableProp
         return false;
       }
 
+      if (groupFilter !== 'all' && hasActiveInstitutionalCategory(allCategories)) {
+        const cat = categorizeSupplier(
+          supplier.name,
+          supplier.cnpj,
+          allCategories,
+          categoryOverrides,
+          supplier.naturezasDespesa
+        );
+        const isInst = isInstitutionalCategory(cat);
+        if (groupFilter === 'fornecedores' && isInst) return false;
+        if (groupFilter === 'repasses' && !isInst) return false;
+      }
+
+      if (fiscalYearFilter !== 'all') {
+        const flagKeys = getSupplierFlagLookupKeys(supplier.name, supplier.cnpj);
+        let hasCurrent = false;
+        let hasPrior = false;
+        for (const k of flagKeys) {
+          const f = nlAging.supplierYearFlags[k];
+          if (f?.hasCurrentYearNl) hasCurrent = true;
+          if (f?.hasPriorYearNl) hasPrior = true;
+        }
+        if (fiscalYearFilter === 'has_prior_year' && !hasPrior) {
+          return false;
+        }
+        if (fiscalYearFilter === 'current_year_only' && (!hasCurrent || hasPrior)) {
+          return false;
+        }
+      }
+
       if (!query) return true;
       const cleanQuery = query.replace(/\D/g, '');
       const cleanCnpj = (supplier.cnpj || '').replace(/\D/g, '');
+      const displayName = resolveOfficialSupplierDisplayName(supplier.name, supplier.cnpj).displayName;
       return (
         supplier.name.toLowerCase().includes(query) ||
+        displayName.toLowerCase().includes(query) ||
         (supplier.cnpj || '').toLowerCase().includes(query) ||
         (cleanQuery.length >= 3 && cleanCnpj.includes(cleanQuery))
       );
@@ -227,12 +279,12 @@ export const DetailedConsolidationTable: React.FC<DetailedConsolidationTableProp
     });
 
     return mapped.map((m) => m.s);
-  }, [consolidatedSuppliers, filterMode, recurringKeysSet, attendanceTrigger, deferredSearchTerm, sortField, sortOrder, allAtendimentosMap]);
+  }, [consolidatedSuppliers, filterMode, groupFilter, allCategories, categoryOverrides, fiscalYearFilter, nlAging.supplierYearFlags, aliasTick, recurringKeysSet, attendanceTrigger, deferredSearchTerm, sortField, sortOrder, allAtendimentosMap]);
 
   // Reset page to 1 when filters or sorting change
   useEffect(() => {
     setCurrentPage(1);
-  }, [deferredSearchTerm, filterMode, sortField, sortOrder, pageSize]);
+  }, [deferredSearchTerm, filterMode, groupFilter, fiscalYearFilter, sortField, sortOrder, pageSize]);
 
   // Total pages and paginated slice
   const totalPages = pageSize === 0 ? 1 : Math.ceil(filteredSuppliers.length / pageSize) || 1;
@@ -350,7 +402,7 @@ export const DetailedConsolidationTable: React.FC<DetailedConsolidationTableProp
           'CNPJ': s.cnpj,
           'FONTES DE RECURSO': fontes.length > 0 ? fontes.join(', ') : '-',
           'NATUREZAS / SERVIÇOS': (s.naturezasDespesa || []).join('; '),
-          'PPS PRONTAS (R$)': s.ppProntasValue || 0,
+          [`${LABEL_OB_AO_UPPER} (R$)`]: s.basePpsValue ?? s.ppProntasValue ?? 0,
           'LIQUIDAÇÃO OBEDECE (R$)': s.liqObedeceValue || 0,
           'LIQUIDAÇÃO NÃO OBEDECE (R$)': s.liqNaoObedeceValue || 0,
           'VALOR TOTAL (R$)': s.totalValue,
@@ -371,311 +423,345 @@ export const DetailedConsolidationTable: React.FC<DetailedConsolidationTableProp
   if (!isProcessed) return null;
 
   return (
-    <section id="tabela-principal" className="bg-white rounded-2xl p-6 shadow-xs border border-slate-200/90 space-y-5">
-      
-      {/* Header & Export Button */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-slate-100 pb-4">
-        <div className="flex items-center gap-2.5">
-          <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
-            <Building2 className="w-5 h-5 text-emerald-600" />
-            <span>Tabela Principal de Credores</span>
-          </h3>
-        </div>
-
-        {/* Export Button */}
-        <button
+    <SectionCard
+      title="Credores consolidados"
+      subtitle="Valores em andamento por favorecido — clique no nome ou em Extrato para auditar."
+      actions={
+        <UiButton
+          variant="secondary"
+          size="sm"
           onClick={handleExportConsolidatedExcel}
           disabled={isExporting}
-          className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-300 text-xs font-bold rounded-xl transition flex items-center gap-2 shrink-0 shadow-2xs cursor-pointer active:scale-98 disabled:opacity-75 disabled:cursor-wait"
         >
           {isExporting ? (
             <>
               <Loader2 className="w-4 h-4 animate-spin text-emerald-600" />
-              <span>Exportando Relatório...</span>
+              <span>Exportando...</span>
             </>
           ) : (
             <>
               <Download className="w-4 h-4 text-slate-600" />
-              <span>Exportar Relatório</span>
+              <span>Exportar Excel</span>
             </>
           )}
-        </button>
-      </div>
+        </UiButton>
+      }
+      className="space-y-0"
+    >
+      <div id="tabela-principal" className="space-y-4">
+        {/* Barra de busca e filtros */}
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="relative w-full lg:w-96">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={searchTerm}
+              onChange={(e) => setSearchTerm(e.target.value)}
+              placeholder="Buscar por favorecido ou CNPJ..."
+              aria-label="Buscar por favorecido ou CNPJ"
+              className="w-full pl-9 pr-3.5 py-2 bg-white border border-slate-300 rounded-lg text-sm text-slate-900 placeholder-slate-400 focus:outline-none focus:border-emerald-600 focus:ring-2 focus:ring-emerald-600/20 transition"
+            />
+          </div>
 
-      {/* Filter and Search Bar */}
-      <div className="flex flex-col sm:flex-row items-center justify-between gap-3">
-        {/* Search Input */}
-        <div className="relative w-full sm:w-96">
-          <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-          <input
-            type="text"
-            value={searchTerm}
-            onChange={(e) => setSearchTerm(e.target.value)}
-            placeholder="Buscar por Favorecido ou CNPJ..."
-            className="w-full pl-9 pr-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 focus:bg-white focus:outline-hidden focus:border-emerald-500 transition font-medium"
-          />
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Filtro segmentado */}
+            <div className="flex flex-wrap items-center bg-slate-100 p-1 rounded-lg border border-slate-200 gap-1">
+              <button
+                type="button"
+                onClick={() => setFilterMode('all')}
+                className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                  filterMode === 'all'
+                    ? 'bg-white text-slate-900 shadow-2xs font-semibold'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Todos ({consolidatedSuppliers.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setFilterMode('recurring_only')}
+                className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
+                  filterMode === 'recurring_only'
+                    ? 'bg-sky-700 text-white shadow-2xs font-semibold'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Repeat className="w-3.5 h-3.5" />
+                <span>Recorrentes</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setFilterMode('attended_only')}
+                className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
+                  filterMode === 'attended_only'
+                    ? 'bg-emerald-700 text-white shadow-2xs font-semibold'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                <span>Atendidos ({monthShortLabel})</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setFilterMode('pending_only')}
+                className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
+                  filterMode === 'pending_only'
+                    ? 'bg-amber-600 text-white shadow-2xs font-semibold'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Clock className="w-3.5 h-3.5" />
+                <span>Pendentes ({monthShortLabel})</span>
+              </button>
+            </div>
+
+            {/* Filtro por grupo (Fornecedores vs Repasses institucionais) */}
+            {hasActiveInstitutionalCategory(allCategories) && (
+              <div className="flex items-center gap-1.5 text-xs text-slate-600 bg-white px-2.5 py-1.5 rounded-lg border border-slate-200">
+                <label htmlFor="table-group-filter" className="text-slate-500">
+                  Grupo:
+                </label>
+                <select
+                  id="table-group-filter"
+                  value={groupFilter}
+                  onChange={(e) => {
+                    setGroupFilter(e.target.value as InstitutionalGroupFilter);
+                    setCurrentPage(1);
+                  }}
+                  className="bg-transparent border-none font-medium text-slate-800 text-xs cursor-pointer focus:outline-none"
+                >
+                  <option value="all">Todos</option>
+                  <option value="fornecedores">Fornecedores</option>
+                  <option value="repasses">Repasses institucionais</option>
+                </select>
+              </div>
+            )}
+
+            {/* Filtro por exercício das NLs na fila */}
+            {nlAging.totalQueueCount > 0 && (
+              <div className="flex items-center gap-1.5 text-xs text-slate-600 bg-white px-2.5 py-1.5 rounded-lg border border-slate-200">
+                <label htmlFor="table-nl-year-filter" className="text-slate-500">
+                  Exercício NL:
+                </label>
+                <select
+                  id="table-nl-year-filter"
+                  value={fiscalYearFilter}
+                  onChange={(e) => setFiscalYearFilter(e.target.value as any)}
+                  className="bg-transparent border-none font-medium text-slate-800 text-xs cursor-pointer focus:outline-none"
+                >
+                  <option value="all">Todos</option>
+                  <option value="current_year_only">Somente exercício atual</option>
+                  <option value="has_prior_year">Tem NL de exercício anterior</option>
+                </select>
+              </div>
+            )}
+
+            {/* Itens por página */}
+            <div className="flex items-center gap-1.5 text-xs text-slate-600 bg-white px-2.5 py-1.5 rounded-lg border border-slate-200">
+              <label htmlFor="table-page-size" className="text-slate-500">
+                Exibir:
+              </label>
+              <select
+                id="table-page-size"
+                value={pageSize}
+                onChange={(e) => setPageSize(Number(e.target.value))}
+                className="bg-transparent border-none font-medium text-slate-800 text-xs cursor-pointer focus:outline-none"
+              >
+                <option value={25}>25</option>
+                <option value={50}>50</option>
+                <option value={100}>100</option>
+                <option value={0}>Todos</option>
+              </select>
+            </div>
+
+            <Badge tone="slate">{filteredSuppliers.length} credores</Badge>
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 self-end sm:self-auto">
-          {/* Filter by Recurrence & Attendance */}
-          <div className="flex flex-wrap items-center bg-slate-100 p-1 rounded-xl border border-slate-200 text-xs font-bold gap-1">
-            <button
-              onClick={() => setFilterMode('all')}
-              className={`px-3 py-1 rounded-lg transition cursor-pointer active:scale-98 ${
-                filterMode === 'all'
-                  ? 'bg-white text-slate-900 shadow-2xs font-extrabold'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Todos ({consolidatedSuppliers.length})
-            </button>
-            <button
-              onClick={() => setFilterMode('recurring_only')}
-              className={`px-3 py-1 rounded-lg transition flex items-center gap-1.5 cursor-pointer active:scale-98 ${
-                filterMode === 'recurring_only'
-                  ? 'bg-blue-600 text-white shadow-2xs font-extrabold'
-                  : 'text-blue-800 hover:bg-blue-50'
-              }`}
-            >
-              <Repeat className="w-3 h-3" />
-              <span>Recorrentes</span>
-            </button>
-            <button
-              onClick={() => setFilterMode('attended_only')}
-              className={`px-3 py-1 rounded-lg transition flex items-center gap-1.5 cursor-pointer active:scale-98 ${
-                filterMode === 'attended_only'
-                  ? 'bg-emerald-600 text-white shadow-2xs font-extrabold'
-                  : 'text-emerald-800 hover:bg-emerald-50'
-              }`}
-            >
-              <CheckCircle2 className="w-3 h-3" />
-              <span>Atendidos ({monthShortLabel})</span>
-            </button>
-            <button
-              onClick={() => setFilterMode('pending_only')}
-              className={`px-3 py-1 rounded-lg transition flex items-center gap-1.5 cursor-pointer active:scale-98 ${
-                filterMode === 'pending_only'
-                  ? 'bg-amber-600 text-white shadow-2xs font-extrabold'
-                  : 'text-amber-800 hover:bg-amber-50'
-              }`}
-            >
-              <Clock className="w-3 h-3" />
-              <span>Pendentes ({monthShortLabel})</span>
-            </button>
-          </div>
-
-          {/* Page size selector */}
-          <div className="flex items-center gap-1.5 text-xs text-slate-600 font-bold bg-slate-50 px-2.5 py-1 rounded-xl border border-slate-200">
-            <span className="text-[11px] text-slate-400">Exibir:</span>
-            <select
-              value={pageSize}
-              onChange={(e) => setPageSize(Number(e.target.value))}
-              className="bg-transparent border-none font-bold text-slate-800 text-xs cursor-pointer focus:outline-none"
-            >
-              <option value={25}>25</option>
-              <option value={50}>50</option>
-              <option value={100}>100</option>
-              <option value={0}>Todos</option>
-            </select>
-          </div>
-
-          <div className="text-xs text-slate-500 font-semibold hidden md:block">
-            <span><strong>{filteredSuppliers.length}</strong> credores</span>
-          </div>
-        </div>
-      </div>
-
-      {/* Table Content Container */}
-      <div className="border border-slate-200/90 rounded-xl overflow-hidden shadow-xs">
-        <div className="overflow-x-auto overflow-y-auto max-h-[560px]">
-          <table className="w-full text-left border-collapse text-xs">
-            <thead className="sticky top-0 z-10 bg-slate-100/95 backdrop-blur-xs shadow-xs">
-              <tr className="border-b border-slate-200 text-slate-700 font-bold uppercase tracking-wider text-[11px]">
-                <th className="py-3.5 px-3 w-12 text-center text-slate-400">#</th>
-                <th className="py-3.5 px-4 min-w-[220px]">
-                  <button
-                    onClick={() => toggleSort('name')}
-                    className="flex items-center gap-1.5 hover:text-emerald-700 cursor-pointer font-extrabold active:scale-98"
-                  >
-                    <span>FAVORECIDO / EMPRESA</span>
-                    <ArrowUpDown className="w-3.5 h-3.5 text-slate-400" />
-                  </button>
-                </th>
-                <th className="py-3.5 px-3 text-center min-w-[130px] whitespace-nowrap">
-                  <span>RECORRÊNCIA</span>
-                </th>
-                <th className="py-3.5 px-3 min-w-[180px] max-w-[220px] whitespace-nowrap">
-                  <span>NATUREZAS / SERVIÇOS</span>
-                </th>
-                <th className="py-3.5 px-3 text-center min-w-[140px] whitespace-nowrap">
-                  <span>MÊS ATUAL ({monthShortLabel.toUpperCase()})</span>
-                </th>
-                <th className="py-3.5 px-3 text-center min-w-[110px] whitespace-nowrap">
-                  <span>AUDITORIA</span>
-                </th>
-                <th className="py-3.5 px-3 text-right w-40 min-w-[140px] bg-emerald-50/40 whitespace-nowrap">
-                  <button
-                    onClick={() => toggleSort('ppProntasValue')}
-                    className="flex items-center justify-end gap-1 w-full hover:text-emerald-700 cursor-pointer font-bold text-emerald-900 active:scale-98 whitespace-nowrap"
-                  >
-                    <span>BASE DE PPS (R$)</span>
-                    <ArrowUpDown className="w-3 h-3 text-emerald-600" />
-                  </button>
-                </th>
-                <th className="py-3.5 px-3 text-right w-44 min-w-[155px] bg-blue-50/40 whitespace-nowrap">
-                  <button
-                    onClick={() => toggleSort('liqObedeceValue')}
-                    className="flex items-center justify-end gap-1 w-full hover:text-blue-700 cursor-pointer font-bold text-blue-900 active:scale-98 whitespace-nowrap"
-                  >
-                    <span>LIQUIDADO - OBEDECE (R$)</span>
-                    <ArrowUpDown className="w-3 h-3 text-blue-600" />
-                  </button>
-                </th>
-                <th className="py-3.5 px-3 text-right w-48 min-w-[170px] bg-amber-50/40 whitespace-nowrap">
-                  <button
-                    onClick={() => toggleSort('liqNaoObedeceValue')}
-                    className="flex items-center justify-end gap-1 w-full hover:text-amber-700 cursor-pointer font-bold text-amber-900 active:scale-98 whitespace-nowrap"
-                  >
-                    <span>LIQUIDADO - NÃO OBEDECE (R$)</span>
-                    <ArrowUpDown className="w-3 h-3 text-amber-600" />
-                  </button>
-                </th>
-                <th className="py-3.5 px-4 text-right w-44 min-w-[150px] bg-slate-200/60 whitespace-nowrap">
-                  <button
-                    onClick={() => toggleSort('totalValue')}
-                    className="flex items-center justify-end gap-1.5 w-full hover:text-emerald-700 cursor-pointer font-black text-slate-900 active:scale-98 whitespace-nowrap"
-                  >
-                    <span>VALOR TOTAL</span>
-                    <ArrowUpDown className="w-3.5 h-3.5 text-slate-600" />
-                  </button>
-                </th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 font-medium">
-              {paginatedSuppliers.length === 0 ? (
+        {/* Tabela de dados */}
+        <div className="border border-slate-200 rounded-xl overflow-hidden">
+          <div className="overflow-x-auto overflow-y-auto max-h-[580px] cls-table-wrap">
+            <table className={DATA_TABLE_CLASSES.table}>
+              <thead className={DATA_TABLE_CLASSES.thead}>
                 <tr>
-                  <td colSpan={9} className="py-12 text-center text-slate-400 italic">
-                    Nenhum favorecido localizado com o termo digitado.
-                  </td>
-                </tr>
-              ) : (
-                paginatedSuppliers.map((supplier, idx) => {
-                  const isRec = isSupplierRecurring(supplier);
-                  const isAttended = isSupplierAttendedThisMonth(supplier);
-                  const realIndex = pageSize === 0 ? idx + 1 : (currentPage - 1) * pageSize + idx + 1;
-                  const cat = categorizeSupplier(
-                    supplier.name,
-                    supplier.cnpj,
-                    allCategories,
-                    categoryOverrides,
-                    supplier.naturezasDespesa
-                  );
-                  const isCategorized = cat && cat.id !== 'cat_outros';
-                  const catTheme = isCategorized ? (COLOR_MAP[cat.color] || COLOR_MAP.slate) : null;
-
-                  return (
-                    <tr
-                      key={`${supplier.cnpj}-${supplier.name}-${idx}`}
-                      className={`hover:bg-slate-50 transition-colors ${
-                        catTheme ? `border-l-4 ${catTheme.borderLeft}` : 'border-l-4 border-l-transparent'
-                      }`}
+                  <th className="px-3 py-3 w-12 text-center text-xs font-semibold text-slate-500">#</th>
+                  <th className="px-4 py-3 min-w-[230px] text-xs font-semibold text-slate-600">
+                    <button
+                      type="button"
+                      onClick={() => toggleSort('name')}
+                      className="inline-flex items-center gap-1.5 hover:text-emerald-700 cursor-pointer font-semibold"
                     >
-                      {/* Index */}
-                      <td className="py-3 px-3 text-center font-mono text-[11px] text-slate-400 border-r border-slate-100">
-                        {realIndex}
-                      </td>
+                      <span>Favorecido</span>
+                      <ArrowUpDown className="w-3.5 h-3.5 text-slate-400" />
+                    </button>
+                  </th>
+                  <th className="px-3 py-3 text-center min-w-[120px] text-xs font-semibold text-slate-600 whitespace-nowrap">
+                    Recorrência
+                  </th>
+                  <th className="px-3 py-3 min-w-[180px] max-w-[220px] text-xs font-semibold text-slate-600 whitespace-nowrap">
+                    Naturezas / Serviços
+                  </th>
+                  <th className="px-3 py-3 text-center min-w-[130px] text-xs font-semibold text-slate-600 whitespace-nowrap">
+                    Mês atual ({monthShortLabel})
+                  </th>
+                  <th className="px-3 py-3 text-center min-w-[100px] text-xs font-semibold text-slate-600 whitespace-nowrap">
+                    Auditoria
+                  </th>
+                  <th className="px-3 py-3 text-right min-w-[140px] bg-emerald-50/50 text-xs font-semibold text-emerald-800 whitespace-nowrap">
+                    <button
+                      type="button"
+                      onClick={() => toggleSort('ppProntasValue')}
+                      className="inline-flex items-center justify-end gap-1 w-full hover:text-emerald-950 cursor-pointer whitespace-nowrap"
+                    >
+                      <span>{LABEL_OB_AO}</span>
+                      <ArrowUpDown className="w-3.5 h-3.5 text-emerald-600" />
+                    </button>
+                  </th>
+                  <th className="px-3 py-3 text-right min-w-[150px] bg-sky-50/50 text-xs font-semibold text-sky-800 whitespace-nowrap">
+                    <button
+                      type="button"
+                      onClick={() => toggleSort('liqObedeceValue')}
+                      className="inline-flex items-center justify-end gap-1 w-full hover:text-sky-950 cursor-pointer whitespace-nowrap"
+                    >
+                      <span>Obedece</span>
+                      <ArrowUpDown className="w-3.5 h-3.5 text-sky-600" />
+                    </button>
+                  </th>
+                  <th className="px-3 py-3 text-right min-w-[160px] bg-amber-50/50 text-xs font-semibold text-amber-800 whitespace-nowrap">
+                    <button
+                      type="button"
+                      onClick={() => toggleSort('liqNaoObedeceValue')}
+                      className="inline-flex items-center justify-end gap-1 w-full hover:text-amber-950 cursor-pointer whitespace-nowrap"
+                    >
+                      <span>Não obedece</span>
+                      <ArrowUpDown className="w-3.5 h-3.5 text-amber-600" />
+                    </button>
+                  </th>
+                  <th className="px-4 py-3 text-right min-w-[150px] bg-slate-100/80 text-xs font-semibold text-slate-800 whitespace-nowrap">
+                    <button
+                      type="button"
+                      onClick={() => toggleSort('totalValue')}
+                      className="inline-flex items-center justify-end gap-1 w-full hover:text-emerald-700 cursor-pointer whitespace-nowrap"
+                    >
+                      <span>Valor total</span>
+                      <ArrowUpDown className="w-3.5 h-3.5 text-slate-500" />
+                    </button>
+                  </th>
+                </tr>
+              </thead>
+              <tbody className={DATA_TABLE_CLASSES.tbody}>
+                {paginatedSuppliers.length === 0 ? (
+                  <tr>
+                    <td colSpan={10} className="py-12 text-center text-sm text-slate-500">
+                      Nenhum favorecido localizado com o termo digitado.
+                    </td>
+                  </tr>
+                ) : (
+                  paginatedSuppliers.map((supplier, idx) => {
+                    const isRec = isSupplierRecurring(supplier);
+                    const isAttended = isSupplierAttendedThisMonth(supplier);
+                    const realIndex = pageSize === 0 ? idx + 1 : (currentPage - 1) * pageSize + idx + 1;
+                    const cat = categorizeSupplier(
+                      supplier.name,
+                      supplier.cnpj,
+                      allCategories,
+                      categoryOverrides,
+                      supplier.naturezasDespesa
+                    );
+                    const isCategorized = cat && cat.id !== 'cat_outros';
+                    const isInst = isInstitutionalCategory(cat);
+                    const catTheme = isCategorized ? (COLOR_MAP[cat.color] || COLOR_MAP.slate) : null;
 
-                      {/* Favorecido Name - Clickable for Audit */}
-                      <td className="py-3 px-4 font-bold text-slate-900 border-r border-slate-100">
-                        <div className="flex flex-col gap-1 items-start">
-                          <button
-                            type="button"
-                            onClick={() => handleAuditClick({ name: supplier.name, cnpj: supplier.cnpj })}
-                            className="flex items-center space-x-2 text-left hover:text-emerald-700 transition cursor-pointer group"
-                            title="Clique para auditar todas as ocorrências desta empresa"
-                          >
-                            <Building className="w-4 h-4 text-slate-400 group-hover:text-emerald-600 shrink-0 transition-colors" />
-                            <span className="truncate max-w-xs sm:max-w-md text-xs group-hover:underline">
-                              {supplier.name}
-                            </span>
-                          </button>
-                          {catTheme && (
-                            <span
-                              className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[10px] font-extrabold border shadow-2xs whitespace-nowrap ${catTheme.badgeText}`}
-                              title={`Categoria: ${cat.name}`}
-                            >
-                              <span className={`w-1.5 h-1.5 rounded-full ${catTheme.badge} shrink-0`} />
-                              <span>{cat.name}</span>
-                            </span>
-                          )}
-                        </div>
-                      </td>
+                    return (
+                      <tr
+                        key={`${supplier.cnpj}-${supplier.name}-${idx}`}
+                        className={DATA_TABLE_CLASSES.tr}
+                      >
+                        <td className="py-3 px-3 text-center font-mono text-xs text-slate-500">
+                          {realIndex}
+                        </td>
 
-                      {/* Recorrência Interactive Button */}
-                      <td className="py-3 px-3 text-center border-r border-slate-100 whitespace-nowrap">
-                        <div className="flex items-center justify-center w-full whitespace-nowrap">
+                        <td className="py-3 px-4">
+                          <div className="flex flex-col gap-1 items-start min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap min-w-0">
+                              <button
+                                type="button"
+                                onClick={() => handleAuditClick({ name: supplier.name, cnpj: supplier.cnpj })}
+                                className="flex items-center gap-2 text-left text-sm font-medium text-slate-900 hover:text-emerald-700 transition-colors cursor-pointer group min-w-0"
+                                title="Abrir extrato de auditoria deste favorecido"
+                              >
+                                <Building className="w-4 h-4 text-slate-400 group-hover:text-emerald-600 shrink-0" />
+                                <span className="truncate max-w-xs sm:max-w-md group-hover:underline">
+                                  {resolveOfficialSupplierDisplayName(supplier.name, supplier.cnpj).displayName}
+                                </span>
+                              </button>
+                              {isInst && <Badge tone="violet">Repasse</Badge>}
+                            </div>
+                            {catTheme && (
+                              <span
+                                className="inline-flex items-center gap-1.5 text-xs text-slate-600"
+                                title={`Categoria: ${cat.name}`}
+                              >
+                                <span className={`w-2 h-2 rounded-full ${catTheme.badge} shrink-0`} />
+                                <span>{cat.name}</span>
+                              </span>
+                            )}
+                          </div>
+                        </td>
+
+                        <td className="py-3 px-3 text-center whitespace-nowrap">
                           <button
                             type="button"
                             onClick={() => toggleSupplierRecurrence(supplier)}
-                            className={`inline-flex items-center justify-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-extrabold transition cursor-pointer active:scale-95 whitespace-nowrap ${
+                            className={`inline-flex items-center justify-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
                               isRec
-                                ? 'bg-emerald-100 text-emerald-900 border border-emerald-300 hover:bg-rose-100 hover:text-rose-900 hover:border-rose-300'
-                                : 'bg-slate-100 text-slate-500 border border-slate-200 hover:bg-emerald-50 hover:text-emerald-800 hover:border-emerald-300'
+                                ? 'bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-rose-50 hover:text-rose-700 hover:border-rose-200'
+                                : 'bg-white text-slate-600 border border-slate-200 hover:bg-emerald-50 hover:text-emerald-800 hover:border-emerald-200'
                             }`}
-                            title={isRec ? 'Clique para desmarcar como recorrente' : 'Clique para marcar como fornecedor recorrente'}
-                          >
-                            <Repeat className="w-3 h-3 shrink-0" />
-                            <span className="whitespace-nowrap">{isRec ? 'Recorrente' : '+ Marcar'}</span>
-                          </button>
-                        </div>
-                      </td>
-
-                      {/* Naturezas / Serviços */}
-                      <td className="py-3 px-3 border-r border-slate-100">
-                        <div className="flex flex-wrap gap-1 max-w-[220px]">
-                          {(() => {
-                            const nats = supplier.naturezasDespesa || [];
-                            if (nats.length === 0) {
-                              return <span className="text-[11px] text-slate-300 font-mono">-</span>;
+                            title={
+                              isRec
+                                ? 'Desmarcar como fornecedor recorrente'
+                                : 'Marcar como fornecedor recorrente'
                             }
-                            const firstTwo = nats.slice(0, 2);
-                            const remaining = nats.slice(2);
+                          >
+                            <Repeat className="w-3.5 h-3.5 shrink-0" />
+                            <span>{isRec ? 'Recorrente' : 'Marcar'}</span>
+                          </button>
+                        </td>
 
-                            return (
-                              <>
-                                {firstTwo.map((natureza, nIdx) => (
-                                  <span
-                                    key={nIdx}
-                                    className="text-[9px] font-semibold bg-slate-100 text-slate-600 border border-slate-200 px-1.5 py-0.5 rounded truncate max-w-full"
-                                    title={natureza}
-                                  >
-                                    {natureza}
+                        <td className="py-3 px-3">
+                          <div className="max-w-[220px] text-xs text-slate-600">
+                            {(() => {
+                              const nats = supplier.naturezasDespesa || [];
+                              if (nats.length === 0) {
+                                return <span className="text-slate-400">—</span>;
+                              }
+                              const first = nats[0];
+                              const remaining = nats.slice(1);
+                              return (
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  <span className="truncate" title={nats.join('\n')}>
+                                    {first}
                                   </span>
-                                ))}
-                                {remaining.length > 0 && (
-                                  <span
-                                    className="text-[9px] font-bold bg-slate-700 text-slate-100 px-1.5 py-0.5 rounded truncate cursor-help shadow-2xs"
-                                    title={remaining.join('\n')}
-                                  >
-                                    +{remaining.length} outras
-                                  </span>
-                                )}
-                              </>
-                            );
-                          })()}
-                        </div>
-                      </td>
+                                  {remaining.length > 0 && (
+                                    <Badge tone="slate" title={remaining.join('\n')}>
+                                      +{remaining.length}
+                                    </Badge>
+                                  )}
+                                </div>
+                              );
+                            })()}
+                          </div>
+                        </td>
 
-                      {/* Atendimento no Mês Atual */}
-                      <td className="py-3 px-3 text-center border-r border-slate-100 whitespace-nowrap">
-                        <div className="flex items-center justify-center w-full whitespace-nowrap">
+                        <td className="py-3 px-3 text-center whitespace-nowrap">
                           <button
                             type="button"
                             onClick={() => toggleSupplierAttendance(supplier)}
-                            className={`inline-flex items-center justify-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-extrabold transition cursor-pointer active:scale-95 shadow-2xs whitespace-nowrap ${
+                            className={`inline-flex items-center justify-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
                               isAttended
-                                ? 'bg-emerald-600 text-white hover:bg-emerald-700'
-                                : 'bg-slate-100 text-slate-600 border border-slate-200 hover:bg-emerald-50 hover:text-emerald-800 hover:border-emerald-300'
+                                ? 'bg-emerald-700 text-white hover:bg-emerald-800'
+                                : 'bg-white text-slate-600 border border-slate-200 hover:bg-emerald-50 hover:text-emerald-800 hover:border-emerald-200'
                             }`}
                             title={
                               isAttended
@@ -685,120 +771,132 @@ export const DetailedConsolidationTable: React.FC<DetailedConsolidationTableProp
                           >
                             {isAttended ? (
                               <>
-                                <CheckCircle2 className="w-3 h-3 text-white shrink-0" />
-                                <span className="whitespace-nowrap">Atendido</span>
+                                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                                <span>Atendido</span>
                               </>
                             ) : (
                               <>
-                                <Clock className="w-3 h-3 text-slate-400 shrink-0" />
-                                <span className="whitespace-nowrap">+ Atender</span>
+                                <Clock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                                <span>Atender</span>
                               </>
                             )}
                           </button>
-                        </div>
-                      </td>
+                        </td>
 
-                      {/* Extrato / Auditoria Rápida Button */}
-                      <td className="py-3 px-3 text-center border-r border-slate-100 whitespace-nowrap">
-                        <div className="flex items-center justify-center w-full whitespace-nowrap">
+                        <td className="py-3 px-3 text-center whitespace-nowrap">
                           <button
                             type="button"
                             onClick={() => handleAuditClick({ name: supplier.name, cnpj: supplier.cnpj })}
-                            className="inline-flex items-center justify-center gap-1 px-2.5 py-1 bg-slate-100 hover:bg-emerald-100 text-slate-700 hover:text-emerald-900 rounded-lg text-[11px] font-bold border border-slate-200 hover:border-emerald-300 transition cursor-pointer active:scale-95 whitespace-nowrap"
-                            title="Abrir Extrato Geral de Auditoria da Empresa"
+                            className="inline-flex items-center justify-center gap-1 px-2.5 py-1 bg-white hover:bg-emerald-50 text-slate-700 hover:text-emerald-800 rounded-lg text-xs font-medium border border-slate-200 hover:border-emerald-200 transition-colors cursor-pointer whitespace-nowrap"
+                            title="Abrir extrato de auditoria do favorecido"
                           >
-                            <span className="whitespace-nowrap">Extrato</span>
-                            <ExternalLink className="w-3 h-3 text-slate-400 shrink-0" />
+                            <span>Extrato</span>
+                            <ExternalLink className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                           </button>
-                        </div>
-                      </td>
+                        </td>
 
-                      {/* Base de PPs */}
-                      <td className="py-3 px-3 text-right font-mono border-r border-slate-100 bg-emerald-50/10 whitespace-nowrap">
-                        <span className={`text-xs whitespace-nowrap ${(supplier.basePpsValue ?? supplier.ppProntasValue ?? 0) > 0 ? 'font-bold text-emerald-900' : 'text-slate-300'}`}>
-                          {formatBRL(supplier.basePpsValue ?? supplier.ppProntasValue ?? 0)}
-                        </span>
-                      </td>
+                        <td className="py-3 px-3 text-right tabular-nums whitespace-nowrap bg-emerald-50/15">
+                          <span
+                            className={`text-sm ${
+                              (supplier.basePpsValue ?? supplier.ppProntasValue ?? 0) > 0
+                                ? 'font-medium text-emerald-800'
+                                : 'text-slate-400'
+                            }`}
+                          >
+                            {formatBRL(supplier.basePpsValue ?? supplier.ppProntasValue ?? 0)}
+                          </span>
+                        </td>
 
-                      {/* Liquidação Obedece */}
-                      <td className="py-3 px-3 text-right font-mono border-r border-slate-100 bg-blue-50/10 whitespace-nowrap">
-                        <span className={`text-xs whitespace-nowrap ${supplier.liqObedeceValue > 0 ? 'font-bold text-blue-900' : 'text-slate-300'}`}>
-                          {formatBRL(supplier.liqObedeceValue || 0)}
-                        </span>
-                      </td>
+                        <td className="py-3 px-3 text-right tabular-nums whitespace-nowrap bg-sky-50/15">
+                          <span
+                            className={`text-sm ${
+                              supplier.liqObedeceValue > 0 ? 'font-medium text-sky-800' : 'text-slate-400'
+                            }`}
+                          >
+                            {formatBRL(supplier.liqObedeceValue || 0)}
+                          </span>
+                        </td>
 
-                      {/* Liquidação Não Obedece */}
-                      <td className="py-3 px-3 text-right font-mono border-r border-slate-100 bg-amber-50/10 whitespace-nowrap">
-                        <span className={`text-xs whitespace-nowrap ${supplier.liqNaoObedeceValue > 0 ? 'font-bold text-amber-900' : 'text-slate-300'}`}>
-                          {formatBRL(supplier.liqNaoObedeceValue || 0)}
-                        </span>
-                      </td>
+                        <td className="py-3 px-3 text-right tabular-nums whitespace-nowrap bg-amber-50/15">
+                          <span
+                            className={`text-sm ${
+                              supplier.liqNaoObedeceValue > 0
+                                ? 'font-medium text-amber-800'
+                                : 'text-slate-400'
+                            }`}
+                          >
+                            {formatBRL(supplier.liqNaoObedeceValue || 0)}
+                          </span>
+                        </td>
 
-                      {/* Valor Total */}
-                      <td className="py-3 px-4 text-right font-mono bg-slate-100/50 whitespace-nowrap">
-                        <span className="text-sm font-black text-slate-950 tracking-tight whitespace-nowrap">
-                          {formatBRL(supplier.totalValue)}
-                        </span>
-                      </td>
-                    </tr>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      {/* Table Summary and Pagination Footer */}
-      <div className="flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-500 pt-1 font-medium">
-        <span>
-          Exibindo <strong>{filteredSuppliers.length}</strong> credores
-        </span>
-
-        {/* Pagination controls */}
-        {totalPages > 1 && pageSize > 0 && (
-          <div className="flex items-center gap-1.5">
-            <button
-              onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
-              disabled={currentPage === 1}
-              className="p-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer active:scale-95"
-              title="Página Anterior"
-            >
-              <ChevronLeft className="w-4 h-4" />
-            </button>
-            <span className="px-3 py-1 font-bold text-slate-700 bg-slate-100 rounded-lg text-xs">
-              Página {currentPage} de {totalPages}
-            </span>
-            <button
-              onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
-              disabled={currentPage === totalPages}
-              className="p-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer active:scale-95"
-              title="Próxima Página"
-            >
-              <ChevronRight className="w-4 h-4" />
-            </button>
+                        <td className="py-3 px-4 text-right tabular-nums whitespace-nowrap bg-slate-50/60">
+                          <span className="text-sm font-semibold text-slate-900">
+                            {formatBRL(supplier.totalValue)}
+                          </span>
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
           </div>
+        </div>
+
+        {/* Rodapé e paginação */}
+        <div className="flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-600 pt-1">
+          <span>
+            Exibindo <strong className="font-semibold text-slate-900">{filteredSuppliers.length}</strong> credores
+          </span>
+
+          {totalPages > 1 && pageSize > 0 && (
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                disabled={currentPage === 1}
+                className="p-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                title="Página anterior"
+                aria-label="Página anterior"
+              >
+                <ChevronLeft className="w-4 h-4" />
+              </button>
+              <span className="px-3 py-1 font-medium text-slate-700 bg-slate-100 rounded-lg text-xs tabular-nums">
+                Página {currentPage} de {totalPages}
+              </span>
+              <button
+                type="button"
+                onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                disabled={currentPage === totalPages}
+                className="p-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                title="Próxima página"
+                aria-label="Próxima página"
+              >
+                <ChevronRight className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Modal de auditoria */}
+        {internalAuditedSupplier && (
+          <Suspense fallback={null}>
+            <ExtratoAuditoriaEmpresaModal
+              supplier={internalAuditedSupplier}
+              onClose={() => setInternalAuditedSupplier(null)}
+              files={files}
+              quebraOrdemItems={quebraOrdemItems}
+              bankRecords={bankRecords}
+              ordensBancariasList={ordensBancariasList}
+              isRecurring={
+                recurringKeysSet.has((internalAuditedSupplier.cnpj || '').replace(/\D/g, '')) ||
+                recurringKeysSet.has((internalAuditedSupplier.name || '').trim().toUpperCase())
+              }
+            />
+          </Suspense>
         )}
       </div>
-
-      {/* Company Audit Modal */}
-      {internalAuditedSupplier && (
-        <Suspense fallback={null}>
-          <ExtratoAuditoriaEmpresaModal
-            supplier={internalAuditedSupplier}
-            onClose={() => setInternalAuditedSupplier(null)}
-            files={files}
-            quebraOrdemItems={quebraOrdemItems}
-            bankRecords={bankRecords}
-            ordensBancariasList={ordensBancariasList}
-            isRecurring={
-              recurringKeysSet.has((internalAuditedSupplier.cnpj || '').replace(/\D/g, '')) ||
-              recurringKeysSet.has((internalAuditedSupplier.name || '').trim().toUpperCase())
-            }
-          />
-        </Suspense>
-      )}
-    </section>
+    </SectionCard>
   );
 };
 

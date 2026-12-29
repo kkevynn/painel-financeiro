@@ -129,7 +129,7 @@ function normText(raw: any): string {
 export function buildSupplierMetaKey(empresa: string, cpfCnpj?: string): {
   key: string;
   docDigits: string;
-  docType: 'cnpj' | 'cpf' | '';
+  docType: 'cnpj' | 'cpf' | 'ug' | '';
   docFormatted: string;
 } {
   const doc = normalizeCpfCnpj(cpfCnpj || '');

@@ -6,7 +6,7 @@ import {
   isTotalizadorRow,
   resolveEffectiveFavorecidoCol,
 } from './excelParser';
-import { classifySituacaoSigef, evaluatePPInProgress } from './situacoesSigef';
+import { isAoValida } from './situacoesSigef';
 import { selectAuthoritativeBasePps, isManualPpsXlsx } from './sourceDateUtils';
 import { buildGeneratedPpNlIndex, checkNlAlreadyConvertedToPp } from './nlQueueDedupe';
 import { extractRealNlFromRow } from './appKnowledgeDirectory';
@@ -405,21 +405,17 @@ export function calculateManualRecurringMetrics(
 
       let effectiveStage: StageKey = stage;
       if (stage === 'base_pps' || stage === 'pp_prontas') {
-        const sitInfo = classifySituacaoSigef(rawSit, 'PP');
-        // Exclui encerradas, problema no banco, desconhecidas, pagas e AP (a pagar sem OB) da soma em andamento
-        if (sitInfo.grupo !== 'em_andamento' && sitCol) {
-          return;
-        }
-        const evalRes = evaluatePPInProgress({
-          situacaoRaw: rawSit || (!sitCol ? 'AO' : ''),
-          numeroPP: rawNumero,
-          ordemBancaria: rawOB,
-          favorecido: rawFav,
-          notaEmpenho: rawNE,
-          fonteRecurso: rawFonte,
-          valor: val,
-        });
-        if (!evalRes.countsAsEmAndamento) {
+        if (
+          !isAoValida({
+            situacaoRaw: rawSit,
+            numeroPP: rawNumero,
+            ordemBancaria: rawOB,
+            favorecido: rawFav,
+            notaEmpenho: rawNE,
+            fonteRecurso: rawFonte,
+            valor: val,
+          })
+        ) {
           return;
         }
         effectiveStage = 'base_pps';

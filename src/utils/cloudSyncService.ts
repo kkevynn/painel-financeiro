@@ -28,7 +28,14 @@ import { googleDriveService } from './googleDriveService';
 import { getAllAtendimentos, mergeAtendimentosFromCloud } from './atendimentoMensalService';
 import { getManualRecurringSuppliers, mergeRecurringFromCloud } from './recorrenciaService';
 import { getMetasStore, mergeMetasFromCloud } from './metasMensaisService';
-import { getCategories } from './categoryService';
+import {
+  getCategories,
+  getCategoriesSchemaVersion,
+  getSupplierOverridesMeta,
+  mergeCategoryOverridesFromCloud,
+  migrateCategoriesFromCloudSnapshot,
+  saveCategories,
+} from './categoryService';
 import {
   scheduleBackgroundInterval,
   scheduleBackgroundTimeout,
@@ -46,6 +53,34 @@ import {
   isManualPpsXlsx,
 } from './sourceDateUtils';
 import { invalidateObPpStatusCache } from './obPpStatus';
+import {
+  getPendenciaStates,
+  mergePendenciaStatesFromCloud,
+} from './pendenciasService';
+import {
+  decodeDriveStateResponse,
+  encodeDriveStatePayload,
+} from './stateCompression';
+import {
+  getSupplierAliases,
+  mergeSupplierAliasesFromCloud,
+  getPublicEntitySuggestionRules,
+  savePublicEntitySuggestionRules,
+} from './supplierAliasService';
+import {
+  encodeCompactObDetalheStore,
+  getObDetalheStore,
+  isValidCompactObDetalheStore,
+  loadObDetalheStoreAsync,
+  mergeObDetalheFromCloud,
+} from './obDetalheSigefService';
+import {
+  filterOutIgnoredFiles,
+  getIgnoredImportsStore,
+  IGNORED_IMPORTS_CHANGED_EVENT,
+  isImportIgnored,
+  mergeIgnoredImportsFromCloud,
+} from './ignoredImportsService';
 
 export const DRIVE_DATABASE_FOLDER_NAME = 'Painel_Financeiro_SESAP_Dados';
 
@@ -160,7 +195,7 @@ export function encodeFilesForCloud(
   const newestBasePpsId = basePpsSel.latestFile?.id || null;
 
   return files
-    .filter((f) => !f.isIgnoredManualFile && !isManualPpsXlsx(f.fileName))
+    .filter((f) => !f.isIgnoredManualFile && !isManualPpsXlsx(f.fileName) && !isImportIgnored(f.fileName))
     .map((f) => {
       const allRows = f.rows || [];
       // As OBs completas agora vão no compactObIndex (100% preservadas sem truncamento de 200 linhas)
@@ -712,16 +747,19 @@ class CloudSyncService {
         getStoredOrdensBancarias().fileName ||
         'OBs - sigef - Principal';
 
+      const { kept: nonIgnoredFiles } = filterOutIgnoredFiles(files);
+      const effectiveFilesForPush = nonIgnoredFiles;
+
       // 1. Obter ou calcular as métricas consolidadas
       let activeMetrics: DashboardMetrics;
-      if (consolidatedMetrics && consolidatedMetrics.isProcessed) {
+      if (consolidatedMetrics && consolidatedMetrics.isProcessed && nonIgnoredFiles.length === files.length) {
         activeMetrics = consolidatedMetrics;
       } else {
-        const base = processUploadedFiles(files, effectiveOBs.length > 0 ? effectiveOBs : null);
+        const base = processUploadedFiles(effectiveFilesForPush, effectiveOBs.length > 0 ? effectiveOBs : null);
         enrichSuppliersWithOrdensBancarias(
           base.consolidatedSuppliers,
           effectiveOBs.length > 0 ? effectiveOBs : null,
-          files
+          effectiveFilesForPush
         );
         activeMetrics = base;
       }
@@ -750,6 +788,8 @@ class CloudSyncService {
           basePpsValue: s.basePpsValue || 0,
           aPagarSemObValue: s.aPagarSemObValue || 0,
           aPagarSemObCount: s.aPagarSemObCount || 0,
+          outrasObsEmTransitoValue: s.outrasObsEmTransitoValue || 0,
+          outrasObsEmTransitoCount: s.outrasObsEmTransitoCount || 0,
           problemaBancoValue: s.problemaBancoValue || 0,
           problemaBancoCount: s.problemaBancoCount || 0,
           pagoAguardandoPpValue: s.pagoAguardandoPpValue || 0,
@@ -769,8 +809,8 @@ class CloudSyncService {
       );
 
       // 3. Codificação colunar PURA e autossuficiente (mantém somente a Base de PPs mais recente com linhas)
-      const filesSummary = encodeFilesForCloud(files, { compactSupersededBasePps: true });
-      const basePpsSel = selectAuthoritativeBasePps(files);
+      const filesSummary = encodeFilesForCloud(effectiveFilesForPush, { compactSupersededBasePps: true });
+      const basePpsSel = selectAuthoritativeBasePps(effectiveFilesForPush);
       const basePpsExtractionHistory = [
         ...(basePpsSel.latestFile ? [basePpsSel.latestFile] : []),
         ...basePpsSel.olderFiles,
@@ -797,6 +837,8 @@ class CloudSyncService {
         grandTotalCount: activeMetrics.grandTotalCount || 0,
         totalBasePps: activeMetrics.totalBasePps || 0,
         totalPpProntas: activeMetrics.totalPpProntas || 0,
+        totalOutrasObsEmTransito: activeMetrics.totalOutrasObsEmTransito || 0,
+        countOutrasObsEmTransito: activeMetrics.countOutrasObsEmTransito || 0,
         totalAPagarSemOb: activeMetrics.totalAPagarSemOb || 0,
         countAPagarSemOb: activeMetrics.countAPagarSemOb || 0,
         totalProblemaBanco: activeMetrics.totalProblemaBanco || 0,
@@ -816,6 +858,9 @@ class CloudSyncService {
         consolidatedSuppliers: compactSuppliers,
       };
 
+      await loadObDetalheStoreAsync();
+      const compactObDetalheIndex = encodeCompactObDetalheStore(getObDetalheStore());
+
       const drivePayload = {
         targetFolderName: DRIVE_DATABASE_FOLDER_NAME,
         fileName: 'SESAP_PAINEL_STATE_V1.json',
@@ -828,7 +873,10 @@ class CloudSyncService {
         filesSummary,
         basePpsExtractionHistory,
         compactObIndex,
-        alerts: toastAlertService.getAlertsHistory(),
+        compactObDetalheIndex,
+        alerts: toastAlertService.getEventsForDriveSync(),
+        pendenciaStates: getPendenciaStates(),
+        alertBaseline: toastAlertService.exportBaselineSnapshot(),
         paraPublicar: paraPublicarService.getItems(),
         regrasRetencao,
         vinculosConciliacao,
@@ -837,8 +885,13 @@ class CloudSyncService {
           atendimentos: JSON.stringify(getAllAtendimentos()),
           metasMensais: JSON.stringify(getMetasStore()),
           categories: JSON.stringify(getCategories()),
+          categoriesSchemaVersion: getCategoriesSchemaVersion(),
           categoryOverrides: localStorage.getItem('sigecon_supplier_category_overrides'),
+          categoryOverridesMeta: JSON.stringify(getSupplierOverridesMeta()),
           autoCategories: localStorage.getItem('sigecon_supplier_auto_categories'),
+          supplierAliases: JSON.stringify(getSupplierAliases()),
+          publicEntityRules: JSON.stringify(getPublicEntitySuggestionRules()),
+          ignoredImports: JSON.stringify(getIgnoredImportsStore()),
         },
       };
 
@@ -882,13 +935,15 @@ class CloudSyncService {
         serializedPayload = JSON.stringify(drivePayload);
       }
 
-      // 6. Envia em uma única requisição HTTP POST para o Google Drive (com timeout + retry automático)
-      await this.postJsonToAppsScript(serializedPayload);
+      // 6. Comprime em gzip (CompressionStream) quando suportado e envia ao Google Drive
+      const encodedPayload = await encodeDriveStatePayload(serializedPayload);
+      const transportPayload = encodedPayload.payload;
+      await this.postJsonToAppsScript(transportPayload);
 
       // Espelho direto na pasta dedicada Painel_Financeiro_SESAP_Dados se o OAuth do Drive estiver conectado
       if (googleDriveService.getState().isConnected && googleDriveService.isConnected()) {
         googleDriveService
-          .saveStateToDriveFolder('SESAP_PAINEL_STATE_V1.json', serializedPayload)
+          .saveStateToDriveFolder('SESAP_PAINEL_STATE_V1.json', transportPayload)
           .catch((e) => console.warn('Espelho na pasta do Google Drive:', e));
       }
 
@@ -903,7 +958,7 @@ class CloudSyncService {
         syncStatus: 'synced',
         lastSyncAt: nowDate,
         lastSyncDevice: device,
-        remoteFilesCount: files.length,
+        remoteFilesCount: effectiveFilesForPush.length,
         errorMessage: null,
       });
 
@@ -949,7 +1004,8 @@ class CloudSyncService {
           throw new Error(`Falha HTTP ${response.status} ao consultar Google Drive.`);
         }
 
-        return await response.json();
+        const rawBuf = await response.arrayBuffer();
+        return await decodeDriveStateResponse(rawBuf);
       } finally {
         clearTimeout(timeoutId);
       }
@@ -975,7 +1031,7 @@ class CloudSyncService {
               'SESAP_PAINEL_STATE_V1.json'
             );
             if (driveFolderData) {
-              return driveFolderData;
+              return await decodeDriveStateResponse(driveFolderData);
             }
           }
           throw retryErr;
@@ -1172,7 +1228,7 @@ class CloudSyncService {
           }
         }
 
-        // 5. Restaurar alerts
+        // 5. Restaurar alerts (histórico de eventos), baseline compartilhada e workflow de pendências
         if (Array.isArray(data.alerts) && data.alerts.length > 0) {
           try {
             const normalizedAlerts = data.alerts.map((a: any) => ({
@@ -1182,6 +1238,20 @@ class CloudSyncService {
             toastAlertService.restoreAlertsHistory(normalizedAlerts);
           } catch (e) {
             console.warn('Erro ao restaurar alerts:', e);
+          }
+        }
+        if (data.alertBaseline && typeof data.alertBaseline === 'object') {
+          try {
+            toastAlertService.restoreBaselineSnapshot(data.alertBaseline);
+          } catch (e) {
+            console.warn('Erro ao restaurar baseline de alertas:', e);
+          }
+        }
+        if (data.pendenciaStates && typeof data.pendenciaStates === 'object') {
+          try {
+            mergePendenciaStatesFromCloud(data.pendenciaStates);
+          } catch (e) {
+            console.warn('Erro ao restaurar pendenciaStates:', e);
           }
         }
 
@@ -1198,8 +1268,32 @@ class CloudSyncService {
           } catch (_) {}
         }
 
-        // 7. Restaurar preferências locais (Recorrentes, Atendimentos no Mês, Categorias e Overrides)
+        // 6.4. Restaurar/mesclar lista de importações ignoradas ANTES de restaurar planilhas e detalhes de OBs
         let localPrefsHadNewer = false;
+        if (data.localPreferences && typeof data.localPreferences === 'object') {
+          try {
+            const ignoredMerge = mergeIgnoredImportsFromCloud(
+              (data.localPreferences as any).ignoredImports
+            );
+            if (ignoredMerge.localHadNewer) {
+              localPrefsHadNewer = true;
+            }
+          } catch (e) {
+            console.warn('Erro ao restaurar ignoredImports:', e);
+          }
+        }
+
+        // 6.5. Restaurar/mesclar Detalhamento Mensal de OBs/PPs (SIGEF)
+        if (isValidCompactObDetalheStore(data.compactObDetalheIndex)) {
+          try {
+            await loadObDetalheStoreAsync();
+            await mergeObDetalheFromCloud(data.compactObDetalheIndex, 'merge');
+          } catch (e) {
+            console.warn('Erro ao restaurar compactObDetalheIndex:', e);
+          }
+        }
+
+        // 7. Restaurar preferências locais (Recorrentes, Atendimentos no Mês, Categorias e Overrides)
         if (data.localPreferences && typeof data.localPreferences === 'object') {
           try {
             const prefs = data.localPreferences;
@@ -1222,39 +1316,45 @@ class CloudSyncService {
               }
             }
             if (typeof prefs.categories === 'string') {
-              localStorage.setItem('sigecon_categories_config', prefs.categories);
-              localStorage.setItem('sigecon_categories_v1', prefs.categories);
-              // Se a nuvem ainda contiver o esquema legado v1 (sem cat_transf/cat_jud ou com nomes antigos),
-              // remove o marcador de versão para que getCategories() migre automaticamente para v2.
               try {
                 const parsedCats = JSON.parse(prefs.categories);
-                if (Array.isArray(parsedCats)) {
-                  const hasNewIds =
-                    parsedCats.some((c: any) => c?.id === 'cat_transf') &&
-                    parsedCats.some((c: any) => c?.id === 'cat_jud');
-                  const legacyNames = new Set([
-                    'Medicamentos e Farmacêuticos',
-                    'Materiais e Insumos Hospitalares',
-                    'Serviços de Saúde e Assistência',
-                    'Alimentação e Nutrição',
-                    'Engenharia, Obras e Manutenção',
-                    'Serviços Gerais e Logística',
-                  ]);
-                  const hasLegacyDefaultName = parsedCats.some(
-                    (c: any) => c?.isDefault !== false && legacyNames.has(c?.name)
-                  );
-                  if (!hasNewIds || hasLegacyDefaultName) {
-                    localStorage.removeItem('sigecon_categories_schema_v');
-                    getCategories();
-                  }
+                if (Array.isArray(parsedCats) && parsedCats.length > 0) {
+                  const remoteSchema =
+                    typeof prefs.categoriesSchemaVersion === 'string'
+                      ? prefs.categoriesSchemaVersion
+                      : null;
+                  const migratedCats = migrateCategoriesFromCloudSnapshot(parsedCats, remoteSchema);
+                  saveCategories(migratedCats);
                 }
               } catch (_) {}
             }
             if (typeof prefs.categoryOverrides === 'string') {
-              localStorage.setItem('sigecon_supplier_category_overrides', prefs.categoryOverrides);
+              const overridesMerge = mergeCategoryOverridesFromCloud(
+                prefs.categoryOverrides,
+                typeof prefs.categoryOverridesMeta === 'string' ? prefs.categoryOverridesMeta : null
+              );
+              if (overridesMerge.localHadNewer) {
+                localPrefsHadNewer = true;
+              }
             }
             if (typeof prefs.autoCategories === 'string') {
               localStorage.setItem('sigecon_supplier_auto_categories', prefs.autoCategories);
+            }
+            if (typeof prefs.supplierAliases === 'string') {
+              try {
+                const parsedAliases = JSON.parse(prefs.supplierAliases);
+                if (parsedAliases && typeof parsedAliases === 'object') {
+                  mergeSupplierAliasesFromCloud(parsedAliases);
+                }
+              } catch (_) {}
+            }
+            if (typeof prefs.publicEntityRules === 'string') {
+              try {
+                const parsedRules = JSON.parse(prefs.publicEntityRules);
+                if (Array.isArray(parsedRules) && parsedRules.length > 0) {
+                  savePublicEntitySuggestionRules(parsedRules);
+                }
+              } catch (_) {}
             }
             if (typeof window !== 'undefined') {
               window.dispatchEvent(new Event('finance_atendimento_mensal_changed'));
@@ -1262,6 +1362,7 @@ class CloudSyncService {
               window.dispatchEvent(new Event('sigecon_categories_changed'));
               window.dispatchEvent(new Event('sigecon_category_sync_event'));
               window.dispatchEvent(new Event('finance_recurring_changed'));
+              window.dispatchEvent(new Event(IGNORED_IMPORTS_CHANGED_EVENT));
             }
           } catch (e) {
             console.warn('Erro ao restaurar localPreferences:', e);
@@ -1284,10 +1385,25 @@ class CloudSyncService {
         this.isApplyingCloudPull = false;
       }
 
+      // Remove eventuais planilhas que estejam marcadas como ignoradas pelo usuário
+      const { kept: nonIgnoredRemoteFiles, ignored: skippedRemoteFiles } =
+        filterOutIgnoredFiles(parsedFilesSummary);
+      if (skippedRemoteFiles.length > 0) {
+        parsedFilesSummary = nonIgnoredRemoteFiles;
+        const obsForRecalc = parsedCompactOBs.length > 0 ? parsedCompactOBs : null;
+        const recomputed = processUploadedFiles(parsedFilesSummary, obsForRecalc);
+        enrichSuppliersWithOrdensBancarias(
+          recomputed.consolidatedSuppliers,
+          obsForRecalc,
+          parsedFilesSummary
+        );
+        parsedMetrics = recomputed;
+      }
+
       // Preserva arquivos e OBs locais completos SOMENTE no navegador do Administrador que acabou de enviar esta exata versão.
       // Para qualquer outro login/dispositivo ou versão remota diferente, aplica sempre os dados atualizados da nuvem.
       const localState = await loadAppState();
-      const localFiles = localState?.files || [];
+      const localFiles = filterOutIgnoredFiles(localState?.files || []).kept;
       const { cleanFiles: cleanLocalFiles } = filterCleanFiles(localFiles);
       const localOBState = await loadOrdensBancariasAsync();
       const localOBs = localOBState?.items || [];
@@ -1497,6 +1613,7 @@ class CloudSyncService {
         metrics: null,
         filesSummary: [],
         compactObIndex: null,
+        compactObDetalheIndex: null,
         compactOBs: [],
         alerts: [],
         paraPublicar: [],
@@ -1542,6 +1659,9 @@ class CloudSyncService {
     const obState = getStoredOrdensBancarias();
     const paraPublicar = paraPublicarService.getItems();
 
+    await loadObDetalheStoreAsync();
+    const compactObDetalheIndex = encodeCompactObDetalheStore(getObDetalheStore());
+
     const backupObj = {
       app: 'SESAP_PAINEL_FINANCEIRO',
       version: 2,
@@ -1551,6 +1671,7 @@ class CloudSyncService {
       ordensBancarias: obState.items || [],
       ordensBancariasFileName: obState.fileName || '',
       paraPublicar,
+      compactObDetalheIndex,
     };
 
     const jsonStr = JSON.stringify(backupObj, null, 2);
@@ -1588,6 +1709,11 @@ class CloudSyncService {
       // Restore publication queue
       if (Array.isArray(data.paraPublicar) && data.paraPublicar.length > 0) {
         paraPublicarService.restoreItems(data.paraPublicar);
+      }
+
+      // Restore OB/PP detailed extractions
+      if (isValidCompactObDetalheStore(data.compactObDetalheIndex)) {
+        await mergeObDetalheFromCloud(data.compactObDetalheIndex, 'replace');
       }
 
       // Push to Google Drive if admin

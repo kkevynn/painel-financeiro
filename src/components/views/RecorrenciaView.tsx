@@ -19,6 +19,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Loader2,
+  TrendingUp,
 } from 'lucide-react';
 import { loadXlsx } from '../../utils/lazyLibs';
 import {
@@ -36,8 +37,18 @@ import {
   clearAllManualRecurringSuppliers,
   calculateManualRecurringMetrics,
 } from '../../utils/recorrenciaService';
-import { InfoHelpButton } from '../InfoHelpButton';
 import { formatBRL } from '../../utils/excelParser';
+import { LABEL_OB_AO, LABEL_OB_AO_UPPER } from '../../utils/situacoesSigef';
+import {
+  PageHeader,
+  KpiCard,
+  SectionCard,
+  DATA_TABLE_CLASSES,
+  Badge,
+  InlineAlert,
+  UiButton,
+  formatCompactBRL,
+} from '../common/ui';
 
 interface RecorrenciaViewProps {
   metrics: DashboardMetrics;
@@ -338,7 +349,7 @@ export const RecorrenciaView: React.FC<RecorrenciaViewProps> = ({ metrics, files
         FORNECEDOR: s.name,
         CNPJ: s.cnpj,
         OBSERVAÇÕES: s.notes || '-',
-        'BASE DE PPS (R$)': (s.basePpsValue || s.ppProntasValue || 0),
+        [`${LABEL_OB_AO_UPPER} (R$)`]: (s.basePpsValue || s.ppProntasValue || 0),
         'LIQUIDAÇÃO OBEDECE (R$)': s.liqObedeceValue || 0,
         'LIQUIDAÇÃO NÃO OBEDECE (R$)': s.liqNaoObedeceValue || 0,
         'VALOR TOTAL (R$)': s.totalValue,
@@ -362,111 +373,170 @@ export const RecorrenciaView: React.FC<RecorrenciaViewProps> = ({ metrics, files
 
   return (
     <div className="space-y-6">
-
-      {/* TOAST NOTIFICATION */}
+      {/* Toast Notification */}
       {toastMessage && (
-        <div className="fixed bottom-6 right-6 z-50 bg-slate-900 text-white px-4 py-3 rounded-xl shadow-xl flex items-center gap-2.5 text-xs font-semibold animate-in fade-in slide-in-from-bottom-2">
-          <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+        <div
+          role="status"
+          className="fixed bottom-6 right-6 z-50 bg-white text-slate-900 border border-emerald-200 px-4 py-3 rounded-xl shadow-lg flex items-center gap-2.5 text-xs font-medium animate-in fade-in slide-in-from-bottom-2"
+        >
+          <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
           <span>{toastMessage}</span>
         </div>
       )}
-      
-      {/* Title & Info */}
-      <div className="flex items-center gap-2.5">
-        <h2 className="text-xl font-black text-slate-900 tracking-tight">
-          Fornecedores Recorrentes
-        </h2>
-        <InfoHelpButton
-          title="Fornecedores Recorrentes"
-          variant="light"
-          content={
-            <p>
-              Gestão e acompanhamento contínuo dos prestadores de serviços, concessionárias e contratos permanentes da SESAP/FES, permitindo monitorar movimentações e saldos nas etapas de liquidação.
-            </p>
-          }
+
+      <PageHeader
+        title="Fornecedores Recorrentes"
+        subtitle="Gestão e acompanhamento contínuo de prestadores, concessionárias e contratos permanentes da SESAP/FES."
+        actions={
+          <>
+            <UiButton
+              variant="secondary"
+              size="sm"
+              onClick={handleExportExcel}
+              disabled={isExporting || displaySuppliers.length === 0}
+              title="Exportar para Excel"
+            >
+              {isExporting ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin text-emerald-700" />
+                  <span>Exportando...</span>
+                </>
+              ) : (
+                <>
+                  <Download className="w-4 h-4 text-emerald-700" />
+                  <span>Exportar Excel</span>
+                </>
+              )}
+            </UiButton>
+            <UiButton
+              variant="primary"
+              size="sm"
+              onClick={() => {
+                setFormError(null);
+                setSelectedCreditorKeys(new Set());
+                setAddMode(availableCreditorsFromFiles.length > 0 ? 'multi' : 'manual');
+                setIsAddModalOpen(true);
+              }}
+            >
+              <Plus className="w-4 h-4" />
+              <span>Adicionar fornecedor</span>
+            </UiButton>
+          </>
+        }
+        moreActions={[
+          {
+            id: 'restore-defaults',
+            label: 'Restaurar lista padrão',
+            description: 'Reinicia os recorrentes para a configuração inicial',
+            icon: <RotateCcw className="w-4 h-4" />,
+            onClick: () => setIsResetConfirmOpen(true),
+          },
+        ]}
+      />
+
+      {/* 1. Top Summary Metrics */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+        <KpiCard
+          label="Fornecedores cadastrados"
+          value={summary.totalRegistered.toLocaleString('pt-BR')}
+          support="Contratos permanentes monitorados"
+          tone="slate"
+          icon={<Repeat className="w-4 h-4" />}
+        />
+
+        <KpiCard
+          label="Com movimentação nos arquivos"
+          value={summary.totalWithTransactions.toLocaleString('pt-BR')}
+          support={`de ${summary.totalRegistered} cadastrados`}
+          tone="emerald"
+          icon={<CheckCircle2 className="w-4 h-4" />}
+        />
+
+        <KpiCard
+          label="Valor total recorrente"
+          value={formatCompactBRL(summary.totalRecurringValue, 100_000_000)}
+          fullValue={formatBRL(summary.totalRecurringValue)}
+          support="Soma consolidada nas etapas ativas"
+          tone="teal"
+          icon={<TrendingUp className="w-4 h-4" />}
         />
       </div>
 
-      {/* 1. TOP SUMMARY METRICS */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-        
-        {/* Total Cadastrados */}
-        <div className="bg-white rounded-2xl p-5 border border-slate-200/90 shadow-2xs">
-          <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block">
-            Fornecedores Cadastrados
-          </span>
-          <div className="text-2xl font-black text-slate-900 font-mono mt-1">
-            {summary.totalRegistered}
-          </div>
-        </div>
-
-        {/* Com Movimentação no Período */}
-        <div className="bg-white rounded-2xl p-5 border border-emerald-200/90 shadow-2xs">
-          <span className="text-[11px] font-bold text-emerald-800 uppercase tracking-wider block">
-            Com Movimentação nos Arquivos
-          </span>
-          <div className="text-2xl font-black text-emerald-950 font-mono mt-1">
-            {summary.totalWithTransactions}{' '}
-            <span className="text-xs font-semibold text-emerald-700">de {summary.totalRegistered}</span>
-          </div>
-        </div>
-
-        {/* Valor Total Recorrente */}
-        <div className="bg-white rounded-2xl p-5 border border-slate-200/90 shadow-2xs">
-          <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block">
-            Valor Total
-          </span>
-          <div
-            className="text-xl font-black text-slate-900 font-mono mt-1 truncate"
-            title={formatBRL(summary.totalRecurringValue)}
-          >
-            {formatBRL(summary.totalRecurringValue)}
-          </div>
-        </div>
-
-      </div>
-
-      {/* 2. MAIN TABLE CARD */}
-      <div className="bg-white rounded-2xl p-6 shadow-xs border border-slate-200/90 space-y-5">
-        
+      {/* 2. Main Table Card */}
+      <SectionCard
+        noPadding
+        title="Lista de fornecedores recorrentes"
+        subtitle={`${displaySuppliers.length} de ${manualList.length} fornecedores exibidos`}
+        footer={
+          totalPages > 1 && pageSize > 0 ? (
+            <div className="flex flex-col sm:flex-row items-center justify-between gap-3">
+              <span className="tabular-nums">
+                Exibindo <strong className="font-semibold text-slate-900">{paginatedSuppliers.length}</strong> de{' '}
+                <strong className="font-semibold text-slate-900">{displaySuppliers.length}</strong> fornecedores (cadastrados: {manualList.length})
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                  disabled={currentPage === 1}
+                  aria-label="Página anterior"
+                  className="p-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer"
+                  title="Página anterior"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                </button>
+                <span className="px-2.5 py-1 font-medium text-slate-700 tabular-nums">
+                  Página {currentPage} de {totalPages}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                  disabled={currentPage === totalPages}
+                  aria-label="Próxima página"
+                  className="p-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer"
+                  title="Próxima página"
+                >
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+          ) : undefined
+        }
+      >
         {/* Controls Bar */}
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-          
-          {/* Search input */}
+        <div className="px-4 sm:px-5 py-3.5 border-b border-slate-100 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           <div className="relative flex-1 max-w-md">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               type="text"
               value={searchTerm}
               onChange={(e) => setSearchTerm(e.target.value)}
               placeholder="Pesquisar fornecedor cadastrado ou CNPJ..."
-              className="w-full pl-9 pr-4 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-emerald-500 focus:bg-white transition"
+              aria-label="Pesquisar fornecedor recorrente"
+              className="w-full pl-9 pr-3 py-1.5 bg-white border border-slate-200 rounded-lg text-sm text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-emerald-600/30 focus:border-emerald-600"
             />
           </div>
 
-          {/* Action buttons & Filters */}
           <div className="flex flex-wrap items-center gap-2">
-            
-            {/* Filter Toggle */}
             <button
               type="button"
               onClick={() => setFilterActiveOnly(!filterActiveOnly)}
-              className={`px-3 py-2 text-xs font-bold rounded-xl border transition cursor-pointer active:scale-98 ${
+              className={`px-3 py-1.5 text-xs font-medium rounded-lg border transition cursor-pointer ${
                 filterActiveOnly
-                  ? 'bg-emerald-600 text-white border-emerald-600 shadow-2xs'
-                  : 'bg-slate-100 text-slate-700 border-slate-200 hover:bg-slate-200'
+                  ? 'bg-emerald-50 text-emerald-800 border-emerald-300'
+                  : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
               }`}
             >
-              {filterActiveOnly ? 'Apenas com Movimentação' : 'Todos os Cadastrados'}
+              {filterActiveOnly ? 'Apenas com movimentação' : 'Todos os cadastrados'}
             </button>
 
-            {/* Page size selector */}
-            <div className="flex items-center gap-1.5 text-xs text-slate-600 font-bold bg-slate-50 px-2.5 py-2 rounded-xl border border-slate-200">
-              <span className="text-[11px] text-slate-400">Exibir:</span>
+            <div className="flex items-center gap-1.5 text-xs text-slate-600 bg-white px-2.5 py-1.5 rounded-lg border border-slate-200">
+              <span>Exibir:</span>
               <select
                 value={pageSize}
                 onChange={(e) => setPageSize(Number(e.target.value))}
-                className="bg-transparent border-none font-bold text-slate-800 text-xs cursor-pointer focus:outline-none"
+                aria-label="Quantidade por página"
+                className="bg-transparent border-none font-medium text-slate-800 text-xs cursor-pointer focus:outline-none"
               >
                 <option value={25}>25</option>
                 <option value={50}>50</option>
@@ -474,292 +544,185 @@ export const RecorrenciaView: React.FC<RecorrenciaViewProps> = ({ metrics, files
                 <option value={0}>Todos</option>
               </select>
             </div>
-
-            {/* Reset / Restore Defaults */}
-            <button
-              type="button"
-              onClick={() => setIsResetConfirmOpen(true)}
-              className="px-3 py-2 bg-white hover:bg-slate-50 text-slate-600 border border-slate-300 text-xs font-bold rounded-xl shadow-2xs transition flex items-center gap-1.5 cursor-pointer active:scale-98"
-              title="Restaurar lista padrão"
-            >
-              <RotateCcw className="w-3.5 h-3.5 text-slate-500" />
-              <span className="hidden sm:inline">Restaurar</span>
-            </button>
-
-            {/* Export button */}
-            <button
-              type="button"
-              onClick={handleExportExcel}
-              disabled={isExporting}
-              className="px-3.5 py-2 bg-white hover:bg-slate-50 text-slate-700 border border-slate-300 text-xs font-bold rounded-xl shadow-2xs transition flex items-center gap-1.5 cursor-pointer active:scale-98 disabled:opacity-75 disabled:cursor-wait"
-              title="Exportar para Excel"
-            >
-              {isExporting ? (
-                <>
-                  <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-700" />
-                  <span>Exportando...</span>
-                </>
-              ) : (
-                <>
-                  <Download className="w-3.5 h-3.5 text-emerald-700" />
-                  <span>Exportar</span>
-                </>
-              )}
-            </button>
-
-            {/* Add Manual Supplier Button */}
-            <button
-              type="button"
-              onClick={() => {
-                setFormError(null);
-                setSelectedCreditorKeys(new Set());
-                setAddMode(availableCreditorsFromFiles.length > 0 ? 'multi' : 'manual');
-                setIsAddModalOpen(true);
-              }}
-              className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold rounded-xl shadow-md shadow-emerald-600/20 transition flex items-center gap-1.5 cursor-pointer active:scale-98"
-            >
-              <Plus className="w-4 h-4" />
-              <span>Adicionar Fornecedor</span>
-            </button>
-
           </div>
         </div>
 
         {/* Recurrence Table */}
-        <div className="border border-slate-200/90 rounded-xl overflow-hidden shadow-2xs">
-          <div className="overflow-x-auto overflow-y-auto max-h-[600px]">
-            <table className="w-full text-left border-collapse text-xs">
-              <thead className="sticky top-0 z-10 bg-slate-100/95 backdrop-blur-xs shadow-2xs">
-                <tr className="border-b border-slate-200 text-slate-700 font-bold uppercase tracking-wider text-[11px]">
-                  <th className="py-3 px-3 w-12 text-center text-slate-400">#</th>
+        <div className={`${DATA_TABLE_CLASSES.container} max-h-[600px] overflow-y-auto`}>
+          <table className={DATA_TABLE_CLASSES.table}>
+            <thead className={DATA_TABLE_CLASSES.thead}>
+              <tr>
+                <th className={`${DATA_TABLE_CLASSES.th} w-12 text-center`}>#</th>
+                <th className={`${DATA_TABLE_CLASSES.th} min-w-[260px]`}>
+                  <button
+                    type="button"
+                    onClick={() => toggleSort('name')}
+                    className="inline-flex items-center gap-1 hover:text-emerald-700 cursor-pointer"
+                  >
+                    <span>Fornecedor / CNPJ</span>
+                    <ArrowUpDown className="w-3.5 h-3.5 text-slate-400" />
+                  </button>
+                </th>
+                <th className={`${DATA_TABLE_CLASSES.th} min-w-[190px]`}>Observação / Contrato</th>
+                <th className={`${DATA_TABLE_CLASSES.thRight} min-w-[140px]`}>
+                  <button
+                    type="button"
+                    onClick={() => toggleSort('ppProntasValue')}
+                    className="inline-flex items-center justify-end gap-1 w-full hover:text-emerald-700 cursor-pointer"
+                  >
+                    <span>{LABEL_OB_AO}</span>
+                    <ArrowUpDown className="w-3.5 h-3.5 text-slate-400" />
+                  </button>
+                </th>
+                <th className={`${DATA_TABLE_CLASSES.thRight} min-w-[155px]`}>
+                  <button
+                    type="button"
+                    onClick={() => toggleSort('liqObedeceValue')}
+                    className="inline-flex items-center justify-end gap-1 w-full hover:text-emerald-700 cursor-pointer"
+                  >
+                    <span>Liquidado - Obedece</span>
+                    <ArrowUpDown className="w-3.5 h-3.5 text-slate-400" />
+                  </button>
+                </th>
+                <th className={`${DATA_TABLE_CLASSES.thRight} min-w-[165px]`}>
+                  <button
+                    type="button"
+                    onClick={() => toggleSort('liqNaoObedeceValue')}
+                    className="inline-flex items-center justify-end gap-1 w-full hover:text-emerald-700 cursor-pointer"
+                  >
+                    <span>Liquidado - Não Obedece</span>
+                    <ArrowUpDown className="w-3.5 h-3.5 text-slate-400" />
+                  </button>
+                </th>
+                <th className={`${DATA_TABLE_CLASSES.thRight} min-w-[150px]`}>
+                  <button
+                    type="button"
+                    onClick={() => toggleSort('totalValue')}
+                    className="inline-flex items-center justify-end gap-1 w-full hover:text-emerald-700 cursor-pointer text-slate-900"
+                  >
+                    <span>Valor total</span>
+                    <ArrowUpDown className="w-3.5 h-3.5 text-slate-400" />
+                  </button>
+                </th>
+                <th className={`${DATA_TABLE_CLASSES.th} text-center min-w-[100px]`}>Ações</th>
+              </tr>
+            </thead>
 
-                  {/* Fornecedor */}
-                  <th className="py-3 px-4 min-w-[280px]">
-                    <button
-                      type="button"
-                      onClick={() => toggleSort('name')}
-                      className="flex items-center gap-1 hover:text-emerald-700 cursor-pointer font-extrabold active:scale-98"
-                    >
-                      <span>Fornecedor / CNPJ</span>
-                      <ArrowUpDown className="w-3 h-3 text-slate-400" />
-                    </button>
-                  </th>
-
-                  {/* Observação / Notas */}
-                  <th className="py-3 px-3 min-w-[200px]">
-                    <span>Observação / Contrato</span>
-                  </th>
-
-                  {/* Base de PPs */}
-                  <th className="py-3 px-3.5 text-right min-w-[140px] whitespace-nowrap">
-                    <button
-                      type="button"
-                      onClick={() => toggleSort('ppProntasValue')}
-                      className="flex items-center justify-end gap-1 w-full hover:text-emerald-700 cursor-pointer font-bold text-slate-700 active:scale-98 whitespace-nowrap"
-                    >
-                      <span>Base de PPs</span>
-                      <ArrowUpDown className="w-3 h-3 text-slate-400" />
-                    </button>
-                  </th>
-
-                  {/* Liquidado - Obedece */}
-                  <th className="py-3 px-3.5 text-right min-w-[155px] whitespace-nowrap">
-                    <button
-                      type="button"
-                      onClick={() => toggleSort('liqObedeceValue')}
-                      className="flex items-center justify-end gap-1 w-full hover:text-emerald-700 cursor-pointer font-bold text-slate-700 active:scale-98 whitespace-nowrap"
-                    >
-                      <span>Liquidado - Obedece</span>
-                      <ArrowUpDown className="w-3 h-3 text-slate-400" />
-                    </button>
-                  </th>
-
-                  {/* Liquidado - Não Obedece */}
-                  <th className="py-3 px-3.5 text-right min-w-[165px] whitespace-nowrap">
-                    <button
-                      type="button"
-                      onClick={() => toggleSort('liqNaoObedeceValue')}
-                      className="flex items-center justify-end gap-1 w-full hover:text-emerald-700 cursor-pointer font-bold text-slate-700 active:scale-98 whitespace-nowrap"
-                    >
-                      <span>Liquidado - Não Obedece</span>
-                      <ArrowUpDown className="w-3 h-3 text-slate-400" />
-                    </button>
-                  </th>
-
-                  {/* Valor Total */}
-                  <th className="py-3 px-4 text-right min-w-[150px] whitespace-nowrap">
-                    <button
-                      type="button"
-                      onClick={() => toggleSort('totalValue')}
-                      className="flex items-center justify-end gap-1 w-full hover:text-emerald-700 cursor-pointer font-extrabold text-slate-900 active:scale-98 whitespace-nowrap"
-                    >
-                      <span>Valor Total</span>
-                      <ArrowUpDown className="w-3 h-3 text-slate-400" />
-                    </button>
-                  </th>
-
-                  {/* Ações */}
-                  <th className="py-3 px-3 text-center min-w-[130px] whitespace-nowrap">
-                    <span>Ações</span>
-                  </th>
+            <tbody className={DATA_TABLE_CLASSES.tbody}>
+              {paginatedSuppliers.length === 0 ? (
+                <tr>
+                  <td colSpan={8} className="py-12 text-center text-sm text-slate-500">
+                    Nenhum fornecedor recorrente cadastrado ou localizado. Clique em &ldquo;Adicionar fornecedor&rdquo; para cadastrar.
+                  </td>
                 </tr>
-              </thead>
+              ) : (
+                paginatedSuppliers.map((supplier, idx) => {
+                  const realIndex = pageSize === 0 ? idx + 1 : (currentPage - 1) * pageSize + idx + 1;
+                  const basePpsVal = supplier.basePpsValue || supplier.ppProntasValue || 0;
+                  return (
+                    <tr
+                      key={`rec_row_${supplier.id || `${supplier.cnpj || 'NI'}_${supplier.name}_${idx}`}`}
+                      className={DATA_TABLE_CLASSES.tr}
+                    >
+                      <td className={`${DATA_TABLE_CLASSES.td} text-center font-mono text-xs text-slate-500 tabular-nums`}>
+                        {realIndex}
+                      </td>
 
-              <tbody className="divide-y divide-slate-100 font-medium">
-                {paginatedSuppliers.length === 0 ? (
-                  <tr>
-                    <td colSpan={8} className="py-12 text-center text-slate-400 italic">
-                      Nenhum fornecedor recorrente cadastrado ou localizado. Clique em "Adicionar Fornecedor" para cadastrar.
-                    </td>
-                  </tr>
-                ) : (
-                  paginatedSuppliers.map((supplier, idx) => {
-                    const realIndex = pageSize === 0 ? idx + 1 : (currentPage - 1) * pageSize + idx + 1;
-                    return (
-                      <tr
-                        key={`rec_row_${supplier.id || `${supplier.cnpj || 'NI'}_${supplier.name}_${idx}`}`}
-                        className="hover:bg-slate-50/80 transition-colors"
-                      >
-                        {/* Index */}
-                        <td className="py-3 px-3 text-center font-mono text-[11px] text-slate-400 border-r border-slate-100 whitespace-nowrap">
-                          {realIndex}
-                        </td>
-
-                        {/* Fornecedor e CNPJ */}
-                        <td className="py-3 px-4 border-r border-slate-100">
-                          <div className="space-y-0.5">
-                            <span
-                              className="font-extrabold text-slate-900 block truncate max-w-xs sm:max-w-md text-xs"
-                              title={supplier.name}
-                            >
-                              {supplier.name}
-                            </span>
-                            <span className="text-[11px] font-mono text-slate-500 whitespace-nowrap">
-                              {supplier.cnpj !== 'N/I' ? supplier.cnpj : 'CNPJ Não Informado'}
-                            </span>
-                          </div>
-                        </td>
-
-                        {/* Observações / Notas */}
-                        <td className="py-3 px-3 border-r border-slate-100 text-slate-600 text-[11px]">
-                          {supplier.notes ? (
-                            <span className="bg-slate-100 text-slate-700 px-2 py-0.5 rounded-md border border-slate-200 line-clamp-2" title={supplier.notes}>
-                              {supplier.notes}
-                            </span>
-                          ) : (
-                            <span className="text-slate-300">-</span>
-                          )}
-                        </td>
-
-                        {/* Base de PPs */}
-                        <td className="py-3 px-3.5 text-right font-mono text-xs border-r border-slate-100 text-slate-700 whitespace-nowrap">
-                          {(supplier.basePpsValue || supplier.ppProntasValue || 0) > 0 ? formatBRL(supplier.basePpsValue || supplier.ppProntasValue || 0) : '-'}
-                        </td>
-
-                        {/* Liq. Obedece */}
-                        <td className="py-3 px-3.5 text-right font-mono text-xs border-r border-slate-100 text-slate-700 whitespace-nowrap">
-                          {supplier.liqObedeceValue > 0 ? formatBRL(supplier.liqObedeceValue) : '-'}
-                        </td>
-
-                        {/* Liq. Não Obedece */}
-                        <td className="py-3 px-3.5 text-right font-mono text-xs border-r border-slate-100 text-slate-700 whitespace-nowrap">
-                          {supplier.liqNaoObedeceValue > 0 ? formatBRL(supplier.liqNaoObedeceValue) : '-'}
-                        </td>
-
-                        {/* Valor Total */}
-                        <td className="py-3 px-4 text-right font-mono border-r border-slate-100 whitespace-nowrap">
-                          <span className="text-xs font-black text-slate-950 whitespace-nowrap">
-                            {formatBRL(supplier.totalValue)}
+                      <td className={DATA_TABLE_CLASSES.td}>
+                        <div className="space-y-0.5">
+                          <span
+                            className="font-medium text-slate-900 block truncate max-w-xs sm:max-w-md text-sm"
+                            title={supplier.name}
+                          >
+                            {supplier.name}
                           </span>
-                        </td>
+                          <span className="text-xs font-mono text-slate-500 whitespace-nowrap block">
+                            {supplier.cnpj !== 'N/I' ? supplier.cnpj : 'CNPJ não informado'}
+                          </span>
+                        </div>
+                      </td>
 
-                        {/* Ações (Editar / Excluir) */}
-                        <td className="py-3 px-3 text-center whitespace-nowrap">
-                          <div className="flex items-center justify-center w-full gap-1.5 whitespace-nowrap">
-                            {/* Edit Button */}
-                            <button
-                              type="button"
-                              onClick={() => handleOpenEditModal(supplier)}
-                              className="p-1.5 text-slate-400 hover:text-emerald-700 hover:bg-emerald-50 rounded-lg transition cursor-pointer active:scale-95 whitespace-nowrap"
-                              title="Editar dados e observações do fornecedor"
-                            >
-                              <Pencil className="w-4 h-4 shrink-0" />
-                            </button>
+                      <td className={`${DATA_TABLE_CLASSES.td} text-xs text-slate-600`}>
+                        {supplier.notes ? (
+                          <span className="line-clamp-2" title={supplier.notes}>
+                            {supplier.notes}
+                          </span>
+                        ) : (
+                          <span className="text-slate-400">—</span>
+                        )}
+                      </td>
 
-                            {/* Delete Button */}
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setSupplierToDelete({
-                                  id: supplier.id || '',
-                                  name: supplier.name,
-                                  cnpj: supplier.cnpj,
-                                });
-                              }}
-                              className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition cursor-pointer active:scale-95 whitespace-nowrap"
-                              title="Excluir da lista de fornecedores recorrentes"
-                            >
-                              <Trash2 className="w-4 h-4 shrink-0" />
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
-          </div>
+                      <td className={`${DATA_TABLE_CLASSES.tdNum} ${basePpsVal > 0 ? 'text-emerald-800' : 'text-slate-400'}`}>
+                        {basePpsVal > 0 ? formatBRL(basePpsVal) : '—'}
+                      </td>
+
+                      <td className={`${DATA_TABLE_CLASSES.tdNum} ${supplier.liqObedeceValue > 0 ? 'text-sky-800' : 'text-slate-400'}`}>
+                        {supplier.liqObedeceValue > 0 ? formatBRL(supplier.liqObedeceValue) : '—'}
+                      </td>
+
+                      <td className={`${DATA_TABLE_CLASSES.tdNum} ${supplier.liqNaoObedeceValue > 0 ? 'text-amber-800' : 'text-slate-400'}`}>
+                        {supplier.liqNaoObedeceValue > 0 ? formatBRL(supplier.liqNaoObedeceValue) : '—'}
+                      </td>
+
+                      <td className={`${DATA_TABLE_CLASSES.tdNum} font-semibold text-slate-900`}>
+                        {formatBRL(supplier.totalValue)}
+                      </td>
+
+                      <td className={`${DATA_TABLE_CLASSES.td} text-center whitespace-nowrap`}>
+                        <div className="flex items-center justify-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => handleOpenEditModal(supplier)}
+                            aria-label={`Editar ${supplier.name}`}
+                            className="p-1.5 text-slate-500 hover:text-emerald-700 hover:bg-emerald-50 rounded-lg transition cursor-pointer"
+                            title="Editar dados e observações do fornecedor"
+                          >
+                            <Pencil className="w-4 h-4 shrink-0" />
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSupplierToDelete({
+                                id: supplier.id || '',
+                                name: supplier.name,
+                                cnpj: supplier.cnpj,
+                              });
+                            }}
+                            aria-label={`Excluir ${supplier.name}`}
+                            className="p-1.5 text-slate-500 hover:text-rose-700 hover:bg-rose-50 rounded-lg transition cursor-pointer"
+                            title="Excluir da lista de fornecedores recorrentes"
+                          >
+                            <Trash2 className="w-4 h-4 shrink-0" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
         </div>
+      </SectionCard>
 
-        {/* Pagination Footer */}
-        {totalPages > 1 && pageSize > 0 && (
-          <div className="flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-500 pt-2 font-medium">
-            <span>
-              Exibindo <strong>{paginatedSuppliers.length}</strong> de <strong>{displaySuppliers.length}</strong> fornecedores (Cadastrados: {manualList.length})
-            </span>
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
-                disabled={currentPage === 1}
-                className="p-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer active:scale-95"
-                title="Página Anterior"
-              >
-                <ChevronLeft className="w-4 h-4" />
-              </button>
-              <span className="px-3 py-1 font-bold text-slate-700 bg-slate-100 rounded-lg text-xs">
-                Página {currentPage} de {totalPages}
-              </span>
-              <button
-                type="button"
-                onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
-                disabled={currentPage === totalPages}
-                className="p-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer active:scale-95"
-                title="Próxima Página"
-              >
-                <ChevronRight className="w-4 h-4" />
-              </button>
-            </div>
-          </div>
-        )}
-
-      </div>
-
-      {/* 3. MODAL: ADICIONAR FORNECEDOR COM SELEÇÃO MÚLTIPLA OU INDIVIDUAL */}
+      {/* 3. Modal: Adicionar Fornecedor */}
       {isAddModalOpen && (
-        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-3xl w-full p-6 shadow-2xl border border-slate-200 space-y-5 max-h-[90vh] flex flex-col">
-            
-            {/* Modal Header */}
-            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-              <div className="flex items-center gap-2.5">
-                <div className="w-8 h-8 rounded-xl bg-emerald-100 text-emerald-700 flex items-center justify-center">
-                  <Plus className="w-5 h-5" />
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="modal-add-rec-title"
+        >
+          <div className="bg-white rounded-xl max-w-3xl w-full p-5 sm:p-6 shadow-xl border border-slate-200 space-y-5 max-h-[90vh] flex flex-col">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3.5">
+              <div className="flex items-center gap-3">
+                <div className="w-9 h-9 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-700 flex items-center justify-center shrink-0">
+                  <Plus className="w-4 h-4" />
                 </div>
                 <div>
-                  <h3 className="text-base font-extrabold text-slate-900">
-                    Adicionar Fornecedores Recorrentes
+                  <h3 id="modal-add-rec-title" className="text-base font-semibold text-slate-900">
+                    Adicionar fornecedores recorrentes
                   </h3>
                   <p className="text-xs text-slate-500">
                     Selecione múltiplos favorecidos das planilhas ou cadastre manualmente.
@@ -769,105 +732,104 @@ export const RecorrenciaView: React.FC<RecorrenciaViewProps> = ({ metrics, files
               <button
                 type="button"
                 onClick={() => setIsAddModalOpen(false)}
-                className="p-1.5 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-xl transition cursor-pointer"
+                aria-label="Fechar modal"
+                className="p-1.5 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-lg transition cursor-pointer"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
             {/* Mode Switcher Tabs */}
-            <div className="flex items-center gap-2 border-b border-slate-200 pb-3">
+            <div className="flex flex-wrap items-center gap-1.5 bg-slate-100 p-1 rounded-lg self-start">
               <button
                 type="button"
                 onClick={() => setAddMode('multi')}
-                className={`px-4 py-2 text-xs font-bold rounded-xl transition flex items-center gap-2 cursor-pointer ${
+                className={`px-3 py-1.5 text-xs font-medium rounded-md transition inline-flex items-center gap-1.5 cursor-pointer ${
                   addMode === 'multi'
-                    ? 'bg-emerald-600 text-white shadow-xs'
-                    : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                    ? 'bg-white text-emerald-800 shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                <CheckSquare className="w-4 h-4" />
-                <span>Seleção Múltipla das Planilhas ({availableCreditorsFromFiles.length})</span>
+                <CheckSquare className="w-3.5 h-3.5" />
+                <span>Seleção múltipla ({availableCreditorsFromFiles.length})</span>
               </button>
 
               <button
                 type="button"
                 onClick={() => setAddMode('manual')}
-                className={`px-4 py-2 text-xs font-bold rounded-xl transition flex items-center gap-2 cursor-pointer ${
+                className={`px-3 py-1.5 text-xs font-medium rounded-md transition inline-flex items-center gap-1.5 cursor-pointer ${
                   addMode === 'manual'
-                    ? 'bg-emerald-600 text-white shadow-xs'
-                    : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                    ? 'bg-white text-emerald-800 shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                <UserPlus className="w-4 h-4" />
-                <span>Cadastro Manual Individual</span>
+                <UserPlus className="w-3.5 h-3.5" />
+                <span>Cadastro manual individual</span>
               </button>
             </div>
 
-            {/* MULTI-SELECT MODE */}
+            {/* Multi-select mode */}
             {addMode === 'multi' && (
               <div className="space-y-4 flex-1 flex flex-col min-h-0">
                 {availableCreditorsFromFiles.length === 0 ? (
-                  <div className="p-8 text-center bg-slate-50 rounded-xl border border-dashed border-slate-200">
-                    <Building2 className="w-8 h-8 text-slate-300 mx-auto mb-2" />
-                    <p className="text-xs font-bold text-slate-600">
+                  <div className="p-8 text-center bg-slate-50 rounded-xl border border-dashed border-slate-200 space-y-1.5">
+                    <Building2 className="w-8 h-8 text-slate-400 mx-auto" />
+                    <p className="text-sm font-medium text-slate-700">
                       Nenhuma planilha importada no momento.
                     </p>
-                    <p className="text-xs text-slate-400 mt-1">
-                      Você pode usar a aba "Cadastro Manual Individual" para adicionar fornecedores.
+                    <p className="text-xs text-slate-500">
+                      Use a aba &ldquo;Cadastro manual individual&rdquo; para adicionar fornecedores.
                     </p>
                   </div>
                 ) : (
                   <>
-                    {/* Filter and Select All Bar */}
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
                       <div className="relative flex-1">
-                        <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                        <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                         <input
                           type="text"
                           value={modalSearchFilter}
                           onChange={(e) => setModalSearchFilter(e.target.value)}
-                          placeholder="Buscar por Favorecido ou CNPJ..."
-                          className="w-full pl-8 pr-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-emerald-500 focus:bg-white"
+                          placeholder="Buscar por favorecido ou CNPJ..."
+                          className="w-full pl-9 pr-3 py-1.5 bg-white border border-slate-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-emerald-600/30 focus:border-emerald-600"
                         />
                       </div>
 
                       <div className="flex items-center gap-2 shrink-0">
-                        <button
-                          type="button"
+                        <UiButton
+                          variant="secondary"
+                          size="sm"
                           onClick={handleToggleSelectAllFiltered}
-                          className="px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-xl transition cursor-pointer flex items-center gap-1.5"
                         >
                           {isAllFilteredSelected ? (
                             <>
                               <Square className="w-3.5 h-3.5 text-slate-600" />
-                              <span>Desmarcar Filtrados</span>
+                              <span>Desmarcar filtrados</span>
                             </>
                           ) : (
                             <>
                               <CheckSquare className="w-3.5 h-3.5 text-emerald-700" />
-                              <span>Selecionar Todos ({filteredModalCreditors.length})</span>
+                              <span>Selecionar todos ({filteredModalCreditors.length})</span>
                             </>
                           )}
-                        </button>
+                        </UiButton>
 
                         {selectedCreditorKeys.size > 0 && (
-                          <button
-                            type="button"
+                          <UiButton
+                            variant="danger"
+                            size="sm"
                             onClick={() => setSelectedCreditorKeys(new Set())}
-                            className="px-2.5 py-2 text-rose-600 hover:bg-rose-50 text-xs font-bold rounded-xl transition cursor-pointer"
                           >
                             Limpar ({selectedCreditorKeys.size})
-                          </button>
+                          </UiButton>
                         )}
                       </div>
                     </div>
 
-                    {/* Suppliers List with Checkboxes */}
                     <div className="flex-1 overflow-y-auto max-h-72 border border-slate-200 rounded-xl divide-y divide-slate-100 bg-white">
                       {filteredModalCreditors.length === 0 ? (
-                        <div className="p-6 text-center text-xs text-slate-400 italic">
-                          Nenhum favorecido encontrado com o filtro "{modalSearchFilter}".
+                        <div className="p-6 text-center text-sm text-slate-500">
+                          Nenhum favorecido encontrado com o filtro &ldquo;{modalSearchFilter}&rdquo;.
                         </div>
                       ) : (
                         filteredModalCreditors.map((c, i) => {
@@ -883,35 +845,33 @@ export const RecorrenciaView: React.FC<RecorrenciaViewProps> = ({ metrics, files
                             <div
                               key={`modal_cred_${i}`}
                               onClick={() => toggleSelectCreditor(c)}
-                              className={`px-3.5 py-2.5 flex items-center justify-between text-xs transition cursor-pointer select-none ${
+                              className={`px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs transition cursor-pointer select-none ${
                                 isSelected
-                                  ? 'bg-emerald-50/90 border-l-4 border-emerald-600'
+                                  ? 'bg-emerald-50/80 border-l-4 border-emerald-600'
                                   : 'hover:bg-slate-50'
                               }`}
                             >
-                              <div className="flex items-center gap-3 min-w-0 flex-1 pr-3">
+                              <div className="flex items-center gap-3 min-w-0 flex-1">
                                 <input
                                   type="checkbox"
                                   checked={isSelected}
-                                  onChange={() => {}} // Controlled by container onClick
+                                  onChange={() => {}}
                                   className="w-4 h-4 rounded text-emerald-600 focus:ring-emerald-500 cursor-pointer shrink-0 accent-emerald-600"
                                 />
 
                                 <div className="min-w-0 flex-1">
                                   <div className="flex items-center gap-2">
-                                    <span className="font-extrabold text-slate-900 truncate block">
+                                    <span className="font-medium text-slate-900 truncate block text-sm">
                                       {c.name}
                                     </span>
                                     {isAlreadyRecurring && (
-                                      <span className="text-[10px] font-bold bg-amber-100 text-amber-800 px-1.5 py-0.2 rounded border border-amber-200 shrink-0">
-                                        Já cadastrado
-                                      </span>
+                                      <Badge tone="amber">Já cadastrado</Badge>
                                     )}
                                   </div>
-                                  <div className="flex items-center gap-3 text-[11px] text-slate-500 font-mono mt-0.5">
-                                    <span>{c.cnpj || 'CNPJ Não Informado'}</span>
+                                  <div className="flex items-center gap-3 text-xs text-slate-500 font-mono mt-0.5">
+                                    <span>{c.cnpj || 'CNPJ não informado'}</span>
                                     {c.totalValue > 0 && (
-                                      <span className="text-slate-700 font-bold">
+                                      <span className="text-slate-700 font-medium tabular-nums">
                                         {formatBRL(c.totalValue)}
                                       </span>
                                     )}
@@ -925,7 +885,7 @@ export const RecorrenciaView: React.FC<RecorrenciaViewProps> = ({ metrics, files
                                   e.stopPropagation();
                                   handleSelectFromExisting(c);
                                 }}
-                                className="text-[11px] font-bold text-slate-400 hover:text-emerald-700 px-2 py-1 rounded hover:bg-slate-100 shrink-0 transition"
+                                className="text-xs font-medium text-slate-500 hover:text-emerald-700 px-2 py-1 rounded-lg hover:bg-slate-100 shrink-0 transition cursor-pointer"
                                 title="Preencher no formulário manual"
                               >
                                 Editar manual &rarr;
@@ -936,36 +896,27 @@ export const RecorrenciaView: React.FC<RecorrenciaViewProps> = ({ metrics, files
                       )}
                     </div>
 
-                    {/* Bottom Status & Multi-Add Action */}
-                    <div className="flex items-center justify-between pt-2 border-t border-slate-100">
-                      <span className="text-xs font-semibold text-slate-600">
-                        <strong>{selectedCreditorKeys.size}</strong>{' '}
+                    <div className="flex items-center justify-between pt-3 border-t border-slate-100">
+                      <span className="text-xs text-slate-600 tabular-nums">
+                        <strong className="font-semibold text-slate-900">{selectedCreditorKeys.size}</strong>{' '}
                         {selectedCreditorKeys.size === 1 ? 'fornecedor selecionado' : 'fornecedores selecionados'}
                       </span>
 
                       <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => setIsAddModalOpen(false)}
-                          className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-xl transition cursor-pointer"
-                        >
+                        <UiButton variant="secondary" size="sm" onClick={() => setIsAddModalOpen(false)}>
                           Cancelar
-                        </button>
-                        <button
-                          type="button"
+                        </UiButton>
+                        <UiButton
+                          variant="primary"
+                          size="sm"
                           onClick={handleAddMultipleSelected}
                           disabled={selectedCreditorKeys.size === 0}
-                          className={`px-5 py-2 text-xs font-bold rounded-xl shadow-md transition flex items-center gap-1.5 cursor-pointer ${
-                            selectedCreditorKeys.size > 0
-                              ? 'bg-emerald-600 hover:bg-emerald-500 text-white shadow-emerald-600/20'
-                              : 'bg-slate-200 text-slate-400 cursor-not-allowed'
-                          }`}
                         >
                           <Check className="w-4 h-4" />
                           <span>
-                            Adicionar {selectedCreditorKeys.size > 0 ? `(${selectedCreditorKeys.size}) ` : ''}aos Recorrentes
+                            Adicionar {selectedCreditorKeys.size > 0 ? `(${selectedCreditorKeys.size}) ` : ''}aos recorrentes
                           </span>
-                        </button>
+                        </UiButton>
                       </div>
                     </div>
                   </>
@@ -973,249 +924,213 @@ export const RecorrenciaView: React.FC<RecorrenciaViewProps> = ({ metrics, files
               </div>
             )}
 
-            {/* MANUAL SINGLE ENTRY MODE */}
+            {/* Manual single entry mode */}
             {addMode === 'manual' && (
               <form onSubmit={handleSaveNewSupplier} className="space-y-4">
-                {formError && (
-                  <div className="p-3 bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold rounded-xl">
-                    {formError}
-                  </div>
-                )}
+                {formError && <InlineAlert tipo="erro">{formError}</InlineAlert>}
 
                 <div className="space-y-1.5">
-                  <label className="text-xs font-bold text-slate-700">
-                    Nome / Razão Social do Fornecedor *
+                  <label className="text-xs font-medium text-slate-700 block">
+                    Nome / Razão Social do fornecedor *
                   </label>
                   <input
                     type="text"
                     value={supplierInputName}
                     onChange={(e) => setSupplierInputName(e.target.value)}
                     placeholder="Ex: WHITE MARTINS GASES INDUSTRIAIS"
-                    className="w-full px-3.5 py-2.5 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                    className="w-full px-3.5 py-2 bg-white border border-slate-200 rounded-lg text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-600/30 focus:border-emerald-600"
                   />
                 </div>
 
                 <div className="space-y-1.5">
-                  <label className="text-xs font-bold text-slate-700">
-                    CNPJ (Opcional, recomendado para cruzamento exato)
+                  <label className="text-xs font-medium text-slate-700 block">
+                    CNPJ (opcional, recomendado para cruzamento exato)
                   </label>
                   <input
                     type="text"
                     value={supplierInputCnpj}
                     onChange={(e) => setSupplierInputCnpj(e.target.value)}
                     placeholder="Ex: 35.820.448/0001-30"
-                    className="w-full px-3.5 py-2.5 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500 font-mono"
+                    className="w-full px-3.5 py-2 bg-white border border-slate-200 rounded-lg text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-600/30 focus:border-emerald-600 font-mono"
                   />
                 </div>
 
                 <div className="space-y-1.5">
-                  <label className="text-xs font-bold text-slate-700">
-                    Observações / Tipo de Contrato (Opcional)
+                  <label className="text-xs font-medium text-slate-700 block">
+                    Observações / Tipo de contrato (opcional)
                   </label>
                   <input
                     type="text"
                     value={supplierInputNotes}
                     onChange={(e) => setSupplierInputNotes(e.target.value)}
                     placeholder="Ex: Contrato continuado de oxigênio / locação"
-                    className="w-full px-3.5 py-2.5 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                    className="w-full px-3.5 py-2 bg-white border border-slate-200 rounded-lg text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-600/30 focus:border-emerald-600"
                   />
                 </div>
 
-                {/* Modal Buttons */}
                 <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100">
-                  <button
-                    type="button"
-                    onClick={() => setIsAddModalOpen(false)}
-                    className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-xl transition cursor-pointer"
-                  >
+                  <UiButton variant="secondary" size="sm" onClick={() => setIsAddModalOpen(false)}>
                     Cancelar
-                  </button>
-                  <button
-                    type="submit"
-                    className="px-5 py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold rounded-xl shadow-md shadow-emerald-600/20 transition cursor-pointer"
-                  >
-                    Salvar Fornecedor
-                  </button>
+                  </UiButton>
+                  <UiButton type="submit" variant="primary" size="sm">
+                    Salvar fornecedor
+                  </UiButton>
                 </div>
               </form>
             )}
-
           </div>
         </div>
       )}
 
-      {/* 4. MODAL: EDITAR FORNECEDOR RECORRENTE */}
+      {/* 4. Modal: Editar Fornecedor Recorrente */}
       {editingSupplier && (
-        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-lg w-full p-6 shadow-2xl border border-slate-200 space-y-5 flex flex-col">
-            {/* Modal Header */}
-            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-              <div className="flex items-center gap-2">
-                <div className="w-8 h-8 rounded-xl bg-blue-100 text-blue-700 flex items-center justify-center">
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="modal-edit-rec-title"
+        >
+          <div className="bg-white rounded-xl max-w-lg w-full p-5 sm:p-6 shadow-xl border border-slate-200 space-y-5 flex flex-col">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3.5">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-lg bg-sky-50 border border-sky-200 text-sky-700 flex items-center justify-center">
                   <Pencil className="w-4 h-4" />
                 </div>
-                <h3 className="text-base font-extrabold text-slate-900">
-                  Editar Fornecedor Recorrente
+                <h3 id="modal-edit-rec-title" className="text-base font-semibold text-slate-900">
+                  Editar fornecedor recorrente
                 </h3>
               </div>
               <button
                 type="button"
                 onClick={() => setEditingSupplier(null)}
-                className="p-1.5 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-xl transition cursor-pointer"
+                aria-label="Fechar modal"
+                className="p-1.5 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-lg transition cursor-pointer"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
-            {/* Edit Form */}
             <form onSubmit={handleSaveEdit} className="space-y-4">
-              {editError && (
-                <div className="p-3 bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold rounded-xl">
-                  {editError}
-                </div>
-              )}
+              {editError && <InlineAlert tipo="erro">{editError}</InlineAlert>}
 
-              <div>
-                <label className="text-[11px] font-bold text-slate-700 uppercase tracking-wider block mb-1.5">
-                  Nome / Razão Social <span className="text-rose-500">*</span>
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-slate-700 block">
+                  Nome / Razão Social <span className="text-rose-600">*</span>
                 </label>
                 <input
                   type="text"
                   value={editName}
                   onChange={(e) => setEditName(e.target.value)}
-                  className="w-full px-3.5 py-2.5 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  className="w-full px-3.5 py-2 bg-white border border-slate-200 rounded-lg text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-600/30 focus:border-emerald-600"
                   required
                 />
               </div>
 
-              <div>
-                <label className="text-[11px] font-bold text-slate-700 uppercase tracking-wider block mb-1.5">
-                  CNPJ
-                </label>
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-slate-700 block">CNPJ</label>
                 <input
                   type="text"
                   value={editCnpj}
                   onChange={(e) => setEditCnpj(e.target.value)}
                   placeholder="00.000.000/0000-00"
-                  className="w-full px-3.5 py-2.5 bg-white border border-slate-200 rounded-xl text-xs font-mono font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  className="w-full px-3.5 py-2 bg-white border border-slate-200 rounded-lg text-sm font-mono text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-600/30 focus:border-emerald-600"
                 />
               </div>
 
-              <div>
-                <label className="text-[11px] font-bold text-slate-700 uppercase tracking-wider block mb-1.5">
-                  Observações / Tipo de Contrato
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-slate-700 block">
+                  Observações / Tipo de contrato
                 </label>
                 <input
                   type="text"
                   value={editNotes}
                   onChange={(e) => setEditNotes(e.target.value)}
                   placeholder="Ex: Fornecimento contínuo de gases"
-                  className="w-full px-3.5 py-2.5 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  className="w-full px-3.5 py-2 bg-white border border-slate-200 rounded-lg text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-600/30 focus:border-emerald-600"
                 />
               </div>
 
-              {/* Modal Buttons */}
               <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100">
-                <button
-                  type="button"
-                  onClick={() => setEditingSupplier(null)}
-                  className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-xl transition cursor-pointer"
-                >
+                <UiButton variant="secondary" size="sm" onClick={() => setEditingSupplier(null)}>
                   Cancelar
-                </button>
-                <button
-                  type="submit"
-                  className="px-5 py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold rounded-xl shadow-md shadow-emerald-600/20 transition cursor-pointer"
-                >
-                  Salvar Alterações
-                </button>
+                </UiButton>
+                <UiButton type="submit" variant="primary" size="sm">
+                  Salvar alterações
+                </UiButton>
               </div>
             </form>
           </div>
         </div>
       )}
 
-      {/* 5. MODAL: CONFIRMAÇÃO DE EXCLUSÃO */}
+      {/* 5. Modal: Confirmação de Exclusão */}
       {supplierToDelete && (
-        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200 space-y-4">
-            <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-xl bg-rose-100 text-rose-600 flex items-center justify-center shrink-0">
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="bg-white rounded-xl max-w-md w-full p-5 sm:p-6 shadow-xl border border-slate-200 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 flex items-center justify-center shrink-0">
                 <AlertTriangle className="w-5 h-5" />
               </div>
               <div>
-                <h3 className="text-base font-extrabold text-slate-900">
-                  Excluir Fornecedor
-                </h3>
-                <p className="text-xs text-slate-500 mt-0.5">
+                <h3 className="text-base font-semibold text-slate-900">Excluir fornecedor</h3>
+                <p className="text-xs text-slate-600 mt-0.5">
                   Deseja remover este fornecedor da lista de recorrentes?
                 </p>
               </div>
             </div>
 
             <div className="bg-slate-50 p-3.5 rounded-xl border border-slate-200 text-xs space-y-1">
-              <div className="font-extrabold text-slate-900">{supplierToDelete.name}</div>
+              <div className="font-medium text-slate-900 text-sm">{supplierToDelete.name}</div>
               <div className="text-slate-500 font-mono">{supplierToDelete.cnpj}</div>
             </div>
 
             <div className="flex items-center justify-end gap-2 pt-2">
-              <button
-                type="button"
-                onClick={() => setSupplierToDelete(null)}
-                className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-xl transition cursor-pointer"
-              >
+              <UiButton variant="secondary" size="sm" onClick={() => setSupplierToDelete(null)}>
                 Cancelar
-              </button>
-              <button
-                type="button"
-                onClick={handleConfirmDelete}
-                className="px-5 py-2 bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold rounded-xl shadow-md shadow-rose-600/20 transition cursor-pointer"
-              >
-                Sim, Excluir
-              </button>
+              </UiButton>
+              <UiButton variant="danger" size="sm" onClick={handleConfirmDelete}>
+                Confirmar exclusão
+              </UiButton>
             </div>
           </div>
         </div>
       )}
 
-      {/* 6. MODAL: CONFIRMAÇÃO DE RESTAURAÇÃO */}
+      {/* 6. Modal: Confirmação de Restauração */}
       {isResetConfirmOpen && (
-        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200 space-y-4">
-            <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-xl bg-amber-100 text-amber-600 flex items-center justify-center shrink-0">
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="bg-white rounded-xl max-w-md w-full p-5 sm:p-6 shadow-xl border border-slate-200 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-lg bg-amber-50 border border-amber-200 text-amber-700 flex items-center justify-center shrink-0">
                 <RotateCcw className="w-5 h-5" />
               </div>
               <div>
-                <h3 className="text-base font-extrabold text-slate-900">
-                  Restaurar Lista Padrão
-                </h3>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Isso irá resetar os fornecedores recorrentes para a configuração inicial.
+                <h3 className="text-base font-semibold text-slate-900">Restaurar lista padrão</h3>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  Isso irá redefinir os fornecedores recorrentes para a configuração inicial.
                 </p>
               </div>
             </div>
 
             <div className="flex items-center justify-end gap-2 pt-2">
-              <button
-                type="button"
-                onClick={() => setIsResetConfirmOpen(false)}
-                className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-xl transition cursor-pointer"
-              >
+              <UiButton variant="secondary" size="sm" onClick={() => setIsResetConfirmOpen(false)}>
                 Cancelar
-              </button>
-              <button
-                type="button"
-                onClick={handleConfirmReset}
-                className="px-5 py-2 bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold rounded-xl shadow-md shadow-amber-600/20 transition cursor-pointer"
-              >
-                Confirmar Restauração
-              </button>
+              </UiButton>
+              <UiButton variant="primary" size="sm" onClick={handleConfirmReset}>
+                Confirmar restauração
+              </UiButton>
             </div>
           </div>
         </div>
       )}
-
     </div>
   );
 };

@@ -11,12 +11,14 @@ import { classifySituacaoSigef } from './situacoesSigef';
 import { linkOrdensBancariasToBasePps } from './obPpStatus';
 import { selectAuthoritativeBasePps } from './sourceDateUtils';
 import { conciliacaoNlPpService } from './conciliacaoNlPpService';
+import { getObDetalheStore, ObDetalheSigefStore } from './obDetalheSigefService';
+import { buildObNlCrossRefIndex, findObForNl } from './obNlCrossRefService';
 
 export interface ConvertedNlLink {
   nlKey: string;
   ppNumber: string;
   obNumber: string;
-  origin: 'base_pps' | 'ordem_bancaria' | 'conciliacao' | 'publicacao';
+  origin: 'base_pps' | 'ordem_bancaria' | 'conciliacao' | 'publicacao' | 'ob_detalhe';
 }
 
 export interface GeneratedPpNlIndex {
@@ -36,11 +38,20 @@ export function normalizeNlKey(raw: unknown): string {
   return '';
 }
 
-function extractToken(row: Record<string, any>, regex: RegExp): string {
-  for (const v of Object.values(row)) {
+function extractToken(row: Record<string, any>, regex: RegExp, marker?: 'NL' | 'PP' | 'OB'): string {
+  const markerLower = marker ? marker.toLowerCase() : '';
+  for (const key in row) {
+    const v = row[key];
     if (v === null || v === undefined) continue;
-    const m = String(v).match(regex);
-    if (m) return m[1].toUpperCase();
+    if (typeof v === 'string') {
+      if (v.length < 10) continue;
+      if (marker && v.indexOf(marker) === -1 && v.indexOf(markerLower) === -1) continue;
+      const m = v.match(regex);
+      if (m) return m[1].toUpperCase();
+    } else if (!marker) {
+      const m = String(v).match(regex);
+      if (m) return m[1].toUpperCase();
+    }
   }
   return '';
 }
@@ -50,7 +61,8 @@ function extractToken(row: Record<string, any>, regex: RegExp): string {
  */
 export function buildGeneratedPpNlIndex(
   files: FileData[],
-  ordensBancariasList?: OrdemBancariaItem[] | null
+  ordensBancariasList?: OrdemBancariaItem[] | null,
+  obDetalheStoreOverride?: ObDetalheSigefStore | null
 ): GeneratedPpNlIndex {
   const byNlKey = new Map<string, ConvertedNlLink>();
 
@@ -72,14 +84,14 @@ export function buildGeneratedPpNlIndex(
       const sitRaw = latestFile.detectedSituacaoCol ? row[latestFile.detectedSituacaoCol] : '';
       const cls = classifySituacaoSigef(sitRaw, 'PP');
       if (cls.isEncerrada) continue;
-      const nlKey = extractToken(row, NL_REGEX);
+      const nlKey = extractToken(row, NL_REGEX, 'NL');
       if (!nlKey) continue;
       const ppNum =
         (latestFile.detectedPpCol && String(row[latestFile.detectedPpCol] || '').trim().toUpperCase()) ||
-        extractToken(row, PP_REGEX);
+        extractToken(row, PP_REGEX, 'PP');
       const obNum =
         (latestFile.detectedObCol && String(row[latestFile.detectedObCol] || '').trim().toUpperCase()) ||
-        extractToken(row, OB_REGEX);
+        extractToken(row, OB_REGEX, 'OB');
       register(nlKey, ppNum, obNum, 'base_pps');
     }
   }
@@ -88,10 +100,10 @@ export function buildGeneratedPpNlIndex(
   for (const file of files || []) {
     if (file.stage !== 'publicacao' || !Array.isArray(file.rows)) continue;
     for (const row of file.rows) {
-      const nlKey = extractToken(row, NL_REGEX);
+      const nlKey = extractToken(row, NL_REGEX, 'NL');
       if (!nlKey) continue;
-      const ppNum = extractToken(row, PP_REGEX);
-      const obNum = extractToken(row, OB_REGEX);
+      const ppNum = extractToken(row, PP_REGEX, 'PP');
+      const obNum = extractToken(row, OB_REGEX, 'OB');
       if (ppNum || obNum) {
         register(nlKey, ppNum, obNum, 'publicacao');
       }
@@ -121,7 +133,55 @@ export function buildGeneratedPpNlIndex(
     }
   }
 
-  // 4) Vínculos de conciliação NL -> PP validados no sistema
+  // 4) Detalhamento de OBs/PPs do SIGEF (cruzamento silencioso por NL direta ou Processo SEI + NF + CNPJ)
+  try {
+    const obDetalheStore = obDetalheStoreOverride ?? getObDetalheStore();
+    if (obDetalheStore && (obDetalheStore.obs.length > 0 || obDetalheStore.pps.length > 0)) {
+      const crossRef = buildObNlCrossRefIndex(obDetalheStore);
+
+      // 4a. NLs explícitas na aba PPs (de OBs não canceladas)
+      for (const [nlKey, match] of crossRef.byNl.entries()) {
+        register(nlKey, match.pp, match.ob, 'ob_detalhe');
+      }
+
+      // 4b. NLs da fila (Obedece / Não Obedece) casadas por Processo SEI + NF (+ CNPJ)
+      if (crossRef.bySeiNf.size > 0) {
+        for (const file of files || []) {
+          if (file.stage !== 'obedece' && file.stage !== 'nao_obedece') continue;
+          if (!Array.isArray(file.rows)) continue;
+          const procCol = file.detectedProcessoCol;
+          const nfCol = file.detectedNfCol;
+          const cnpjCol = file.detectedCnpjCol;
+          const favCol = file.detectedFavorecidoCol;
+          const numCol = file.detectedNumeroCol || file.detectedPpCol;
+          if (!procCol || !nfCol) continue;
+
+          for (const row of file.rows) {
+            const nlKey =
+              normalizeNlKey(numCol ? row[numCol] : '') || extractToken(row, NL_REGEX, 'NL');
+            if (!nlKey || byNlKey.has(nlKey)) continue;
+            const processoSei = String(row[procCol] ?? '').trim();
+            const nfs = String(row[nfCol] ?? '').trim();
+            if (!processoSei || !nfs) continue;
+            const cnpjRaw = String((cnpjCol ? row[cnpjCol] : '') || (favCol ? row[favCol] : '') || '');
+            const match = findObForNl(crossRef, {
+              nl: nlKey,
+              processoSei,
+              nfs,
+              cnpj: cnpjRaw,
+            });
+            if (match && (match.pp || match.ob)) {
+              register(nlKey, match.pp, match.ob, 'ob_detalhe');
+            }
+          }
+        }
+      }
+    }
+  } catch {
+    // Ambiente sem IndexedDB/storage
+  }
+
+  // 5) Vínculos de conciliação NL -> PP previamente salvos no estado
   try {
     const vinculos = conciliacaoNlPpService.getConciliacoes?.() || [];
     for (const v of vinculos) {

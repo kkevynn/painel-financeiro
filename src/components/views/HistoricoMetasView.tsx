@@ -14,8 +14,25 @@ import {
   ChevronUp,
   Upload,
   Sparkles,
+  Building2,
+  Target,
+  CheckCircle2,
+  TrendingUp,
 } from 'lucide-react';
 import { ConsolidatedSupplier, DashboardMetrics, FileData } from '../../types';
+import {
+  Badge,
+  CollapsibleInfo,
+  DATA_TABLE_CLASSES,
+  InlineAlert,
+  KpiCard,
+  PageHeader,
+  PageSkeleton,
+  SectionCard,
+  StatusDot,
+  UiButton,
+  SemanticTone,
+} from '../common/ui';
 import { OrdemBancariaItem } from '../../utils/ordemBancariaParser';
 import { formatBRL, parseCurrencyValue } from '../../utils/excelParser';
 import { isAdmin } from '../../utils/authService';
@@ -453,82 +470,152 @@ export const HistoricoMetasView: React.FC<HistoricoMetasViewProps> = ({
     onOpenCompanyAudit(supplierObj);
   };
 
+  const getStatusTone = (status: ProportionalMetaStatus): SemanticTone => {
+    switch (status) {
+      case 'atingida':
+      case 'atingiu':
+        return 'emerald';
+      case 'no_ritmo':
+        return 'sky';
+      case 'atrasada':
+      case 'nao_atingiu':
+        return 'amber';
+      default:
+        return 'slate';
+    }
+  };
+
   if (!overview) {
-    return (
-      <div className="bg-white border border-slate-200 rounded-lg p-10 text-center space-y-2">
-        <div className="w-6 h-6 border-2 border-slate-300 border-t-slate-800 rounded-full animate-spin mx-auto" />
-        <p className="text-xs font-medium text-slate-700">
-          Calculando histórico de 6 meses e metas mensais...
-        </p>
-      </div>
-    );
+    return <PageSkeleton />;
   }
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-6">
+      {/* Cabeçalho da página */}
+      <PageHeader
+        title="Histórico 6 Meses & Metas"
+        subtitle="Evolução mensal dos pagamentos por fornecedor e acompanhamento das metas por categoria."
+        meta={
+          isCalculatingOverview ? (
+            <Badge tone="emerald">Atualizando...</Badge>
+          ) : undefined
+        }
+        actions={
+          <>
+            {userIsAdmin && bulkSuggestedCandidates.length > 0 && (
+              <UiButton
+                variant="primary"
+                size="sm"
+                onClick={() => setShowBulkModal(true)}
+              >
+                <Sparkles className="w-4 h-4" />
+                <span>Aplicar sugestão aos sem meta ({bulkSuggestedCandidates.length})</span>
+              </UiButton>
+            )}
+            <UiButton
+              variant="secondary"
+              size="sm"
+              onClick={() => void exportSixMonthOverviewToExcel(overview, filteredRows)}
+            >
+              <Download className="w-4 h-4 text-slate-600" />
+              <span>Exportar Excel</span>
+            </UiButton>
+          </>
+        }
+      />
+
       {isLegacyAggregatedObState && (
-        <div className="bg-white border border-amber-300 rounded-lg px-4 py-2.5 text-xs text-slate-700">
-          Os dados carregados da nuvem estão no formato legado de OBs agregadas. Peça a um administrador para sincronizar novamente o painel para habilitar o histórico mensal detalhado por OB em qualquer navegador.
-        </div>
+        <InlineAlert tipo="aviso">
+          Os dados carregados da nuvem estão no formato legado de OBs agregadas. Peça a um
+          administrador para sincronizar novamente o painel para habilitar o histórico mensal
+          detalhado por OB em qualquer navegador.
+        </InlineAlert>
       )}
 
       {(overview.semDataCount || 0) > 0 && (
-        <div className="bg-white border border-amber-300 rounded-lg px-4 py-2.5 text-xs text-slate-700">
-          Sem data: {pluralize(overview.semDataCount || 0, 'pagamento confirmado', 'pagamentos confirmados')} (
-          <strong className="font-semibold tabular-nums">{formatBRL(overview.semDataTotal || 0)}</strong>) sem data no relatório de OB ficam fora das colunas mensais.
-        </div>
+        <InlineAlert tipo="aviso">
+          Sem data:{' '}
+          {pluralize(overview.semDataCount || 0, 'pagamento confirmado', 'pagamentos confirmados')}{' '}
+          (
+          <strong className="font-semibold tabular-nums">
+            {formatBRL(overview.semDataTotal || 0)}
+          </strong>
+          ) sem data no relatório de OB ficam fora das colunas mensais.
+        </InlineAlert>
       )}
 
-      {/* Cabeçalho plano */}
-      <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-          <div>
-            <div className="flex items-center gap-2">
-              <h2 className="text-lg font-semibold text-slate-900">
-                Histórico dos últimos 6 meses e metas mensais
-              </h2>
-              {isCalculatingOverview && (
-                <span className="text-[11px] text-slate-500">Atualizando...</span>
-              )}
-            </div>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Acompanhamento mensal por fornecedor com meta definida ou sugerida pela média dos últimos 6 meses fechados.
-            </p>
-          </div>
+      {/* 4 KpiCards do topo */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <KpiCard
+          label="Fornecedores"
+          value={overview.rows.length.toLocaleString('pt-BR')}
+          tone="slate"
+          icon={<Building2 className="w-4 h-4" />}
+          support={`${overview.totalComMetaCount} com meta · ${overview.totalSemMetaCount} sem meta`}
+        />
 
-          <div className="flex flex-wrap items-center gap-2">
-            {userIsAdmin && bulkSuggestedCandidates.length > 0 && (
-              <button
-                type="button"
-                onClick={() => setShowBulkModal(true)}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium transition cursor-pointer"
-              >
-                <Sparkles className="w-3.5 h-3.5" />
-                <span>
-                  Aplicar sugestão aos fornecedores sem meta ({bulkSuggestedCandidates.length})
-                </span>
-              </button>
-            )}
+        <KpiCard
+          label="Soma das metas mensais"
+          value={formatBRL(overview.grandTotalMetas)}
+          fullValue={formatBRL(overview.grandTotalMetas)}
+          tone="sky"
+          icon={<Target className="w-4 h-4" />}
+          support="Definidas e sugeridas"
+        />
 
-            <button
-              type="button"
-              onClick={() => void exportSixMonthOverviewToExcel(overview, filteredRows)}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700 transition cursor-pointer"
-            >
-              <Download className="w-3.5 h-3.5" />
-              <span>Exportar Excel</span>
-            </button>
-          </div>
-        </div>
+        <KpiCard
+          label={`Pago em ${currentRefMonth.shortLabel}`}
+          value={formatBRL(overview.grandTotalEnviadoMesAtual)}
+          fullValue={formatBRL(overview.grandTotalEnviadoMesAtual)}
+          tone="teal"
+          icon={<CheckCircle2 className="w-4 h-4" />}
+          support={paymentBasis === 'pago_confirmado' ? 'OBs confirmadas' : 'Todas emitidas'}
+        />
 
-        {/* Controles de cálculo */}
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-2.5 pt-3 border-t border-slate-100 text-xs">
-          <div className="flex items-center gap-1.5">
-            <span className="text-slate-500">Mês de referência:</span>
+        {(() => {
+          const today = new Date();
+          const todayKey = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}`;
+          const isCurrentCalendarMonth = currentRefMonth.key === todayKey;
+          const diasDoMes = new Date(today.getFullYear(), today.getMonth() + 1, 0).getDate();
+          const diaDoMes = Math.min(today.getDate(), diasDoMes);
+          const esperadoAteHoje = isCurrentCalendarMonth
+            ? overview.grandTotalMetas * (diaDoMes / diasDoMes)
+            : overview.grandTotalMetas;
+          const faltaAteHoje = Math.max(0, esperadoAteHoje - overview.grandTotalEnviadoMesAtual);
+
+          return (
+            <KpiCard
+              label={
+                isCurrentCalendarMonth
+                  ? 'Falta vs. esperado até hoje'
+                  : 'Falta para atingir as metas'
+              }
+              value={formatBRL(isCurrentCalendarMonth ? faltaAteHoje : overview.grandTotalFalta)}
+              fullValue={formatBRL(isCurrentCalendarMonth ? faltaAteHoje : overview.grandTotalFalta)}
+              tone={isCurrentCalendarMonth && faltaAteHoje === 0 ? 'emerald' : 'amber'}
+              icon={<TrendingUp className="w-4 h-4" />}
+              support={
+                isCurrentCalendarMonth
+                  ? `Esperado até hoje (dia ${diaDoMes}/${diasDoMes}): ${formatBRL(esperadoAteHoje)} · Falta no mês: ${formatBRL(overview.grandTotalFalta)}`
+                  : `Referência: ${currentRefMonth.fullLabel}`
+              }
+            />
+          );
+        })()}
+      </div>
+
+      {/* Parâmetros de cálculo */}
+      <SectionCard>
+        <div className="flex flex-wrap items-center gap-x-5 gap-y-3 text-xs">
+          <div className="flex items-center gap-2">
+            <label htmlFor="hm-ref-month" className="text-slate-600 font-medium">
+              Mês de referência:
+            </label>
             <select
+              id="hm-ref-month"
               value={referenceMonthKey || overview.currentMonthKey}
               onChange={(e) => setReferenceMonthKey(e.target.value)}
-              className="text-xs border border-slate-200 rounded-lg px-2.5 py-1.5 bg-white text-slate-800 font-medium"
+              className="text-xs border border-slate-300 rounded-lg px-2.5 py-1.5 bg-white text-slate-800 font-medium focus:outline-none focus:border-emerald-600 focus:ring-2 focus:ring-emerald-600/20"
             >
               {overview.availableReferenceMonths.map((m) => (
                 <option key={m.key} value={m.key}>
@@ -538,15 +625,15 @@ export const HistoricoMetasView: React.FC<HistoricoMetasViewProps> = ({
             </select>
           </div>
 
-          <div className="flex items-center gap-1.5">
-            <span className="text-slate-500">Base:</span>
-            <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5">
+          <div className="flex items-center gap-2">
+            <span className="text-slate-600 font-medium">Base:</span>
+            <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5">
               <button
                 type="button"
                 onClick={() => setPaymentBasis('pago_confirmado')}
-                className={`px-2.5 py-1 rounded-md font-medium transition cursor-pointer ${
+                className={`px-2.5 py-1 rounded-md font-medium transition-colors cursor-pointer ${
                   paymentBasis === 'pago_confirmado'
-                    ? 'bg-white text-slate-900 border border-slate-200'
+                    ? 'bg-white text-slate-900 shadow-2xs font-semibold'
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
@@ -555,9 +642,9 @@ export const HistoricoMetasView: React.FC<HistoricoMetasViewProps> = ({
               <button
                 type="button"
                 onClick={() => setPaymentBasis('enviado')}
-                className={`px-2.5 py-1 rounded-md font-medium transition cursor-pointer ${
+                className={`px-2.5 py-1 rounded-md font-medium transition-colors cursor-pointer ${
                   paymentBasis === 'enviado'
-                    ? 'bg-white text-slate-900 border border-slate-200'
+                    ? 'bg-white text-slate-900 shadow-2xs font-semibold'
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
@@ -566,15 +653,15 @@ export const HistoricoMetasView: React.FC<HistoricoMetasViewProps> = ({
             </div>
           </div>
 
-          <div className="flex items-center gap-1.5">
-            <span className="text-slate-500">Data:</span>
-            <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5">
+          <div className="flex items-center gap-2">
+            <span className="text-slate-600 font-medium">Data:</span>
+            <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5">
               <button
                 type="button"
                 onClick={() => setDateBasis('pagamento')}
-                className={`px-2.5 py-1 rounded-md font-medium transition cursor-pointer ${
+                className={`px-2.5 py-1 rounded-md font-medium transition-colors cursor-pointer ${
                   dateBasis === 'pagamento'
-                    ? 'bg-white text-slate-900 border border-slate-200'
+                    ? 'bg-white text-slate-900 shadow-2xs font-semibold'
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
@@ -583,9 +670,9 @@ export const HistoricoMetasView: React.FC<HistoricoMetasViewProps> = ({
               <button
                 type="button"
                 onClick={() => setDateBasis('competencia')}
-                className={`px-2.5 py-1 rounded-md font-medium transition cursor-pointer ${
+                className={`px-2.5 py-1 rounded-md font-medium transition-colors cursor-pointer ${
                   dateBasis === 'competencia'
-                    ? 'bg-white text-slate-900 border border-slate-200'
+                    ? 'bg-white text-slate-900 shadow-2xs font-semibold'
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
@@ -594,15 +681,15 @@ export const HistoricoMetasView: React.FC<HistoricoMetasViewProps> = ({
             </div>
           </div>
 
-          <div className="flex items-center gap-1.5">
-            <span className="text-slate-500">Contar meses sem pagamento:</span>
-            <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5">
+          <div className="flex items-center gap-2">
+            <span className="text-slate-600 font-medium">Contar meses sem pagamento:</span>
+            <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5">
               <button
                 type="button"
                 onClick={() => setCountZeroMonths(true)}
-                className={`px-2.5 py-1 rounded-md font-medium transition cursor-pointer ${
+                className={`px-2.5 py-1 rounded-md font-medium transition-colors cursor-pointer ${
                   countZeroMonths
-                    ? 'bg-white text-slate-900 border border-slate-200'
+                    ? 'bg-white text-slate-900 shadow-2xs font-semibold'
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
@@ -611,9 +698,9 @@ export const HistoricoMetasView: React.FC<HistoricoMetasViewProps> = ({
               <button
                 type="button"
                 onClick={() => setCountZeroMonths(false)}
-                className={`px-2.5 py-1 rounded-md font-medium transition cursor-pointer ${
+                className={`px-2.5 py-1 rounded-md font-medium transition-colors cursor-pointer ${
                   !countZeroMonths
-                    ? 'bg-white text-slate-900 border border-slate-200'
+                    ? 'bg-white text-slate-900 shadow-2xs font-semibold'
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
@@ -622,71 +709,34 @@ export const HistoricoMetasView: React.FC<HistoricoMetasViewProps> = ({
             </div>
           </div>
         </div>
-      </div>
+      </SectionCard>
 
-      {/* 4 cards de resumo geral */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-1">
-          <p className="text-xs text-slate-500">Fornecedores</p>
-          <p className="text-2xl font-semibold text-slate-900 tabular-nums">
-            {overview.rows.length}
-          </p>
-          <p className="text-[11px] text-slate-500">
-            {overview.totalComMetaCount} com meta · {overview.totalSemMetaCount} sem meta
-          </p>
-        </div>
-
-        <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-1">
-          <p className="text-xs text-slate-500">Soma das metas mensais</p>
-          <p className="text-2xl font-semibold text-slate-900 tabular-nums">
-            {formatBRL(overview.grandTotalMetas)}
-          </p>
-          <p className="text-[11px] text-slate-500">Definidas e sugeridas</p>
-        </div>
-
-        <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-1">
-          <p className="text-xs text-slate-500">
-            Pago em {currentRefMonth.shortLabel}
-          </p>
-          <p className="text-2xl font-semibold text-slate-900 tabular-nums">
-            {formatBRL(overview.grandTotalEnviadoMesAtual)}
-          </p>
-          <p className="text-[11px] text-slate-500">
-            {paymentBasis === 'pago_confirmado' ? 'OBs confirmadas' : 'Todas emitidas'}
-          </p>
-        </div>
-
-        <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-1">
-          <p className="text-xs text-slate-500">Falta para atingir as metas</p>
-          <p className="text-2xl font-semibold text-slate-900 tabular-nums">
-            {formatBRL(overview.grandTotalFalta)}
-          </p>
-          <p className="text-[11px] text-slate-500">
-            Referência: {currentRefMonth.fullLabel}
-          </p>
-        </div>
-      </div>
-
-      {/* Totais por Categoria */}
+      {/* Totais por Categoria com barra de progresso na cor da categoria */}
       {overview.categoryTotals.length > 0 && (
-        <div className="space-y-2.5">
-          <div className="flex items-center justify-between">
-            <h3 className="text-sm font-semibold text-slate-800">Totais por categoria</h3>
-            {selectedCategoryId !== 'todos' && (
-              <button
-                type="button"
+        <SectionCard
+          title="Totais por categoria"
+          subtitle="Clique em uma categoria para filtrar a tabela de fornecedores abaixo."
+          actions={
+            selectedCategoryId !== 'todos' ? (
+              <UiButton
+                variant="ghost"
+                size="sm"
                 onClick={() => setSelectedCategoryId('todos')}
-                className="text-xs text-slate-600 hover:text-slate-900 underline cursor-pointer"
               >
-                Mostrar todas as categorias
-              </button>
-            )}
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3">
+                Mostrar todas
+              </UiButton>
+            ) : undefined
+          }
+        >
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3.5">
             {overview.categoryTotals.map((cat) => {
               const isSelected = selectedCategoryId === cat.categoryId;
-              const dotClass = COLOR_MAP[cat.categoryColor]?.badge || 'bg-slate-400';
+              const catBarClass = COLOR_MAP[cat.categoryColor]?.badge || 'bg-slate-500';
+              const pct =
+                cat.percentualMedio !== null
+                  ? Math.max(0, Math.min(100, cat.percentualMedio))
+                  : 0;
+
               return (
                 <button
                   key={cat.categoryId}
@@ -694,75 +744,102 @@ export const HistoricoMetasView: React.FC<HistoricoMetasViewProps> = ({
                   onClick={() =>
                     setSelectedCategoryId(isSelected ? 'todos' : cat.categoryId)
                   }
-                  className={`text-left bg-white rounded-lg p-3.5 border transition cursor-pointer space-y-2 ${
+                  className={`text-left bg-white rounded-xl p-4 border transition-all cursor-pointer space-y-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600/40 ${
                     isSelected
-                      ? 'border-slate-900 ring-1 ring-slate-900'
-                      : 'border-slate-200 hover:border-slate-300'
+                      ? 'border-emerald-600 ring-2 ring-emerald-600/20 bg-emerald-50/30'
+                      : 'border-slate-200 hover:border-slate-300 hover:bg-slate-50/50'
                   }`}
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="inline-flex items-center gap-2 min-w-0">
-                      <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${dotClass}`} />
-                      <span
-                        className="text-xs font-semibold text-slate-900 truncate"
-                        title={cat.categoryName}
-                      >
-                        {cat.categoryName}
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-2 min-w-0">
+                        <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${catBarClass}`} />
+                        <span
+                          className="text-sm font-semibold text-slate-900 truncate"
+                          title={cat.categoryName}
+                        >
+                          {cat.categoryName}
+                        </span>
                       </span>
-                    </span>
-                    <span className="text-[11px] text-slate-500 shrink-0">
-                      {pluralize(cat.fornecedoresCount, 'fornecedor', 'fornecedores')}
-                    </span>
+                      <Badge tone="slate">{cat.fornecedoresCount}</Badge>
+                    </div>
+                    {cat.categoryId === 'cat_outros' && (
+                      <p className="text-[11px] text-slate-500 tabular-nums">
+                        {cat.pjCount.toLocaleString('pt-BR')}{' '}
+                        {cat.pjCount === 1 ? 'pessoa jurídica' : 'pessoas jurídicas'} ·{' '}
+                        {cat.pfCount.toLocaleString('pt-BR')}{' '}
+                        {cat.pfCount === 1 ? 'pessoa física' : 'pessoas físicas'}
+                        {cat.semDocumentoCount > 0
+                          ? ` · ${cat.semDocumentoCount.toLocaleString('pt-BR')} sem documento`
+                          : ''}
+                      </p>
+                    )}
                   </div>
 
                   <div className="grid grid-cols-2 gap-x-2 gap-y-1 text-xs">
                     <div>
-                      <span className="block text-[11px] text-slate-500">Meta</span>
-                      <span className="font-medium text-slate-900 tabular-nums">
+                      <span className="block text-slate-500">Meta</span>
+                      <span className="font-semibold text-slate-900 tabular-nums">
                         {formatBRL(cat.somaMetas)}
                       </span>
                     </div>
                     <div className="text-right">
-                      <span className="block text-[11px] text-slate-500">Pago</span>
-                      <span className="font-medium text-slate-900 tabular-nums">
+                      <span className="block text-slate-500">Pago</span>
+                      <span className="font-semibold text-teal-800 tabular-nums">
                         {formatBRL(cat.somaEnviadoMesAtual)}
                       </span>
                     </div>
                   </div>
 
-                  <div className="flex items-center justify-between pt-1.5 border-t border-slate-100 text-[11px] text-slate-600 tabular-nums">
-                    <span>Falta {formatBRL(cat.somaFalta)}</span>
-                    <span>
-                      {cat.percentualMedio !== null
-                        ? `${cat.percentualMedio.toFixed(0)}%`
-                        : 'Sem meta'}
-                    </span>
+                  {/* Barra de progresso na cor da própria categoria */}
+                  <div className="space-y-1.5">
+                    <div className="w-full h-1.5 bg-slate-100 rounded-full overflow-hidden">
+                      <div
+                        className={`h-full rounded-full transition-all duration-300 ${catBarClass}`}
+                        style={{ width: `${pct}%` }}
+                      />
+                    </div>
+                    <div className="flex items-center justify-between text-xs text-slate-600 tabular-nums">
+                      <span>Falta {formatBRL(cat.somaFalta)}</span>
+                      <span className="font-medium text-slate-800">
+                        {cat.percentualMedio !== null
+                          ? `${cat.percentualMedio.toFixed(0)}%`
+                          : 'Sem meta'}
+                      </span>
+                    </div>
                   </div>
                 </button>
               );
             })}
           </div>
-        </div>
+        </SectionCard>
       )}
 
-      {/* Filtros e tabela principal */}
-      <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-        <div className="p-3.5 border-b border-slate-200 flex flex-col md:flex-row md:items-center gap-2.5">
+      {/* Tabela principal de fornecedores */}
+      <SectionCard
+        title="Detalhamento por fornecedor"
+        subtitle="Comparativo dos últimos 6 meses pagos, média mensal e distância para a meta."
+        actions={<Badge tone="slate">{pluralize(filteredRows.length, 'fornecedor', 'fornecedores')}</Badge>}
+        noPadding
+      >
+        <div className="p-4 border-b border-slate-100 flex flex-col md:flex-row md:items-center gap-3">
           <div className="relative flex-1 min-w-[220px]">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               type="text"
               value={searchTerm}
               onChange={(e) => setSearchTerm(e.target.value)}
               placeholder="Buscar por fornecedor, CNPJ/CPF ou categoria..."
-              className="w-full pl-9 pr-3 py-1.5 text-xs border border-slate-200 rounded-lg bg-white text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-slate-400"
+              aria-label="Buscar por fornecedor, CNPJ/CPF ou categoria"
+              className="w-full pl-9 pr-3.5 py-2 text-sm border border-slate-300 rounded-lg bg-white text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-emerald-600 focus:ring-2 focus:ring-emerald-600/20"
             />
           </div>
 
           <select
             value={selectedCategoryId}
             onChange={(e) => setSelectedCategoryId(e.target.value)}
-            className="text-xs border border-slate-200 rounded-lg px-2.5 py-1.5 bg-white text-slate-700"
+            aria-label="Filtrar por categoria"
+            className="text-xs border border-slate-300 rounded-lg px-3 py-2 bg-white text-slate-800 font-medium focus:outline-none focus:border-emerald-600"
           >
             <option value="todos">Todas as categorias</option>
             {overview.categoryTotals.map((c) => (
@@ -775,7 +852,8 @@ export const HistoricoMetasView: React.FC<HistoricoMetasViewProps> = ({
           <select
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value as MetaStatusFilter)}
-            className="text-xs border border-slate-200 rounded-lg px-2.5 py-1.5 bg-white text-slate-700"
+            aria-label="Filtrar por situação da meta"
+            className="text-xs border border-slate-300 rounded-lg px-3 py-2 bg-white text-slate-800 font-medium focus:outline-none focus:border-emerald-600"
           >
             <option value="todos">Todas as situações</option>
             <option value="atingida">Atingida (mês atual)</option>
@@ -787,78 +865,67 @@ export const HistoricoMetasView: React.FC<HistoricoMetasViewProps> = ({
             <option value="definida">Meta definida</option>
             <option value="sugerida">Meta sugerida</option>
           </select>
-
-          <span className="text-xs text-slate-500 whitespace-nowrap">
-            {pluralize(filteredRows.length, 'fornecedor', 'fornecedores')}
-          </span>
         </div>
 
-        <div className="overflow-x-auto">
-          <table className="w-full border-collapse">
-            <thead className="bg-slate-50 border-b border-slate-200">
+        <div className="overflow-x-auto max-h-[600px] overflow-y-auto cls-table-wrap">
+          <table className={DATA_TABLE_CLASSES.table}>
+            <thead className={DATA_TABLE_CLASSES.thead}>
               <tr>
-                <th className="py-2.5 px-3 text-left text-xs font-semibold text-slate-700 whitespace-nowrap">
+                <th className={DATA_TABLE_CLASSES.th}>
                   <button
                     type="button"
                     onClick={() => handleSort('supplierName')}
-                    className="inline-flex items-center gap-1 hover:text-slate-900 cursor-pointer"
+                    className="inline-flex items-center gap-1 hover:text-emerald-700 cursor-pointer"
                   >
                     <span>Fornecedor</span>
-                    <ArrowUpDown className="w-3 h-3 text-slate-400" />
+                    <ArrowUpDown className="w-3.5 h-3.5 text-slate-400" />
                   </button>
                 </th>
-                <th className="py-2.5 px-3 text-left text-xs font-semibold text-slate-700 whitespace-nowrap">
-                  Categoria
-                </th>
-                <th className="py-2.5 px-3 text-right text-xs font-semibold text-slate-700 whitespace-nowrap">
+                <th className={DATA_TABLE_CLASSES.th}>Categoria</th>
+                <th className={DATA_TABLE_CLASSES.thRight}>
                   <button
                     type="button"
                     onClick={() => handleSort('metaMensal')}
-                    className="inline-flex items-center gap-1 hover:text-slate-900 cursor-pointer"
+                    className="inline-flex items-center justify-end gap-1 hover:text-emerald-700 cursor-pointer"
                   >
                     <span>Meta mensal</span>
-                    <ArrowUpDown className="w-3 h-3 text-slate-400" />
+                    <ArrowUpDown className="w-3.5 h-3.5 text-slate-400" />
                   </button>
                 </th>
                 {overview.months.map((m) => (
-                  <th
-                    key={m.key}
-                    className="py-2.5 px-3 text-right text-xs font-semibold text-slate-700 whitespace-nowrap"
-                  >
+                  <th key={m.key} className={DATA_TABLE_CLASSES.thRight}>
                     {m.shortLabel}
                   </th>
                 ))}
-                <th className="py-2.5 px-3 text-right text-xs font-semibold text-slate-700 whitespace-nowrap">
+                <th className={DATA_TABLE_CLASSES.thRight}>
                   <button
                     type="button"
                     onClick={() => handleSort('media6Meses')}
-                    className="inline-flex items-center gap-1 hover:text-slate-900 cursor-pointer"
+                    className="inline-flex items-center justify-end gap-1 hover:text-emerald-700 cursor-pointer"
                   >
                     <span>Média 6m</span>
-                    <ArrowUpDown className="w-3 h-3 text-slate-400" />
+                    <ArrowUpDown className="w-3.5 h-3.5 text-slate-400" />
                   </button>
                 </th>
-                <th className="py-2.5 px-3 text-right text-xs font-semibold text-slate-700 whitespace-nowrap">
+                <th className={DATA_TABLE_CLASSES.thRight}>
                   <button
                     type="button"
                     onClick={() => handleSort('faltaMeta')}
-                    className="inline-flex items-center gap-1 hover:text-slate-900 cursor-pointer"
+                    className="inline-flex items-center justify-end gap-1 hover:text-emerald-700 cursor-pointer"
                   >
                     <span>Situação / Falta</span>
-                    <ArrowUpDown className="w-3 h-3 text-slate-400" />
+                    <ArrowUpDown className="w-3.5 h-3.5 text-slate-400" />
                   </button>
                 </th>
-                <th className="py-2.5 px-3 text-right text-xs font-semibold text-slate-700 whitespace-nowrap">
-                  Ações
-                </th>
+                <th className={DATA_TABLE_CLASSES.thRight}>Ações</th>
               </tr>
             </thead>
-            <tbody>
+            <tbody className={DATA_TABLE_CLASSES.tbody}>
               {paginatedRows.length === 0 ? (
                 <tr>
                   <td
                     colSpan={overview.months.length + 6}
-                    className="py-8 px-4 text-center text-xs text-slate-500"
+                    className="py-10 px-4 text-center text-sm text-slate-500"
                   >
                     Nenhum fornecedor encontrado com os filtros atuais.
                   </td>
@@ -867,32 +934,32 @@ export const HistoricoMetasView: React.FC<HistoricoMetasViewProps> = ({
                 paginatedRows.map((row) => {
                   const catDot = COLOR_MAP[row.categoryColor]?.badge || 'bg-slate-400';
                   const formattedDoc =
-                    row.cnpj && row.cnpj !== 'Sem CNPJ'
+                    row.cnpj && row.cnpj !== 'Sem CNPJ' && row.cnpj !== 'Sem documento'
                       ? formatCpfCnpj(row.cnpj) || row.cnpj
-                      : 'Sem CNPJ/CPF';
+                      : 'Sem documento';
 
                   return (
                     <tr
                       key={`${row.cnpj14 || row.supplierName}`}
-                      className="bg-white hover:bg-slate-50 border-b border-slate-100"
+                      className={DATA_TABLE_CLASSES.tr}
                     >
-                      <td className="py-2.5 px-3 text-xs max-w-[260px]">
+                      <td className="py-3 px-4 max-w-[260px]">
                         <button
                           type="button"
                           onClick={() => handleOpenSupplierAudit(row)}
-                          className="text-left font-medium text-slate-900 hover:underline block truncate max-w-full cursor-pointer"
+                          className="text-left text-sm font-medium text-slate-900 hover:text-emerald-700 hover:underline block truncate max-w-full cursor-pointer"
                           title={row.supplierName}
                         >
                           {row.supplierName}
                         </button>
-                        <div className="flex flex-wrap items-center gap-x-2 text-[11px] text-slate-500 mt-0.5">
+                        <div className="flex flex-wrap items-center gap-x-2 text-xs text-slate-500 mt-0.5">
                           <span className="font-mono">{formattedDoc}</span>
                           {row.vinculoPorNome && (
                             <span
                               className="underline decoration-dotted cursor-help"
-                              title="o documento de origem não tem CNPJ"
+                              title="O documento de origem não tem CNPJ"
                             >
-                              Identificado pelo nome
+                              Pelo nome
                             </span>
                           )}
                           {row.matchedFiliais.length > 1 && (
@@ -908,18 +975,18 @@ export const HistoricoMetasView: React.FC<HistoricoMetasViewProps> = ({
                         </div>
                       </td>
 
-                      <td className="py-2.5 px-3 text-xs text-slate-700 whitespace-nowrap">
+                      <td className="py-3 px-4 text-xs text-slate-700 whitespace-nowrap">
                         <span className="inline-flex items-center gap-2">
                           <span className={`w-2 h-2 rounded-full shrink-0 ${catDot}`} />
                           <span>{row.categoryName}</span>
                         </span>
                       </td>
 
-                      <td className="py-2.5 px-3 text-xs text-right whitespace-nowrap">
-                        <div className="font-medium text-slate-900 tabular-nums">
+                      <td className="py-3 px-4 text-right whitespace-nowrap">
+                        <div className="text-sm font-medium text-slate-900 tabular-nums">
                           {row.metaMensal !== null ? formatBRL(row.metaMensal) : 'Sem meta'}
                         </div>
-                        <div className="flex items-center justify-end gap-2 mt-0.5 text-[11px] text-slate-500">
+                        <div className="flex items-center justify-end gap-2 mt-0.5 text-xs text-slate-500">
                           <span>
                             {row.metaOrigin === 'definida'
                               ? 'Definida'
@@ -934,7 +1001,7 @@ export const HistoricoMetasView: React.FC<HistoricoMetasViewProps> = ({
                               <button
                                 type="button"
                                 onClick={() => handleAcceptSuggestion(row)}
-                                className="text-slate-700 hover:text-slate-900 font-medium underline cursor-pointer"
+                                className="text-emerald-700 hover:text-emerald-900 font-medium underline cursor-pointer"
                                 title="Confirmar sugestão como meta definida"
                               >
                                 Aceitar
@@ -948,7 +1015,7 @@ export const HistoricoMetasView: React.FC<HistoricoMetasViewProps> = ({
                         return (
                           <td
                             key={m.key}
-                            className={`py-2.5 px-3 text-xs text-right tabular-nums whitespace-nowrap ${
+                            className={`py-3 px-4 text-sm text-right tabular-nums whitespace-nowrap ${
                               val > 0 ? 'text-slate-800' : 'text-slate-400'
                             }`}
                           >
@@ -957,19 +1024,19 @@ export const HistoricoMetasView: React.FC<HistoricoMetasViewProps> = ({
                         );
                       })}
 
-                      <td className="py-2.5 px-3 text-xs text-right font-medium text-slate-800 tabular-nums whitespace-nowrap">
+                      <td className="py-3 px-4 text-sm text-right font-medium text-slate-900 tabular-nums whitespace-nowrap">
                         {row.media6Meses > 0 ? formatBRL(row.media6Meses) : '—'}
                       </td>
 
-                      <td className="py-2.5 px-3 text-xs text-right whitespace-nowrap">
-                        <div className="inline-flex items-center justify-end gap-1.5 text-slate-800 font-medium">
-                          <span
-                            className={`w-2 h-2 rounded-full shrink-0 ${getStatusDotClass(row.statusMeta)}`}
+                      <td className="py-3 px-4 text-right whitespace-nowrap">
+                        <div className="flex justify-end">
+                          <StatusDot
+                            tone={getStatusTone(row.statusMeta)}
+                            label={row.statusMetaLabel}
                           />
-                          <span>{row.statusMetaLabel}</span>
                         </div>
                         {row.faltaMeta !== null && (
-                          <div className="text-[11px] text-slate-500 tabular-nums mt-0.5">
+                          <div className="text-xs text-slate-500 tabular-nums mt-0.5">
                             {row.faltaMeta > 0 ? `Falta ${formatBRL(row.faltaMeta)}` : 'Meta atingida'}
                             {row.isCurrentMonthRef && row.esperadoAteHoje !== null
                               ? ` · Esp. ${formatBRL(row.esperadoAteHoje)}`
@@ -978,28 +1045,28 @@ export const HistoricoMetasView: React.FC<HistoricoMetasViewProps> = ({
                         )}
                       </td>
 
-                      <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                      <td className="py-3 px-4 text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-1.5">
-                          <button
-                            type="button"
+                          <UiButton
+                            variant="secondary"
+                            size="sm"
                             onClick={() => handleOpenSupplierAudit(row)}
-                            className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-200 bg-white hover:bg-slate-100 text-xs text-slate-700 cursor-pointer"
                             title="Abrir extrato do fornecedor"
                           >
-                            <Eye className="w-3.5 h-3.5" />
+                            <Eye className="w-3.5 h-3.5 text-slate-500" />
                             <span>Extrato</span>
-                          </button>
+                          </UiButton>
 
                           {userIsAdmin && (
-                            <button
-                              type="button"
+                            <UiButton
+                              variant="secondary"
+                              size="sm"
                               onClick={() => openEditModal(row)}
-                              className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-200 bg-white hover:bg-slate-100 text-xs text-slate-700 cursor-pointer"
                               title="Editar meta e categoria"
                             >
-                              <Edit3 className="w-3.5 h-3.5" />
+                              <Edit3 className="w-3.5 h-3.5 text-slate-500" />
                               <span>Editar</span>
-                            </button>
+                            </UiButton>
                           )}
                         </div>
                       </td>
@@ -1012,8 +1079,8 @@ export const HistoricoMetasView: React.FC<HistoricoMetasViewProps> = ({
         </div>
 
         {totalPages > 1 && (
-          <div className="px-4 py-2.5 bg-slate-50 border-t border-slate-200 flex items-center justify-between text-xs text-slate-600">
-            <span>
+          <div className="px-4 py-3 bg-slate-50/70 border-t border-slate-100 flex items-center justify-between text-xs text-slate-600">
+            <span className="tabular-nums">
               Página {page} de {totalPages}
             </span>
             <div className="flex items-center gap-1.5">
@@ -1021,7 +1088,8 @@ export const HistoricoMetasView: React.FC<HistoricoMetasViewProps> = ({
                 type="button"
                 disabled={page <= 1}
                 onClick={() => setPage((p) => Math.max(1, p - 1))}
-                className="p-1.5 rounded border border-slate-200 bg-white disabled:opacity-40 cursor-pointer"
+                aria-label="Página anterior"
+                className="p-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-40 cursor-pointer"
               >
                 <ChevronLeft className="w-4 h-4" />
               </button>
@@ -1029,234 +1097,326 @@ export const HistoricoMetasView: React.FC<HistoricoMetasViewProps> = ({
                 type="button"
                 disabled={page >= totalPages}
                 onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-                className="p-1.5 rounded border border-slate-200 bg-white disabled:opacity-40 cursor-pointer"
+                aria-label="Próxima página"
+                className="p-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-40 cursor-pointer"
               >
                 <ChevronRight className="w-4 h-4" />
               </button>
             </div>
           </div>
         )}
-      </div>
+      </SectionCard>
+
+      {/* Seção recolhida por padrão: Repasses institucionais (fora das metas, salvo definição manual) */}
+      {overview.institutionalRows.length > 0 && (
+        <CollapsibleInfo
+          title="Repasses institucionais"
+          badgeCount={overview.institutionalRows.length}
+          summary={`${pluralize(
+            overview.institutionalRows.length,
+            'órgão fora das metas',
+            'órgãos fora das metas'
+          )} · Pago nos 6 meses: ${formatBRL(overview.institutionalTotal6Meses)}`}
+          defaultOpen={false}
+        >
+          <div className="p-4 space-y-3">
+            <p className="text-xs text-slate-600">
+              Órgãos públicos e repasses institucionais ficam separados das metas mensais dos
+              fornecedores para não distorcer a soma. Caso o administrador defina uma meta manual
+              para algum órgão, ele passa a integrar a tabela principal acima.
+            </p>
+            <div className="border border-slate-200 rounded-xl overflow-x-auto">
+              <table className={DATA_TABLE_CLASSES.table}>
+                <thead className={DATA_TABLE_CLASSES.thead}>
+                  <tr>
+                    <th className="px-4 py-2.5 text-left text-xs font-semibold text-slate-600">
+                      Órgão / Repasse
+                    </th>
+                    {overview.months.map((m) => (
+                      <th
+                        key={m.key}
+                        className="px-3 py-2.5 text-right text-xs font-semibold text-slate-600 whitespace-nowrap"
+                      >
+                        {m.shortLabel}
+                      </th>
+                    ))}
+                    <th className="px-3 py-2.5 text-right text-xs font-semibold text-slate-700 whitespace-nowrap">
+                      Total 6 meses
+                    </th>
+                    <th className="px-3 py-2.5 text-center text-xs font-semibold text-slate-600 whitespace-nowrap">
+                      Meta
+                    </th>
+                    <th className="px-4 py-2.5 text-right text-xs font-semibold text-slate-600 whitespace-nowrap">
+                      Ações
+                    </th>
+                  </tr>
+                </thead>
+                <tbody className={DATA_TABLE_CLASSES.tbody}>
+                  {overview.institutionalRows.map((row) => (
+                    <tr key={`inst_${row.cnpj}_${row.supplierName}`} className={DATA_TABLE_CLASSES.tr}>
+                      <td className="py-2.5 px-4">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-sm font-medium text-slate-900">
+                            {row.supplierName}
+                          </span>
+                          <Badge tone="violet">Repasse</Badge>
+                        </div>
+                        <div className="text-xs font-mono text-slate-500 mt-0.5">{row.cnpj}</div>
+                      </td>
+                      {overview.months.map((m) => {
+                        const val = row.valoresPorMes[m.key] ?? 0;
+                        return (
+                          <td
+                            key={m.key}
+                            className={`py-2.5 px-3 text-xs text-right tabular-nums whitespace-nowrap ${
+                              val > 0 ? 'text-slate-800' : 'text-slate-400'
+                            }`}
+                          >
+                            {val > 0 ? formatBRL(val) : '—'}
+                          </td>
+                        );
+                      })}
+                      <td className="py-2.5 px-3 text-xs text-right font-semibold text-slate-900 tabular-nums whitespace-nowrap">
+                        {formatBRL(row.total6Meses)}
+                      </td>
+                      <td className="py-2.5 px-3 text-center whitespace-nowrap">
+                        <span className="text-xs text-slate-500">Sem meta</span>
+                      </td>
+                      <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1.5">
+                          <UiButton
+                            variant="secondary"
+                            size="sm"
+                            onClick={() => handleOpenSupplierAudit(row)}
+                            title="Abrir extrato do órgão"
+                          >
+                            <Eye className="w-3.5 h-3.5 text-slate-500" />
+                            <span>Extrato</span>
+                          </UiButton>
+                          {userIsAdmin && (
+                            <UiButton
+                              variant="secondary"
+                              size="sm"
+                              onClick={() => openEditModal(row)}
+                              title="Definir meta manual para este órgão"
+                            >
+                              <Edit3 className="w-3.5 h-3.5 text-slate-500" />
+                              <span>Definir meta</span>
+                            </UiButton>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </CollapsibleInfo>
+      )}
 
       {/* Seção secundária recolhida: Importar metas de uma planilha (somente Admin) */}
       {userIsAdmin && (
-        <div className="bg-white border border-slate-200 rounded-lg">
-          <button
-            type="button"
-            onClick={() => setImportExpanded((v) => !v)}
-            className="w-full px-4 py-3 flex items-center justify-between text-left text-xs font-medium text-slate-700 hover:bg-slate-50 rounded-lg transition cursor-pointer"
-          >
-            <span>Importar metas de uma planilha</span>
-            {importExpanded ? (
-              <ChevronUp className="w-4 h-4 text-slate-400" />
-            ) : (
-              <ChevronDown className="w-4 h-4 text-slate-400" />
-            )}
-          </button>
+        <CollapsibleInfo
+          title="Importar metas de uma planilha"
+          summary="Envie Excel ou CSV com Empresa, CNPJ e Meta mensal"
+          defaultOpen={importExpanded}
+        >
+          <div className="p-4 space-y-4 text-xs">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <p className="text-slate-600">
+                Envie um arquivo Excel ou CSV com colunas de Empresa, CNPJ (ou CPF), Meta mensal e,
+                opcionalmente, Categoria.
+              </p>
+              <div>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".xlsx,.xls,.csv"
+                  className="hidden"
+                  onChange={handleSelectImportFile}
+                />
+                <UiButton
+                  variant="secondary"
+                  size="sm"
+                  disabled={isParsingImport}
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  <span>{isParsingImport ? 'Lendo planilha...' : 'Escolher arquivo'}</span>
+                </UiButton>
+              </div>
+            </div>
 
-          {importExpanded && (
-            <div className="p-4 border-t border-slate-200 space-y-4 text-xs">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <p className="text-slate-600">
-                  Envie um arquivo Excel ou CSV com colunas de Empresa, CNPJ (ou CPF), Meta mensal e, opcionalmente, Categoria.
-                </p>
-                <div>
-                  <input
-                    ref={fileInputRef}
-                    type="file"
-                    accept=".xlsx,.xls,.csv"
-                    className="hidden"
-                    onChange={handleSelectImportFile}
-                  />
-                  <button
-                    type="button"
-                    disabled={isParsingImport}
-                    onClick={() => fileInputRef.current?.click()}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-medium text-slate-800 cursor-pointer"
+            {importError && <InlineAlert tipo="erro">{importError}</InlineAlert>}
+
+            {importSuccessMsg && <InlineAlert tipo="sucesso">{importSuccessMsg}</InlineAlert>}
+
+            {/* Prévia da planilha antes de aplicar */}
+            {importPreview && (
+              <div className="border border-slate-200 rounded-xl p-4 space-y-3 bg-slate-50/70">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="font-semibold text-slate-900">
+                    Prévia: {importPreview.fileName}
+                  </div>
+                  <div className="text-slate-600">
+                    {pluralize(importPreview.withMetaCount, 'com meta', 'com meta')} ·{' '}
+                    {importPreview.semMetaCount} sem meta
+                    {importPreview.semCnpjCount > 0 &&
+                      ` · ${pluralize(importPreview.semCnpjCount, 'linha', 'linhas')} sem CNPJ`}
+                    {importPreview.duplicidadesCount > 0 &&
+                      ` · ${pluralize(importPreview.duplicidadesCount, 'CNPJ duplicado', 'CNPJs duplicados')}`}
+                  </div>
+                </div>
+
+                {importPreview.semCnpjCount > 0 && (
+                  <p className="text-xs text-slate-600">
+                    Linhas sem CNPJ serão vinculadas pelo nome normalizado do fornecedor.
+                  </p>
+                )}
+
+                {importPreview.duplicidades.length > 0 && (
+                  <div className="space-y-2.5">
+                    <p className="font-medium text-slate-800">
+                      CNPJs duplicados na planilha (escolha qual linha vale):
+                    </p>
+                    {importPreview.duplicidades.map((dup) => (
+                      <div
+                        key={dup.cnpj14}
+                        className="bg-white border border-slate-200 rounded-lg p-3 space-y-1.5"
+                      >
+                        <div className="font-mono font-medium text-slate-800">
+                          {dup.cnpjFormatted}
+                        </div>
+                        <div className="space-y-1">
+                          {dup.candidates.map((cand) => (
+                            <label
+                              key={cand.id}
+                              className="flex items-center justify-between gap-2 text-xs text-slate-700 cursor-pointer"
+                            >
+                              <span className="inline-flex items-center gap-2">
+                                <input
+                                  type="radio"
+                                  name={`preview-dup-${dup.cnpj14}`}
+                                  checked={dup.selectedCandidateId === cand.id}
+                                  onChange={() =>
+                                    handlePreviewDuplicateSelect(dup.cnpj14, cand.id)
+                                  }
+                                />
+                                <span>
+                                  {cand.empresa} (linha {cand.rowIndex})
+                                </span>
+                              </span>
+                              <span className="font-medium tabular-nums">
+                                {cand.metaMensal !== null
+                                  ? formatBRL(cand.metaMensal)
+                                  : 'Sem meta'}
+                              </span>
+                            </label>
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200">
+                  <UiButton
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => setImportPreview(null)}
                   >
-                    <Upload className="w-3.5 h-3.5" />
-                    <span>{isParsingImport ? 'Lendo planilha...' : 'Escolher arquivo'}</span>
-                  </button>
+                    Cancelar
+                  </UiButton>
+                  <UiButton
+                    variant="primary"
+                    size="sm"
+                    onClick={handleConfirmImport}
+                  >
+                    Aplicar metas importadas
+                  </UiButton>
                 </div>
               </div>
+            )}
 
-              {importError && (
-                <div className="border border-rose-200 bg-rose-50/40 rounded-lg px-3.5 py-2.5 text-rose-800">
-                  {importError}
-                </div>
-              )}
-
-              {importSuccessMsg && (
-                <div className="border border-emerald-200 bg-emerald-50/40 rounded-lg px-3.5 py-2.5 text-emerald-900">
-                  {importSuccessMsg}
-                </div>
-              )}
-
-              {/* Prévia da planilha antes de aplicar */}
-              {importPreview && (
-                <div className="border border-slate-200 rounded-lg p-4 space-y-3 bg-slate-50/50">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="font-semibold text-slate-900">
-                      Prévia: {importPreview.fileName}
+            {/* Duplicidades já salvas */}
+            {!importPreview && metasStore.duplicidades.length > 0 && (
+              <div className="space-y-2">
+                <p className="font-medium text-slate-800">
+                  CNPJs duplicados da última importação ({metasStore.importedFileName || 'planilha'}):
+                </p>
+                {metasStore.duplicidades.map((dup) => (
+                  <div
+                    key={dup.cnpj14}
+                    className="bg-slate-50 border border-slate-200 rounded-lg p-3 space-y-1.5"
+                  >
+                    <div className="font-mono font-medium text-slate-800">
+                      {dup.cnpjFormatted}
                     </div>
-                    <div className="text-slate-600">
-                      {pluralize(importPreview.withMetaCount, 'com meta', 'com meta')} ·{' '}
-                      {importPreview.semMetaCount} sem meta
-                      {importPreview.semCnpjCount > 0 &&
-                        ` · ${pluralize(importPreview.semCnpjCount, 'linha', 'linhas')} sem CNPJ`}
-                      {importPreview.duplicidadesCount > 0 &&
-                        ` · ${pluralize(importPreview.duplicidadesCount, 'CNPJ duplicado', 'CNPJs duplicados')}`}
-                    </div>
-                  </div>
-
-                  {importPreview.semCnpjCount > 0 && (
-                    <p className="text-[11px] text-slate-600">
-                      Linhas sem CNPJ serão vinculadas pelo nome normalizado do fornecedor.
-                    </p>
-                  )}
-
-                  {importPreview.duplicidades.length > 0 && (
-                    <div className="space-y-2.5">
-                      <p className="font-medium text-slate-800">
-                        CNPJs duplicados na planilha (escolha qual linha vale):
-                      </p>
-                      {importPreview.duplicidades.map((dup) => (
-                        <div
-                          key={dup.cnpj14}
-                          className="bg-white border border-slate-200 rounded-lg p-3 space-y-1.5"
-                        >
-                          <div className="font-mono font-medium text-slate-800">
-                            {dup.cnpjFormatted}
-                          </div>
-                          <div className="space-y-1">
-                            {dup.candidates.map((cand) => (
-                              <label
-                                key={cand.id}
-                                className="flex items-center justify-between gap-2 text-xs text-slate-700 cursor-pointer"
-                              >
-                                <span className="inline-flex items-center gap-2">
-                                  <input
-                                    type="radio"
-                                    name={`preview-dup-${dup.cnpj14}`}
-                                    checked={dup.selectedCandidateId === cand.id}
-                                    onChange={() =>
-                                      handlePreviewDuplicateSelect(dup.cnpj14, cand.id)
-                                    }
-                                  />
-                                  <span>
-                                    {cand.empresa} (linha {cand.rowIndex})
-                                  </span>
-                                </span>
-                                <span className="font-medium tabular-nums">
-                                  {cand.metaMensal !== null
-                                    ? formatBRL(cand.metaMensal)
-                                    : 'Sem meta'}
-                                </span>
-                              </label>
-                            ))}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-
-                  <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200">
-                    <button
-                      type="button"
-                      onClick={() => setImportPreview(null)}
-                      className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-medium cursor-pointer"
-                    >
-                      Cancelar
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleConfirmImport}
-                      className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-medium cursor-pointer"
-                    >
-                      Aplicar metas importadas
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {/* Duplicidades já salvas no armazenamento (permite trocar a linha escolhida) */}
-              {!importPreview && metasStore.duplicidades.length > 0 && (
-                <div className="space-y-2">
-                  <p className="font-medium text-slate-800">
-                    CNPJs duplicados da última importação ({metasStore.importedFileName || 'planilha'}):
-                  </p>
-                  {metasStore.duplicidades.map((dup) => (
-                    <div
-                      key={dup.cnpj14}
-                      className="bg-slate-50 border border-slate-200 rounded-lg p-3 space-y-1.5"
-                    >
-                      <div className="font-mono font-medium text-slate-800">
-                        {dup.cnpjFormatted}
-                      </div>
-                      {dup.candidates.map((cand) => (
-                        <label
-                          key={cand.id}
-                          className="flex items-center justify-between gap-2 text-xs text-slate-700 cursor-pointer"
-                        >
-                          <span className="inline-flex items-center gap-2">
-                            <input
-                              type="radio"
-                              name={`stored-dup-${dup.cnpj14}`}
-                              checked={dup.selectedCandidateId === cand.id}
-                              onChange={() => {
-                                selectDuplicateMetaCandidate(dup.cnpj14, cand.id);
-                                setMetasStore(getMetasStore());
-                              }}
-                            />
-                            <span>
-                              {cand.empresa} (linha {cand.rowIndex})
-                            </span>
+                    {dup.candidates.map((cand) => (
+                      <label
+                        key={cand.id}
+                        className="flex items-center justify-between gap-2 text-xs text-slate-700 cursor-pointer"
+                      >
+                        <span className="inline-flex items-center gap-2">
+                          <input
+                            type="radio"
+                            name={`stored-dup-${dup.cnpj14}`}
+                            checked={dup.selectedCandidateId === cand.id}
+                            onChange={() => {
+                              selectDuplicateMetaCandidate(dup.cnpj14, cand.id);
+                              setMetasStore(getMetasStore());
+                            }}
+                          />
+                          <span>
+                            {cand.empresa} (linha {cand.rowIndex})
                           </span>
-                          <span className="font-medium tabular-nums">
-                            {cand.metaMensal !== null ? formatBRL(cand.metaMensal) : 'Sem meta'}
-                          </span>
-                        </label>
-                      ))}
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
-        </div>
+                        </span>
+                        <span className="font-medium tabular-nums">
+                          {cand.metaMensal !== null ? formatBRL(cand.metaMensal) : 'Sem meta'}
+                        </span>
+                      </label>
+                    ))}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </CollapsibleInfo>
       )}
 
       {/* Modal de edição individual (somente Admin) */}
       {userIsAdmin && editingRow && (
         <div
-          className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-[2px] flex items-center justify-center p-4"
           onClick={() => setEditingRow(null)}
         >
           <div
-            className="bg-white w-full max-w-md rounded-xl border border-slate-200 shadow-2xl p-5 space-y-4"
+            className="bg-white w-full max-w-md rounded-xl border border-slate-200 shadow-xl overflow-hidden"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-start justify-between gap-2">
+            <div className="px-5 py-4 border-b border-slate-100 flex items-start justify-between gap-2">
               <div className="min-w-0">
-                <h3 className="text-sm font-semibold text-slate-900">
+                <h3 className="text-base font-semibold text-slate-900">
                   Editar meta e categoria
                 </h3>
-                <p className="text-xs text-slate-500 truncate mt-0.5" title={editingRow.supplierName}>
+                <p className="text-xs text-slate-600 truncate mt-0.5" title={editingRow.supplierName}>
                   {editingRow.supplierName}
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => setEditingRow(null)}
-                className="p-1 rounded hover:bg-slate-100 text-slate-500 cursor-pointer"
+                aria-label="Fechar modal"
+                className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-500 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="space-y-3">
+            <div className="p-5 space-y-4">
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
+                <label className="block text-xs font-medium text-slate-700 mb-1.5">
                   Meta mensal (R$)
                 </label>
                 <input
@@ -1265,18 +1425,19 @@ export const HistoricoMetasView: React.FC<HistoricoMetasViewProps> = ({
                   value={editMetaText}
                   onChange={(e) => setEditMetaText(e.target.value)}
                   placeholder="Ex.: 120.000,00"
-                  className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white text-slate-900 disabled:bg-slate-100 disabled:text-slate-400 tabular-nums"
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white text-slate-900 disabled:bg-slate-100 disabled:text-slate-400 tabular-nums focus:outline-none focus:border-emerald-600 focus:ring-2 focus:ring-emerald-600/20"
                 />
                 {editingRow.suggestedMeta !== null && editingRow.suggestedMeta > 0 && (
-                  <p className="text-[11px] text-slate-500 mt-1">
-                    Sugestão pelos últimos {pluralize(editingRow.suggestedBaseMonthsCount, 'mês fechado', 'meses fechados')}:{' '}
+                  <p className="text-xs text-slate-600 mt-1.5">
+                    Sugestão pelos últimos{' '}
+                    {pluralize(editingRow.suggestedBaseMonthsCount, 'mês fechado', 'meses fechados')}:{' '}
                     <button
                       type="button"
                       onClick={() => {
                         setEditSemMeta(false);
                         setEditMetaText(editingRow.suggestedMeta!.toFixed(2).replace('.', ','));
                       }}
-                      className="text-slate-800 underline font-medium cursor-pointer"
+                      className="text-emerald-700 hover:text-emerald-900 underline font-medium cursor-pointer"
                     >
                       {formatBRL(editingRow.suggestedMeta)}
                     </button>
@@ -1289,19 +1450,19 @@ export const HistoricoMetasView: React.FC<HistoricoMetasViewProps> = ({
                   type="checkbox"
                   checked={editSemMeta}
                   onChange={(e) => setEditSemMeta(e.target.checked)}
-                  className="w-4 h-4 rounded border-slate-300 text-slate-900"
+                  className="w-4 h-4 rounded border-slate-300 text-emerald-700"
                 />
                 <span>Sem meta</span>
               </label>
 
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
+                <label className="block text-xs font-medium text-slate-700 mb-1.5">
                   Categoria
                 </label>
                 <select
                   value={editCategoryId}
                   onChange={(e) => setEditCategoryId(e.target.value)}
-                  className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white text-slate-900"
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white text-slate-900 focus:outline-none focus:border-emerald-600"
                 >
                   {categories.map((cat) => (
                     <option key={cat.id} value={cat.id}>
@@ -1312,13 +1473,13 @@ export const HistoricoMetasView: React.FC<HistoricoMetasViewProps> = ({
               </div>
             </div>
 
-            <div className="flex items-center justify-between pt-3 border-t border-slate-100">
+            <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-100 flex items-center justify-between">
               <div>
                 {editingRow.isManualOverride && (
                   <button
                     type="button"
                     onClick={handleRevertEditToSuggested}
-                    className="inline-flex items-center gap-1.5 text-xs text-slate-600 hover:text-slate-900 cursor-pointer"
+                    className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 cursor-pointer"
                   >
                     <RotateCcw className="w-3.5 h-3.5" />
                     <span>Voltar à sugestão</span>
@@ -1326,43 +1487,35 @@ export const HistoricoMetasView: React.FC<HistoricoMetasViewProps> = ({
                 )}
               </div>
               <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setEditingRow(null)}
-                  className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700 cursor-pointer"
-                >
+                <UiButton variant="secondary" size="sm" onClick={() => setEditingRow(null)}>
                   Cancelar
-                </button>
-                <button
-                  type="button"
-                  onClick={handleSaveEditModal}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium cursor-pointer"
-                >
+                </UiButton>
+                <UiButton variant="primary" size="sm" onClick={handleSaveEditModal}>
                   <Check className="w-3.5 h-3.5" />
                   <span>Salvar</span>
-                </button>
+                </UiButton>
               </div>
             </div>
           </div>
         </div>
       )}
 
-      {/* Modal de confirmação em lote: Aplicar sugestão aos fornecedores sem meta */}
+      {/* Modal de confirmação em lote */}
       {userIsAdmin && showBulkModal && (
         <div
-          className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-[2px] flex items-center justify-center p-4"
           onClick={() => setShowBulkModal(false)}
         >
           <div
-            className="bg-white w-full max-w-2xl max-h-[85vh] rounded-xl border border-slate-200 shadow-2xl flex flex-col overflow-hidden"
+            className="bg-white w-full max-w-2xl max-h-[85vh] rounded-xl border border-slate-200 shadow-xl flex flex-col overflow-hidden"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+            <div className="px-5 py-4 border-b border-slate-100 flex items-start justify-between gap-3">
               <div>
-                <h3 className="text-sm font-semibold text-slate-900">
+                <h3 className="text-base font-semibold text-slate-900">
                   Aplicar sugestão aos fornecedores sem meta definida
                 </h3>
-                <p className="text-xs text-slate-500 mt-0.5">
+                <p className="text-xs text-slate-600 mt-0.5">
                   {pluralize(
                     bulkSuggestedCandidates.length,
                     'fornecedor receberá',
@@ -1374,38 +1527,33 @@ export const HistoricoMetasView: React.FC<HistoricoMetasViewProps> = ({
               <button
                 type="button"
                 onClick={() => setShowBulkModal(false)}
-                className="p-1 rounded hover:bg-slate-100 text-slate-500 cursor-pointer"
+                aria-label="Fechar modal"
+                className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-500 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
             <div className="flex-1 overflow-y-auto">
-              <table className="w-full border-collapse">
-                <thead className="bg-slate-50 border-b border-slate-200 sticky top-0">
+              <table className={DATA_TABLE_CLASSES.table}>
+                <thead className={DATA_TABLE_CLASSES.thead}>
                   <tr>
-                    <th className="py-2 px-4 text-left text-xs font-semibold text-slate-700">
-                      Fornecedor
-                    </th>
-                    <th className="py-2 px-4 text-left text-xs font-semibold text-slate-700">
-                      Base
-                    </th>
-                    <th className="py-2 px-4 text-right text-xs font-semibold text-slate-700">
-                      Meta a definir
-                    </th>
+                    <th className={DATA_TABLE_CLASSES.th}>Fornecedor</th>
+                    <th className={DATA_TABLE_CLASSES.th}>Base</th>
+                    <th className={DATA_TABLE_CLASSES.thRight}>Meta a definir</th>
                   </tr>
                 </thead>
-                <tbody>
+                <tbody className={DATA_TABLE_CLASSES.tbody}>
                   {bulkSuggestedCandidates.map((cand) => (
                     <tr
                       key={cand.cnpj14 || cand.supplierName}
-                      className="border-b border-slate-100 bg-white"
+                      className={DATA_TABLE_CLASSES.tr}
                     >
-                      <td className="py-2 px-4 text-xs text-slate-800">{cand.supplierName}</td>
-                      <td className="py-2 px-4 text-xs text-slate-500 whitespace-nowrap">
+                      <td className="py-2.5 px-4 text-sm text-slate-800">{cand.supplierName}</td>
+                      <td className="py-2.5 px-4 text-xs text-slate-600 whitespace-nowrap">
                         {pluralize(cand.suggestedBaseMonthsCount, 'mês fechado', 'meses fechados')}
                       </td>
-                      <td className="py-2 px-4 text-xs text-right font-medium text-slate-900 tabular-nums whitespace-nowrap">
+                      <td className="py-2.5 px-4 text-sm text-right font-medium text-slate-900 tabular-nums whitespace-nowrap">
                         {cand.suggestedMeta !== null ? formatBRL(cand.suggestedMeta) : '—'}
                       </td>
                     </tr>
@@ -1414,21 +1562,13 @@ export const HistoricoMetasView: React.FC<HistoricoMetasViewProps> = ({
               </table>
             </div>
 
-            <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setShowBulkModal(false)}
-                className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-xs font-medium text-slate-700 cursor-pointer"
-              >
+            <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-100 flex items-center justify-end gap-2">
+              <UiButton variant="secondary" size="sm" onClick={() => setShowBulkModal(false)}>
                 Cancelar
-              </button>
-              <button
-                type="button"
-                onClick={handleApplyBulkSuggestions}
-                className="px-3.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium cursor-pointer"
-              >
+              </UiButton>
+              <UiButton variant="primary" size="sm" onClick={handleApplyBulkSuggestions}>
                 Confirmar e salvar ({bulkSuggestedCandidates.length})
-              </button>
+              </UiButton>
             </div>
           </div>
         </div>

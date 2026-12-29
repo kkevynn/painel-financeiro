@@ -21,6 +21,9 @@ import {
   contaComoPago,
   evaluatePPInProgress,
   getSituacaoSigefLabel,
+  isAoValida,
+  LABEL_OB_AO,
+  LABEL_OB_AO_UPPER,
   PPNC_ALERTA_DIAS,
 } from './situacoesSigef';
 import {
@@ -302,6 +305,9 @@ export function buildCompanyAuditSummary(
   let ppProntasCount = 0;
   let ppProntasAOValue = 0;
   let ppProntasAOCount = 0;
+  let outrasObsEmTransitoValue = 0;
+  let outrasObsEmTransitoCount = 0;
+  let basePpsSemSituacao = false;
   let aPagarSemObValue = 0;
   let aPagarSemObCount = 0;
   let problemaBancoValue = 0;
@@ -494,6 +500,9 @@ export function buildCompanyAuditSummary(
       (sitCol && file.rows.some((r) => r[sitCol] !== undefined && r[sitCol] !== null && String(r[sitCol]).trim() !== '')) ||
       (sitObCol && file.rows.some((r) => r[sitObCol] !== undefined && r[sitObCol] !== null && String(r[sitObCol]).trim() !== ''))
     );
+    if ((stage === 'base_pps' || stage === 'pp_prontas') && file.rows.length > 0 && !fileHasSituacaoValues) {
+      basePpsSemSituacao = true;
+    }
     const fileTxOccurrences = new Map<string, number>();
 
     file.rows.forEach((row, rowIndex) => {
@@ -801,11 +810,13 @@ export function buildCompanyAuditSummary(
         problemaBancoValue += val;
         rowStatus = sitInfo.descricao;
       } else if (sitInfo.grupo === 'desconhecida') {
-        const key = sitInfo.sigla || 'N/I';
-        const cur = unknownSituationsMap.get(key) || { sigla: key, count: 0, value: 0 };
-        cur.count++;
-        cur.value += val;
-        unknownSituationsMap.set(key, cur);
+        if (fileHasSituacaoValues && !sitInfo.isEmpty) {
+          const key = sitInfo.sigla || 'N/I';
+          const cur = unknownSituationsMap.get(key) || { sigla: key, count: 0, value: 0 };
+          cur.count++;
+          cur.value += val;
+          unknownSituationsMap.set(key, cur);
+        }
         rowStatus = sitInfo.descricao;
       } else if (sitInfo.grupo === 'a_pagar') {
         aPagarSemObCount++;
@@ -837,32 +848,42 @@ export function buildCompanyAuditSummary(
         enviadasBancoValue += val;
         enviadasBancoCount++;
         rowStatus = sitInfo.descricao;
-      } else if (sitInfo.grupo === 'em_andamento' || !fileHasSituacaoValues) {
-        const ppEval = evaluatePPInProgress({
-          situacaoRaw: situacao || (!fileHasSituacaoValues ? 'AO' : ''),
+      } else if (sitInfo.grupo === 'em_andamento') {
+        const ppEvalInput = {
+          situacaoRaw: situacao,
           numeroPP: ppNumber || docNumber,
           ordemBancaria: obNumber,
           favorecido: rawFav,
           notaEmpenho: neNumber,
           fonteRecurso: resolvedFonte,
           valor: val,
-        });
-        if (ppEval.valid) {
+        };
+        const ppEval = evaluatePPInProgress(ppEvalInput);
+        if (isAoValida(ppEvalInput)) {
           ppProntasValue += val;
           ppProntasCount++;
           ppProntasAOValue += val;
           ppProntasAOCount++;
-          rowStatus = sitInfo.descricao || 'Com OB associada a 2 ordenadores';
+          rowStatus = sitInfo.descricao || 'Com OB associada dois ordenadores';
           if (ppEval.warnings.length > 0) {
             rowWarnings = ppEval.warnings;
           }
-        } else {
+        } else if (ppEval.countsAsOutrasObsEmTransito) {
+          outrasObsEmTransitoValue += val;
+          outrasObsEmTransitoCount++;
+          rowStatus = sitInfo.descricao;
+          if (ppEval.warnings.length > 0) {
+            rowWarnings = ppEval.warnings;
+          }
+        } else if (sitInfo.sigla === 'AO') {
           isIncompleteAO = true;
           incompleteAOMissingFields = ppEval.missingFields;
           incompleteAOReason = ppEval.reason;
           incompleteAOCount++;
           incompleteAOValue += val;
           rowStatus = ppEval.reason;
+        } else {
+          rowStatus = ppEval.reason || sitInfo.descricao;
         }
       }
     } else if (stage === 'obedece' || stage === 'nao_obedece') {
@@ -1262,6 +1283,9 @@ export function buildCompanyAuditSummary(
     ppProntasCount,
     ppProntasAOValue,
     ppProntasAOCount,
+    outrasObsEmTransitoValue,
+    outrasObsEmTransitoCount,
+    basePpsSemSituacao,
     aPagarSemObValue,
     aPagarSemObCount,
     problemaBancoValue,
@@ -1424,6 +1448,8 @@ export function filterAuditSummaryByPeriod(
   let ppProntasCount = 0;
   let ppProntasAOValue = 0;
   let ppProntasAOCount = 0;
+  let outrasObsEmTransitoValue = 0;
+  let outrasObsEmTransitoCount = 0;
   let aPagarSemObValue = 0;
   let aPagarSemObCount = 0;
   let problemaBancoValue = 0;
@@ -1492,10 +1518,18 @@ export function filterAuditSummaryByPeriod(
         incompleteAOCount++;
         incompleteAOValue += val;
       } else if (grupo === 'em_andamento') {
-        ppProntasValue += val;
-        ppProntasCount++;
-        ppProntasAOValue += val;
-        ppProntasAOCount++;
+        const sigla =
+          row.situacaoSigla ||
+          classifySituacaoSigef(row.status || '', tipo).sigla;
+        if (sigla === 'AO') {
+          ppProntasValue += val;
+          ppProntasCount++;
+          ppProntasAOValue += val;
+          ppProntasAOCount++;
+        } else {
+          outrasObsEmTransitoValue += val;
+          outrasObsEmTransitoCount++;
+        }
       }
     } else if (row.sourceType === 'obedece') {
       if (row.isStaleQueueNl) {
@@ -1568,6 +1602,8 @@ export function filterAuditSummaryByPeriod(
     ppProntasCount,
     ppProntasAOValue,
     ppProntasAOCount,
+    outrasObsEmTransitoValue,
+    outrasObsEmTransitoCount,
     aPagarSemObValue,
     aPagarSemObCount,
     problemaBancoValue,
@@ -1830,7 +1866,7 @@ export async function exportCompanyAuditToExcel(summary: CompanyAuditSummary) {
     ['Total Liquidado (Obedece)', summary.liqObedeceValue, summary.liqObedeceCount],
     ['Total Liquidado (Não Obedece)', summary.liqNaoObedeceValue, summary.liqNaoObedeceCount],
     ['Total Geral Liquidado (Obedece + Não Obedece)', totalLiquidado, summary.liqObedeceCount + summary.liqNaoObedeceCount],
-    ['Total Ordens Bancárias e PPs Pendentes (AO)', totalPendenteAO, pendingAoBankOrders.length],
+    [LABEL_OB_AO, summary.ppProntasAOValue || 0, summary.ppProntasAOCount || 0],
     ['Total Pago Confirmado no Banco', totalPago, confirmedBankOrders.length],
     [],
     ['DIVISÃO MENSAL DOS PAGAMENTOS EFETUADOS', 'QTD PAGAMENTOS', 'TOTAL PAGO (R$)'],
@@ -2062,14 +2098,14 @@ export async function exportCompanyAuditToPdf(
   // 3. Consolidated Totals KPI Boxes (4 boxes side-by-side)
   const kpiBoxWidth = (pageWidth - marginX * 2 - 9) / 4;
 
-  // Box 1: Base de PPs (AO)
+  // Box 1: Ordens bancárias - AO
   doc.setFillColor(236, 253, 245); // Emerald 50
   doc.setDrawColor(167, 243, 208);
   doc.roundedRect(marginX, curY, kpiBoxWidth, 16, 2, 2, 'FD');
   doc.setFontSize(6.5);
   doc.setFont('helvetica', 'bold');
   doc.setTextColor(6, 95, 70);
-  doc.text('BASE DE PPS (AO)', marginX + 2.5, curY + 5);
+  doc.text(LABEL_OB_AO_UPPER, marginX + 2.5, curY + 5);
   doc.setFontSize(8.5);
   doc.text(formatBRL(effectiveSummary.ppProntasAOValue || 0), marginX + 2.5, curY + 12);
 

@@ -35,6 +35,31 @@ export const PPNC_CONTA_COMO_PAGO = true;
  */
 export const PPNC_ALERTA_DIAS = 15;
 
+/**
+ * Rótulo oficial do valor consolidado de Ordens Bancárias em situação AO
+ * (Com OB associada dois ordenadores). Use sempre esta constante para textos
+ * exibidos nas telas e sua versão em caixa alta para cabeçalhos de exportação.
+ */
+export const LABEL_OB_AO = 'Ordens bancárias - AO';
+export const LABEL_OB_AO_UPPER = 'ORDENS BANCÁRIAS - AO';
+
+/**
+ * Siglas do grupo EM ANDAMENTO que representam outras OBs em trânsito
+ * (não-AO), exibidas fora do total principal na linha de apoio.
+ */
+export const OUTRAS_OBS_EM_TRANSITO_SIGLAS = [
+  'OB',
+  'LD',
+  'LI',
+  'II',
+  'EI',
+  'EN',
+  'SD',
+  'SI',
+  'OP',
+  'OS',
+] as const;
+
 export interface SituacaoSigefDef {
   sigla: string;
   descricao: string;
@@ -218,8 +243,11 @@ export function classifySituacaoSigef(
     return buildResult(dict[prefixMatch[1]], true, false, rawStr);
   }
 
-  // 3) Sigla explícita entre parênteses (ex.: "Enviada a Banco (Confirmada - PPCB)")
-  const parenCodes = norm.match(/\b(PPCB|PPRJ|PPNC|CBNC|REPP|RENE|CB|CM|RJ|AO|AP|LD|LI|II|EI|EN|SD|SI|LA|SA|OP|OS|OB)\b/g);
+  // 3) Sigla explícita (ex.: "Enviada a Banco (Confirmada - PPCB)").
+  // Nota: "OB" fica fora desta varredura solta porque quase todas as descrições da Base de PPs
+  // começam com "Com OB ..." (ex.: "Com OB associada dois ordenadores"); OB continua casando
+  // nos passos 1, 2 e 4 ("Com OB sem situação" / "OB emitida").
+  const parenCodes = norm.match(/\b(PPCB|PPRJ|PPNC|CBNC|REPP|RENE|CB|CM|RJ|AO|AP|LD|LI|II|EI|EN|SD|SI|LA|SA|OP|OS)\b/g);
   if (parenCodes && parenCodes.length > 0) {
     // Prioriza códigos de 4 letras (mais específicos) antes de 2 letras
     const prioritized = [...parenCodes].sort((a, b) => b.length - a.length);
@@ -364,6 +392,8 @@ export interface PPInProgressValidationResult {
   classification: SituacaoSigefClassification;
   valid: boolean;
   countsAsEmAndamento: boolean;
+  countsAsAo: boolean;
+  countsAsOutrasObsEmTransito: boolean;
   countsAsAPagar: boolean;
   missingFields: string[];
   reason: string;
@@ -410,6 +440,8 @@ export function evaluatePPInProgress(
       classification,
       valid: false,
       countsAsEmAndamento: false,
+      countsAsAo: false,
+      countsAsOutrasObsEmTransito: false,
       countsAsAPagar: false,
       missingFields: [],
       reason: '',
@@ -428,13 +460,39 @@ export function evaluatePPInProgress(
     ? ''
     : `${classification.sigla || 'PP'} incompleta: falta ${missingFields.join(', ')}`;
 
+  const countsAsEmAndamento = valid && classification.grupo === 'em_andamento';
+  const countsAsAo = countsAsEmAndamento && classification.sigla === 'AO';
+  const countsAsOutrasObsEmTransito = countsAsEmAndamento && classification.sigla !== 'AO';
+
   return {
     classification,
     valid,
-    countsAsEmAndamento: valid && classification.grupo === 'em_andamento',
+    countsAsEmAndamento,
+    countsAsAo,
+    countsAsOutrasObsEmTransito,
     countsAsAPagar: valid && classification.grupo === 'a_pagar',
     missingFields,
     reason,
     warnings: valid ? warnings : [],
   };
+}
+
+/**
+ * Regra única da verdade para decidir se uma PP da Base de PPs entra no valor de
+ * "Ordens bancárias - AO" (painel geral, extrato do fornecedor, tabela de credores,
+ * recorrência e divisão fornecedores × repasses).
+ *
+ * Exige situação exatamente AO ("Com OB associada dois ordenadores"), número da PP,
+ * OB, favorecido e valor maior que zero. Nota de empenho e fonte NÃO são obrigatórias.
+ */
+export function isAoValida(input: PPInProgressValidationInput): boolean {
+  return evaluatePPInProgress(input).countsAsAo;
+}
+
+/**
+ * Indica se uma PP válida pertence às demais OBs em trânsito do grupo EM ANDAMENTO
+ * (OB, LD, LI, II, EI, EN, SD, SI, OP, OS, LA, SA — excluindo AO), exibidas fora do total.
+ */
+export function isOutraObEmTransitoValida(input: PPInProgressValidationInput): boolean {
+  return evaluatePPInProgress(input).countsAsOutrasObsEmTransito;
 }
